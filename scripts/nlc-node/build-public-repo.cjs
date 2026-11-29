@@ -11,10 +11,7 @@ const { buildLinkFiles, PUBLISHER } = require('../../lib/nlc-node/link-page-rend
 
 const projectRoot = path.resolve(__dirname, '..', '..');
 const SOURCE_ROOTS = ['lib/nlc-node', 'scripts/nlc-node', 'installer/nlc-node', 'tests/nlc-node'];
-// The one shared receiver the Node letterbox runs (lib/nlc-node/mail.cjs): these files ship with the Node under the same names.
-const RECEIVER_FILES = ['carrier-receiver-node', 'carrier-receiver-provider', 'carrier-receiver-delivery', 'carrier-receiver', 'carrier-receiver-owner', 'carrier-receiver-state', 'carrier-memo-hook', 'agent-mail-desktop-pump', 'agent-mail-message-format', 'agent-mail-memo-delivery'].map((n) => [`lib/${n}.cjs`, `lib/${n}.cjs`]);
 const EXTRA_FILES = [
-  ...RECEIVER_FILES,
   ['ui/lib/node-install/install.sh', 'installer/nlc-node/one-line/install.sh'],
   ['ui/lib/node-install/install.ps1', 'installer/nlc-node/one-line/install.ps1'],
 ];

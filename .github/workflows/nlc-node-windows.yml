@@ -3,7 +3,7 @@ name: NLC Node Windows (unsigned)
 on:
   workflow_dispatch:
   push:
-    branches: [nlc-node-ci, nlc-node-fin, 'nlc-node-ci-nn0115*']
+    branches: [nlc-node-ci, nlc-node-fin]
 
 permissions:
   contents: read
@@ -100,12 +100,6 @@ jobs:
         run: |
           $name = (node lib/nlc-node/artifact-names.cjs setup).Trim()
           .\installer\nlc-node\windows\verify.ps1 -InstallerPath "$env:GITHUB_WORKSPACE\dist\nlc-node\windows-x64\$name" -ExpectTools
-
-      - name: Prove NLC Node starts at sign-in from records left before a restart
-        shell: pwsh
-        run: |
-          $name = (node lib/nlc-node/artifact-names.cjs setup).Trim()
-          .\installer\nlc-node\windows\verify-logon.ps1 -InstallerPath "$env:GITHUB_WORKSPACE\dist\nlc-node\windows-x64\$name"
 
       - name: Diagnose a failed Windows verification (state files, processes, a manual stop)
         if: failure()

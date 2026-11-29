@@ -137,14 +137,14 @@ PLISTEOF
   if [ -n "$LINK" ] && [ ! -f "$BASE/node-token.bin" ] && [ -f "$BASE/token" ]; then
     say "     Connecting this Mac to your assistant..."
     ANSWER="$(curl -fsS -X POST -H "Authorization: Bearer $(cat "$BASE/token")" -H 'Content-Type: application/json' -d "{\"code\":\"$LINK\"}" "http://127.0.0.1:$PORT/v1/window/pair" 2>/dev/null)"
-    case "$ANSWER" in *'"ok":true'*) PAIRED_NOW=1; say "     Connected." ;; *) say "     The link did not work (it may have expired). Press Allow on the Installations page in NLC Central, on your NLC card, or enter a fresh code in the NLC Node window." ;; esac
+    case "$ANSWER" in *'"ok":true'*) PAIRED_NOW=1; say "     Connected." ;; *) say "     The link did not work (it may have expired). Press Allow in NLC Central under Installations, on your NLC card, or enter a fresh code in the NLC Node window." ;; esac
   fi
 
   say "5/5  Done."
   if [ "${NLC_NODE_NO_OPEN:-}" != "1" ] && [ "$PAIRED_NOW" = "0" ] && command -v open >/dev/null 2>&1; then
     open "http://127.0.0.1:$PORT/" >/dev/null 2>&1
     say ""
-    say "The NLC Node window is open and has asked your NLC to connect this computer. Press Allow on the Installations page in NLC Central, next to this computer."
+    say "The NLC Node window is open. To finish, open NLC Central, go to Installations, and press Allow on your NLC card, where this computer shows wants to connect."
     say "Only if you were given a code or link, type it in the window and click Connect instead."
   fi
   say ""
