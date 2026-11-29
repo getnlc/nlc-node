@@ -70,7 +70,7 @@ test('LINK: the assistant part has every section an assistant needs to decide to
     assert.ok(agent.includes(heading), `missing section: ${heading}`);
   }
   assert.match(agent, /FTay Consulting Sdn Bhd/);
-  assert.match(agent, /source code of NLC Node \(only NLC Node, not the rest of NLC\) is public at https:\/\/github\.com\/getnlc\/nlc-node/);
+  assert.match(agent, /private repository and is available on request/);
   assert.match(agent, /needs no administrator rights and no sudo/);
   assert.match(agent, /huggingface\.co/);
   assert.match(agent, /NLC Trash/);
@@ -95,8 +95,8 @@ test('LINK: install.json follows its own schema, hosted copy too', () => {
   assert.deepEqual(JSON.parse(files['install.schema.json']), JSON.parse(JSON.stringify(INSTALL_SCHEMA)));
   const doc = JSON.parse(files['install.json']);
   assert.deepEqual(validate(doc, INSTALL_SCHEMA), []);
-  assert.deepEqual(doc.steps.filter((s) => s.os === 'macos').map((s) => s.id), ['check-download', 'download-script', 'check-script', 'read-script', 'run-script', 'confirm-running', 'share-folder']);
-  assert.deepEqual(doc.steps.filter((s) => s.os === 'windows').map((s) => s.id), ['check-download', 'download-script', 'check-script', 'read-script', 'run-script', 'confirm-running', 'share-folder']);
+  assert.deepEqual(doc.steps.filter((s) => s.os === 'macos').map((s) => s.id), ['check-download', 'install', 'confirm-running', 'share-folder']);
+  assert.deepEqual(doc.steps.filter((s) => s.os === 'windows').map((s) => s.id), ['check-download', 'install', 'confirm-running', 'share-folder']);
   const hosted = JSON.parse(buildLinkFiles({ mode: 'hosted', version: '0.1.0' })['install.json']);
   assert.deepEqual(validate(hosted, INSTALL_SCHEMA), []);
   // the checker really catches a broken file
@@ -124,11 +124,10 @@ test('LINK: a payload without a valid checksum file is not listed, and the page 
 test('LINK: no unfilled placeholder is left (customer copy: none at all; public copy: only the named address blank)', () => {
   const { files } = render({ link: 'https://nlc.example.com/n/ABC-123' });
   for (const [name, body] of Object.entries(files)) {
-    assert.doesNotMatch(body, /__NLC_(?!ORIGIN__|LINK__)|\{\{|undefined|\[object Object\]|TODO|<your-NLC-address>/, `${name} has an unfilled part`); // ORIGIN and LINK are named on purpose in the source paragraph
-    assert.ok(!/(?<!in place of <code>)(?<!in place of the <code>)__NLC_(ORIGIN|LINK)__(?!<\/code>)/.test(body.replace(/<code>__NLC_(ORIGIN|LINK)__<\/code>/g, '')) || name === 'llms.txt' || name === 'install.json', `${name} leaves a placeholder outside the source paragraph`);
+    assert.doesNotMatch(body, /__NLC_|\{\{|undefined|\[object Object\]|TODO|<your-NLC-address>/, `${name} has an unfilled part`);
   }
   const hosted = buildLinkFiles({ mode: 'hosted', version: '0.1.0' });
-  for (const [name, body] of Object.entries(hosted)) assert.doesNotMatch(body, /__NLC_(?!ORIGIN__|LINK__)|\{\{|undefined|\[object Object\]|TODO/, `${name} (public copy) has an unfilled part`);
+  for (const [name, body] of Object.entries(hosted)) assert.doesNotMatch(body, /__NLC_|\{\{|undefined|\[object Object\]|TODO/, `${name} (public copy) has an unfilled part`);
   assert.match(hosted['index.html'], /Settings<\/b>, then <b>Connections<\/b>, then <b>My computer/);
   assert.doesNotMatch(peopleView(hosted['index.html']), /id="theLink"/);
 });
@@ -174,52 +173,17 @@ test('LINK: every reference to install.json and llms.txt on a page opened with a
   for (const href of hrefs) assert.ok(href.includes('?link=https%3A%2F%2Fnlc.example.com%2Fn%2FABC-123'), `${href} lost the link`);
 });
 
-test('HF-20: the page tells a customer with no assistant exactly where to press Allow, and names no Central page that does not exist', () => {
+test('LINK: the paste-this-link box comes first on the page, and every Allow instruction names the Installations page in NLC Central (never a page that does not exist)', () => {
   const { files } = render();
-  const people = text(peopleView(files['index.html']));
-  assert.match(people, /open NLC Central\s*,\s*go to Installations\s*,\s*and press Allow on your NLC card\s*,\s*where this computer shows wants to connect/i);
-  for (const name of ['index.html', 'llms.txt', 'install.json']) {
-    assert.doesNotMatch(text(files[name]), /NLC Node page/, name + ' names an NLC Node page in Central, which does not exist');
+  const html = files['index.html'];
+  assert.ok(html.indexOf('id="theLink"') > 0 && html.indexOf('id="theLink"') < html.indexOf('id="download"'), 'the link box must come before the download steps');
+  assert.ok(!html.includes('href="#download"') && !/scrollIntoView|location\.hash/.test(html), 'nothing on the page jumps to the download steps');
+  for (const text of [html, files['llms.txt'], files['install.json']]) {
+    assert.doesNotMatch(text, /NLC Node page in NLC Central/);
+    for (const m of text.matchAll(/Allow[^.]{0,120}?NLC Central/g)) assert.match(m[0], /Installations/, `Allow instruction does not name Installations: ${m[0]}`);
   }
-  assert.match(text(files['llms.txt']), /Installations/);
-});
-
-test('LINK: an assistant is told to download the script, check its published checksum, read it and run that copy; the one-line command stays for a person', () => {
-  const { files } = render({ link: 'https://nlc.example.com/n/ABC-123' });
-  const doc = JSON.parse(files['install.json']);
-  assert.match(doc.one_line_for_a_person.macos, /install\.sh\?link=.*\| sh$/);
-  assert.match(doc.one_line_for_a_person.windows, /\| iex$/);
-  for (const osName of ['macos', 'windows']) {
-    const steps = doc.steps.filter((x) => x.os === osName);
-    assert.ok(!steps.some((x) => /\|\s*(sh|iex)\b/.test(x.command)), `${osName}: no assistant step pipes into a shell`);
-    const script = osName === 'macos' ? 'install.sh' : 'install.ps1';
-    assert.match(steps.find((x) => x.id === 'download-script').command, new RegExp(`${script.replace('.', '\\.')}\\?link=.*(-o|-OutFile) nlc-node-install`));
-    assert.match(steps.find((x) => x.id === 'check-script').command, new RegExp(`${script.replace('.', '\\.')}\\.sha256\\?link=`));
-    assert.match(steps.find((x) => x.id === 'run-script').command, /nlc-node-install\.(sh|ps1)/);
-    assert.ok(doc.verify.script.sha256_urls[osName].includes(`${script}.sha256?link=`));
-  }
-  const text = files['llms.txt'];
-  assert.match(text, /Do not pipe the script into a shell/);
-  assert.match(text, /Mac \(Terminal\):\n1\. .*\n.*\n2\. curl .* -o nlc-node-install\.sh/);
-  assert.match(files['index.html'], /Do not pipe the script into a shell/);
-});
-
-test('LINK: while no public repository is published the page says the source is on request; once one is, every output links it and says it holds only NLC Node', () => {
-  const none = render({ source: '' });
-  assert.equal(JSON.parse(none.files['install.json']).verify.source.public, false);
-  assert.match(none.files['index.html'], /private repository and is available on request/);
-  const url = 'https://github.com/example-org/nlc-node';
-  const set = render({ source: url });
-  const doc = JSON.parse(set.files['install.json']);
-  assert.equal(doc.verify.source.public, true);
-  assert.equal(doc.verify.source.url, url);
-  for (const name of ['index.html', 'llms.txt']) {
-    assert.ok(set.files[name].includes(url), `${name} links the repository`);
-    assert.match(set.files[name], /only NLC Node/);
-    assert.ok(!/private repository/.test(set.files[name]), `${name} no longer says the source is private`);
-  }
-  assert.match(set.files['index.html'], /Inspect the source/);
-  assert.match(set.files['index.html'], /__NLC_ORIGIN__/);
-  const unsafe = render({ source: 'https://evil.example.com/x' });
-  assert.equal(JSON.parse(unsafe.files['install.json']).verify.source.public, false);
+  assert.match(files['llms.txt'], /press Allow on the Installations page in NLC Central/);
+  assert.match(html.slice(html.indexOf('id="for-assistants"')), /presses Allow on the Installations page in NLC Central/);
+  assert.match(html, /Installations<\/b> page in NLC Central/);
+  assert.match(JSON.parse(files['install.json']).pairing.agent_action, /Installations page in NLC Central/);
 });

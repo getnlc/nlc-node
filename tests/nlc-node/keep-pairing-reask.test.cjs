@@ -1,5 +1,5 @@
 'use strict';
-// HF-2026-11-21-19: B1 (a refused sign-in of the newest token must not wipe a pairing the NLC still holds)
+// HF-2026-11-21-19 red loop: B1 (a transient refusal of the newest token must not wipe a pairing the NLC still holds)
 // and B2 (after a request expires the Node asks again by itself). Real createConnection, fake NLC and socket.
 const test = require('node:test');
 const assert = require('node:assert/strict');

@@ -135,7 +135,7 @@ function Install-NlcNode {
     if ($env:NLC_NODE_NO_OPEN -ne '1' -and -not $paired) {
       Start-Process "http://127.0.0.1:$port/"
       Say ''
-      Say 'The NLC Node window is open. To finish, open NLC Central, go to Installations, and press Allow on your NLC card, where this computer shows wants to connect.'
+      Say 'The NLC Node window is open and has asked your NLC to connect this computer. Press Allow on the Installations page in NLC Central, next to this computer.'
       Say 'Only if you were given a code or link, type it in the window and click Connect instead.'
     }
     Say ''

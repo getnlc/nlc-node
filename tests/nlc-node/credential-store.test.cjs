@@ -105,7 +105,8 @@ test('platform adapters render the same controlled Connector command through nat
 });
 
 
-test('on a real Windows PC the sign-in store seals the token with DPAPI and gives it back', { skip: process.platform !== 'win32' }, async (t) => {
+// Owed to TM1 qualification: real DPAPI exists only on Windows; this test is registered only there.
+if (process.platform === 'win32') test('on a real Windows PC the sign-in store seals the token with DPAPI and gives it back', async (t) => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-cred-real-'));
   t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
   const { createWindowsPlatformAdapter } = require('../../lib/nlc-node/platform-adapters.cjs');

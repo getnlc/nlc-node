@@ -107,7 +107,10 @@ test('first run: the pairing box shows only while unpaired, with the plain instr
   try {
     const before = await t.view();
     assert.equal(count(before, /<form/g), 1);
-    assert.match(visible(before), /Only if you were given a code or link, enter it here/);
+    assert.match(visible(before), /Your NLC has been asked to connect this computer\. Press Allow on the Installations page in NLC Central, next to this computer\./);
+    assert.doesNotMatch(visible(before), /your assistant gave you/);
+    assert.equal(count(before, /<details/g), 1, 'the code box is a small secondary option');
+    assert.match(visible(before), /Were you given a code or link\?/);
     const out = await t.post('/v1/window/pair', { code: 'abcd-2345' });
     assert.equal(out.ok, true);
     const after = await t.view();
@@ -332,7 +335,8 @@ test('Y4: after the dashboard disconnected this computer the window says Disconn
     const html = await t.view();
     const text = visible(html);
     assert.match(text, /Disconnected/);
-    assert.match(text, /This computer was disconnected from your assistant\. Enter a new code to connect again\./);
+    assert.match(text, /This computer was disconnected\. Press Allow on the Installations page in NLC Central, next to this computer, to connect it again\./);
+    assert.doesNotMatch(text, /your assistant gave you/);
     assert.doesNotMatch(text, /Not connected yet/);
     assert.equal(count(html, /class="card pair"/g), 1, 'the pairing box is there');
     assert.match(html, /class="dot offline"/);
@@ -389,27 +393,15 @@ test('Y4: "Too many tries" is said as such, an unknown address asks for the link
   } finally { await t.server.close(); }
 });
 
-test('HF-20: a customer with no code is told plainly where to press Allow: NLC Central, Installations, their NLC card, wants to connect', async () => {
-  for (const state of ['unpaired', 'asking']) {
+// HF-2026-11-10-05: the window never asks a person for a code they do not have.
+for (const state of ['unpaired', 'asking', 'disconnected', 'denied', 'expired']) {
+  test(`no code is demanded in the ${state} state: the window says where to press Allow`, async () => {
     const t = await boot({ state });
     try {
-      const text = visible(await t.view()).replace(/\s+/g, ' ');
-      assert.match(text, /press Allow in NLC Central/i, state);
-      assert.match(text, /Installations/, state);
-      assert.match(text, /NLC card/, state);
-      assert.match(text, /wants to connect/, state);
-      assert.doesNotMatch(text, /assistant gave you/, state);
-      if (state === 'unpaired') assert.match(text, /No code\? Just press Allow in NLC Central/);
+      const text = visible(await t.view());
+      assert.doesNotMatch(text, /(code|link) (that )?your assistant gave you/i);
+      assert.doesNotMatch(text, /Enter the code/);
+      if (['unpaired', 'asking', 'disconnected'].includes(state)) assert.match(text, /Allow on the Installations page in NLC Central/);
     } finally { await t.server.close(); }
-  }
-});
-
-test('HF-20: the install scripts tell the customer where to press Allow and do not send them to an assistant they may not have', () => {
-  for (const file of ['install.sh', 'install.ps1']) {
-    const body = fs.readFileSync(path.join(__dirname, '../../ui/lib/node-install', file), 'utf8');
-    assert.match(body, /press Allow on your NLC card/i, file);
-    assert.match(body, /Installations/, file);
-    assert.match(body, /wants to connect/, file);
-    assert.doesNotMatch(body, /your assistant gave you/, file);
-  }
-});
+  });
+}

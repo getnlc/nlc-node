@@ -217,11 +217,11 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:PATH"
           node scripts/nlc-node/fetch-ffmpeg.cjs win32-x64 "$env:RUNNER_TEMP\ffmpeg"
           # Keep the exact zip too, so we can host it ourselves (BtbN deletes old dated builds).
-          $url = node -e "require('./scripts/nlc-node/fetch-ffmpeg.cjs').resolveSource('win32-x64').then((r) => console.log(r.url))"
+          $url = node -e "console.log(require('./scripts/nlc-node/fetch-ffmpeg.cjs').SOURCES['win32-x64'].url)"
           $name = Split-Path $url -Leaf
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\pkg" | Out-Null
           Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\pkg\$name"
-          $want = node -e "require('./scripts/nlc-node/fetch-ffmpeg.cjs').resolveSource('win32-x64').then((r) => console.log(r.sha256))"
+          $want = node -e "console.log(require('./scripts/nlc-node/fetch-ffmpeg.cjs').SOURCES['win32-x64'].sha256)"
           $got = (Get-FileHash "$env:RUNNER_TEMP\pkg\$name" -Algorithm SHA256).Hash.ToLower()
           if ($got -ne $want) { throw "Checksum mismatch for $name" }
           "$got  $name" | Out-File -Encoding ascii "$env:RUNNER_TEMP\pkg\$name.sha256"
@@ -266,10 +266,10 @@ jobs:
       - name: Corresponding source for the redistributed build
         shell: pwsh
         run: |
-          # The BtbN zip name carries the FFmpeg commit (g92611900bb). LGPL needs us to be able to give the source.
+          # The BtbN zip name carries the FFmpeg commit (g8dca1586f4). LGPL needs us to be able to give the source.
           # BtbN's build scripts (which pin the dependency versions) are saved as of this run; see BUILD-Q1b.md for the residual gap.
           $p = "$env:RUNNER_TEMP\pkg"
-          Invoke-WebRequest -Uri 'https://github.com/FFmpeg/FFmpeg/archive/92611900bb.tar.gz' -OutFile "$p\ffmpeg-source-92611900bb.tar.gz"
+          Invoke-WebRequest -Uri 'https://github.com/FFmpeg/FFmpeg/archive/8dca1586f4.tar.gz' -OutFile "$p\ffmpeg-source-8dca1586f4.tar.gz"
           Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/archive/refs/heads/master.tar.gz' -OutFile "$p\btbn-build-scripts-master-at-run.tar.gz"
           (& "$env:RUNNER_TEMP\ffmpeg\win32-x64\ffmpeg.exe" -version) | Out-File -Encoding ascii "$p\ffmpeg-version.txt"
           Get-FileHash "$p\*.tar.gz" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Out-File -Encoding ascii "$p\source.sha256"
