@@ -44,7 +44,7 @@ ul { list-style: none; }
 .sec { flex: none; display: flex; align-items: center; gap: 6px; padding: 12px 14px 4px; }
 .sec h3 { margin: 0; font-size: 11px; letter-spacing: .07em; text-transform: uppercase; color: var(--mute); font-weight: 600; }
 .grow { flex: 1; }
-.ib { width: 28px; height: 28px; border-radius: 5px; display: grid; place-items: center; color: var(--mute); position: relative; flex: none; }
+.ib { width: 28px; height: 28px; border-radius: 5px; display: grid; place-items: center; color: var(--fg); position: relative; flex: none; }
 .ib:hover { background: var(--hover); color: var(--fg); }
 .ib svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .ib.add { color: var(--accent); }
