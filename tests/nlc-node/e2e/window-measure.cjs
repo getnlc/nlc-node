@@ -99,8 +99,8 @@ async function main() {
         await page('Page.navigate', { url: `http://127.0.0.1:${server.port}/window?n=${++loads}#k=${TOKEN}` });
         await evalJs('new Promise(r => { const t = setInterval(() => { if (document.querySelector(".dot")) { clearInterval(t); r(true); } }, 100); })');
         await settle();
-        // Make the pulsing dot hold still for the pixel read.
-        await evalJs('(() => { const s = document.createElement("style"); s.textContent = ".dot,.dot.reconnecting{animation:none!important;opacity:1!important}"; document.head.appendChild(s); })()');
+        // Make the pulsing dot hold still for the pixel read (a rule added to the page's own sheet: the page's policy forbids inline styles).
+        await evalJs('document.styleSheets[document.styleSheets.length - 1].insertRule(".dot,.dot.reconnecting{animation:none!important;opacity:1!important}", 0)');
         await settle();
         const png = await shot(`window-${theme}-${s}.png`);
         const info = await evalJs(`(() => { const r = (e) => { const b = e.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom }; };
