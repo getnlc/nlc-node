@@ -1,0 +1,42 @@
+'use strict';
+// BUIL-2026-11-29-10 P3 (the PC): a computer's desktop agents are woken by the Doorbell. Node holds no runtime names: each plug lists the agents it
+// can wake (desktop.agents) and Node registers them, event-driven (when the receiver starts and whenever it asks for its directory), never on a timer.
+const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const { createCentralConnector } = require('../../lib/nlc-node/central.cjs');
+const A = '11111111-1111-4111-8111-111111111111', B = '22222222-2222-4222-8222-222222222222';
+function fixture(t, agents) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-agents-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'), list = path.join(base, 'agents.json');
+  fs.mkdirSync(plugs); fs.mkdirSync(stateRoot); fs.writeFileSync(list, JSON.stringify(agents));
+  fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'const fs=require("node:fs");module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) +
+    ',installerArgs:()=>[],agents:()=>JSON.parse(fs.readFileSync(' + JSON.stringify(list) + ',"utf8")).map(a=>({...a,command:process.execPath,args:["wake"]}))}};');
+  fs.writeFileSync(path.join(plugs, 'plain-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(path.join(base, 'none')) + ',installerArgs:()=>[]}};');
+  const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
+  const started = [];
+  const createMail = args => { started.push(args); return { async start() {}, async stop() {} }; };
+  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  return { connector, started, list, stateRoot };
+}
+const ids = f => f.started[0].doorbell.list().map(e => e.agentId).sort();
+test('the desktop agents a plug lists are on the Doorbell when the receiver starts, under the plug that listed them', async t => {
+  const f = fixture(t, [{ agentId: A, sessionId: 's-a', displayName: 'Alpha' }, { agentId: B, sessionId: 's-b' }]);
+  await f.connector.descriptor.create().start();
+  assert.deepEqual(ids(f), [A, B].sort());
+  const row = f.started[0].doorbell.list().find(e => e.agentId === A);
+  assert.equal(row.plug, 'fake'); assert.equal(row.displayName, 'Alpha'); assert.equal(row.sessionId, 's-a');
+});
+test('an agent that appears or goes is on or off the Doorbell the next time the receiver asks for its directory, with no timer', async t => {
+  const f = fixture(t, [{ agentId: A }]);
+  await f.connector.descriptor.create().start();
+  assert.deepEqual(ids(f), [A]);
+  fs.writeFileSync(f.list, JSON.stringify([{ agentId: B }]));
+  assert.deepEqual(ids(f), [B], 'A is gone, B is there');
+});
+test('a plug that fails keeps what it had, and entries another plug registered stay', async t => {
+  const f = fixture(t, [{ agentId: A }]);
+  await f.connector.descriptor.create().start();
+  f.started[0].doorbell.register({ agentId: 'manual', command: process.execPath, plug: 'other' });
+  fs.writeFileSync(f.list, 'not json');
+  assert.deepEqual(ids(f), ['manual', A].sort());
+});

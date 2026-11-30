@@ -1,0 +1,152 @@
+'use strict';
+
+// External claude runtime plug for NLC Node's six fixed ports (moved out of lib/nlc-node/central-host.cjs).
+// Connects claude's native hooks and wake command into Node's five hook ports plus doorbell.
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { deliverPort, registerDoorbell, ringDoorbell } = require('./plug-client.cjs');
+
+const MARKER = 'nlc-node-central-client:v1';
+
+function findNodeProgram({ env = process.env, platform = process.platform } = {}) {
+  if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return path.isAbsolute(env.NLC_WAKE_NODE) && fs.existsSync(env.NLC_WAKE_NODE) ? env.NLC_WAKE_NODE : null;
+  const name = platform === 'win32' ? 'node.exe' : 'node';
+  const folders = String(env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':').filter(Boolean);
+  if (platform === 'win32' && env.ProgramFiles) folders.push(path.join(env.ProgramFiles, 'nodejs'));
+  for (const folder of folders) { const file = path.join(folder, name); try { if (path.isAbsolute(file) && fs.statSync(file).isFile()) return file; } catch { /* not here */ } }
+  return null;
+}
+
+function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+  const wake = require('./claude-desktop-wake.cjs');
+  const node = findNodeProgram({ env });
+  if (!node || !stateRoot) return [];
+  let agents = wake.listAgents({ homeDir, env });
+  // While this computer's older mail lane still serves its agents, an agent on the Doorbell would be delivered to twice, so only the agents named in
+  // <state>/doorbell/allow.json are offered. Once that lane is off (or never existed), every agent is.
+  let olderLane = false;
+  try { olderLane = String(JSON.parse(fs.readFileSync(path.join(homeDir, '.codex', 'hooks', 'nlc-central-runtime', 'runtime-env.json'), 'utf8')).NLC_AGENTMAIL_PHASE1_ENABLED) === '1'; } catch { /* no older lane */ }
+  if (olderLane) {
+    let allowed = [];
+    try { const value = JSON.parse(fs.readFileSync(path.join(stateRoot, 'doorbell', 'allow.json'), 'utf8')); if (value && Array.isArray(value.agents)) allowed = value.agents.filter((id) => typeof id === 'string'); } catch { /* nobody named */ }
+    agents = agents.filter((agent) => allowed.includes(agent.agentId));
+  }
+  if (!agents.length) return [];
+  const script = path.join(stateRoot, 'doorbell', 'claude-desktop-wake.cjs');
+  try {
+    const source = fs.readFileSync(path.join(__dirname, 'claude-desktop-wake.cjs'), 'utf8');
+    let current = null; try { current = fs.readFileSync(script, 'utf8'); } catch { /* first time */ }
+    if (current !== source) { fs.mkdirSync(path.dirname(script), { recursive: true }); fs.writeFileSync(script + '.tmp', source, { mode: 0o600 }); fs.renameSync(script + '.tmp', script); }
+  } catch { return []; }
+  const wakeEnv = {};
+  for (const name of ['NLC_DESKTOP_HOOKS_DIR', 'NLC_CLAUDE_BINDINGS_DIR']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
+  return agents.map((agent) => ({ ...agent, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
+}
+
+function callNodeCore(options, input) {
+  const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process');
+  if (process.env.NLC_NODE_CORE_CLIENT_BYPASS === '1') return null;
+  let mode;
+  try { mode = JSON.parse(fs.readFileSync(path.join(options.stateRoot, 'central-bridge.json'), 'utf8')).mode; } catch { return null; }
+  if (mode !== 'node' || !fs.existsSync(options.executable)) return null;
+  const result = cp.spawnSync(options.executable, [...options.prefix, '--central-event', '--runtime', options.runtime, ...(options.extra || [])], {
+    input, encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true,
+  });
+  if (result.error || result.status !== 0 || !result.stdout) return null;
+  try { const packet = JSON.parse(result.stdout); if (!packet || typeof packet !== 'object' || Array.isArray(packet)) return null; } catch { return null; }
+  return result.stdout;
+}
+
+function attachClaudeHooks({
+  homeDir = os.homedir(),
+  stateRoot,
+  programDir = path.dirname(process.execPath),
+  coreExecutable = path.join(programDir, 'NLC Node Host.exe'),
+  corePrefixArguments = [],
+} = {}) {
+  if (!stateRoot) throw Error('Use the existing Node state directory.');
+  let attached = 0;
+  const writes = [];
+  const originals = [];
+  const options = { stateRoot, executable: coreExecutable, prefix: corePrefixArguments, runtime: 'claude', extra: ['--settings-file', path.join(homeDir, '.claude/settings.json')] };
+  const expression = '(' + callNodeCore.toString() + ')(' + JSON.stringify(options) + ',input)';
+
+  function patchInline(source) {
+    if (!source.includes('nlc-central-warm-launch:v1')) return null;
+    attached++;
+    if (source.includes(MARKER)) return source;
+    const anchor = 'startRefresh();';
+    if (!source.includes(anchor)) return null;
+    return source.replace(anchor, '/*' + MARKER + '*/{const nodeReply=' + expression + ';if(nodeReply!==null){process.stdout.write(nodeReply);return;}}' + anchor);
+  }
+
+  const settingsFile = path.join(homeDir, '.claude/settings.json');
+  if (fs.existsSync(settingsFile)) {
+    const before = fs.readFileSync(settingsFile, 'utf8');
+    let config;
+    try { config = JSON.parse(before); }
+    catch { return { ok: false, message: 'The existing claude hook settings are not valid JSON. Their contents were left unchanged.' }; }
+    let changed = false;
+    for (const entries of Object.values(config.hooks || {})) {
+      for (const entry of entries || []) {
+        for (const hook of entry.hooks || []) {
+          if (!Array.isArray(hook.args)) continue;
+          hook.args = hook.args.map((argument) => {
+            if (typeof argument !== 'string') return argument;
+            const updated = patchInline(argument);
+            if (updated !== null && updated !== argument) {
+              changed = true;
+              originals.push({ file: settingsFile, runtime: 'claude', before: argument });
+              return updated;
+            }
+            return argument;
+          });
+        }
+      }
+    }
+    if (changed) writes.push({ file: settingsFile, body: JSON.stringify(config, null, 2) + '\n' });
+  }
+
+  if (!attached) return { ok: false, message: 'No claude Central caller was found.', count: 0 };
+  fs.mkdirSync(stateRoot, { recursive: true });
+  if (originals.length) {
+    const backup = path.join(stateRoot, 'central-caller-before.json');
+    let saved = []; try { saved = JSON.parse(fs.readFileSync(backup, 'utf8')); } catch {}
+    fs.writeFileSync(backup, JSON.stringify([...saved, ...originals], null, 2), { mode: 0o600 });
+  }
+  for (const write of writes) {
+    const temporary = write.file + '.node-core.' + process.pid + '.tmp';
+    fs.writeFileSync(temporary, write.body, { mode: 0o600 });
+    fs.renameSync(temporary, write.file);
+  }
+  return { ok: true, runtime: 'claude', count: attached, changedFiles: writes.map((w) => w.file) };
+}
+
+// BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
+const desktop = Object.freeze({
+  places({ homeDir, platform, env }) {
+    const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+    const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+    return [env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'), ...(platform === 'darwin'
+      ? ['/Applications/Claude.app', path.join(homeDir, 'Applications', 'Claude.app'), path.join(homeDir, 'Library', 'Application Support', 'Claude')]
+      : platform === 'win32' ? [path.join(local, 'AnthropicClaude'), path.join(local, 'Programs', 'Claude'), path.join(roaming, 'Claude')] : [])];
+  },
+  configRoot({ homeDir, env }) { return env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'); },
+  installerArgs(where) { return []; },
+  // BUIL-2026-11-29-10 P3: the Claude desktop agents this computer can wake, each with the command the Doorbell runs to wake it: a real node program
+  // running claude-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no agent is offered.
+  agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+});
+
+module.exports = {
+  desktop,
+  RUNTIME: 'claude',
+  MARKER,
+  attachClaudeHooks,
+  attach: attachClaudeHooks,
+  deliverPort: (opts) => deliverPort({ settingsFile: path.join(os.homedir(), '.claude', 'settings.json'), ...opts, plug: 'claude' }),
+  registerDoorbell,
+  ringDoorbell,
+};

@@ -108,7 +108,12 @@ function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE
     extras.push({ rel: 'raea/raea.json', from: path.join(raeaDir, 'raea.json'), resource: true });
     extras.push({ rel: 'raea/' + info.archive, from: path.join(raeaDir, info.archive), resource: true });
   }
-  extras.push(...planCentralPackage({ centralTransportDir, centralRuntimePath, target }));
+  // The runtime plugs travel in this repo (packages/nlc-central-transport/plugs), so every build carries them, with or without the private Central package.
+  const plugSource = path.join(root, 'packages', 'nlc-central-transport', 'plugs');
+  const plugExtras = fs.existsSync(plugSource) ? listFiles(plugSource).filter((name) => name.endsWith('.cjs')).map((name) => ({ rel: 'central-transport/plugs/' + name, from: path.join(plugSource, name), resource: !isWin })) : [];
+  const packageExtras = planCentralPackage({ centralTransportDir, centralRuntimePath, target });
+  const packaged = new Set(packageExtras.map((entry) => entry.rel));
+  extras.push(...packageExtras, ...plugExtras.filter((entry) => !packaged.has(entry.rel)));
   return extras;
 }
 
