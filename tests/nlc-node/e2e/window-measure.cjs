@@ -100,7 +100,7 @@ async function main() {
         await evalJs('new Promise(r => { const t = setInterval(() => { if (document.querySelector(".dot")) { clearInterval(t); r(true); } }, 100); })');
         await settle();
         // Make the pulsing dot hold still for the pixel read.
-        await evalJs('(() => { const s = document.createElement("style"); s.textContent = ".dot{animation:none!important}"; document.head.appendChild(s); })()');
+        await evalJs('(() => { const s = document.createElement("style"); s.textContent = ".dot,.dot.reconnecting{animation:none!important;opacity:1!important}"; document.head.appendChild(s); })()');
         await settle();
         const png = await shot(`window-${theme}-${s}.png`);
         const info = await evalJs(`(() => { const r = (e) => { const b = e.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom }; };
