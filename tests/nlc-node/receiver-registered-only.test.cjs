@@ -108,3 +108,29 @@ test('the real state file stays small over a long history for agents that are no
   assert.deepEqual(installation.receiver.stats().errors, {});
   await installation.receiver.stop();
 });
+
+// Found on Felix's PC 30 Nov 2026: a page mixing posts for other agents with one for an agent on the Doorbell was refused ("Recipient admission refused"),
+// because the Node's provider checks a notification against the page it came in (its last event carries the page cursor) and the filtered page no longer is that page.
+test('a page that mixes other agents\' posts with one for a registered agent stages that one and moves the cursor', async (t) => {
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const { createNodeInstallation } = require('../../lib/carrier-receiver-node.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-mixed-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const events = [event('other-1', 1, 'c1'), event('mine', 2, 'c2'), event('other-2', 3, 'c3')];
+  const staged = [];
+  const provider = {
+    admit: () => true,
+    // the real provider's rule: the notification must be in the page it arrived in, and that page ends at its own cursor
+    admitNotification: (id, row, page) => Array.isArray(page.events) && page.events.some((e) => e.eventId === row.eventId) && page.events[page.events.length - 1].cursor === page.cursor,
+    stream: async function* () { await new Promise(() => {}); },
+    catchUp: async ({ cursor }) => (cursor ? { events: [], cursor, hasMore: false, mailReconcile: { hasMore: false, cursor: null } } : { events, cursor: 'c3', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }),
+    content: async (row) => ({ recipientId: row.recipientId, filename: row.filename, digest: row.digest, marker: 'm' }),
+    received: async () => {},
+  };
+  const node = createNodeInstallation({ root: dir, credential: {}, provider, directory: () => [{ agentId: 'mine', sessionId: 's', runtime: 'claude', mailCapabilities: ['agentmail'] }],
+    submit: async ({ row }) => { staged.push(row.recipientId); }, observe: async () => null, resolveNaturalIdentity: async () => null, deliverable: () => true, receiverOptions: { registeredOnly: true, retryMs: 5 } });
+  await node.installation.receiver.catchUp();
+  assert.equal(node.installation.state.loadMetadata().cursor, 'c3', 'the cursor moved past the whole page');
+  assert.deepEqual(Object.values(node.installation.state.load().rows || {}).map((r) => r.row.recipientId), ['mine'], 'only the registered agent\'s post is staged');
+  assert.deepEqual(node.installation.receiver.stats().errors, {});
+  await node.stop();
+});
