@@ -27,7 +27,11 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
   // While this computer's older mail lane still serves its agents, an agent on the Doorbell would be delivered to twice, so only the agents named in
   // <state>/doorbell/allow.json are offered. Once that lane is off (or never existed), every agent is.
   let olderLane = false;
-  try { olderLane = String(JSON.parse(fs.readFileSync(path.join(homeDir, '.codex', 'hooks', 'nlc-central-runtime', 'runtime-env.json'), 'utf8')).NLC_AGENTMAIL_PHASE1_ENABLED) === '1'; } catch { /* no older lane */ }
+  try {
+    const flags = JSON.parse(fs.readFileSync(path.join(homeDir, '.codex', 'hooks', 'nlc-central-runtime', 'runtime-env.json'), 'utf8'));
+    // The older lane serves Claude agents only while its global flag is on AND its Claude setting is not '0' (Codex agents keep it on).
+    olderLane = String(flags.NLC_AGENTMAIL_PHASE1_ENABLED) === '1' && String(flags.NLC_AGENTMAIL_PHASE1_CLAUDE_ENABLED) !== '0';
+  } catch { /* no older lane */ }
   if (olderLane) {
     let allowed = [];
     try { const value = JSON.parse(fs.readFileSync(path.join(stateRoot, 'doorbell', 'allow.json'), 'utf8')); if (value && Array.isArray(value.agents)) allowed = value.agents.filter((id) => typeof id === 'string'); } catch { /* nobody named */ }

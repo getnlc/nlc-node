@@ -57,3 +57,15 @@ test('an agent whose binding file is named by its permanent agent id (and holds 
   fs.writeFileSync(path.join(root, S + '.json'), JSON.stringify({ sessionId: S, agentId: S, name: 'Claude Lead', enabled: true }));
   assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }).map(row => row.agentId).sort(), [P, S].sort());
 });
+
+// Lead 30 Nov 2026: turning the old lane off for Claude is a per-runtime setting in the same file as the global flag; the global flag stays on for Codex.
+test('with the old lane still on globally but off for Claude, every Claude agent is on the Doorbell', t => {
+  const dir = home(t), state = path.join(dir, 'state'), B = '66666666-6666-4666-8666-666666666666', T = '77777777-7777-4777-8777-777777777777';
+  bindings(dir, [{ sessionId: S, agentId: A, name: 'Alpha', enabled: true }, { sessionId: T, agentId: B, name: 'Beta', enabled: true }]);
+  const env = path.join(dir, '.codex', 'hooks', 'nlc-central-runtime'); fs.mkdirSync(env, { recursive: true });
+  const write = (value) => fs.writeFileSync(path.join(env, 'runtime-env.json'), JSON.stringify(value));
+  const ids = () => plug.desktop.agents({ homeDir: dir, env: { NLC_WAKE_NODE: process.execPath }, stateRoot: state }).map(row => row.agentId).sort();
+  write({ NLC_AGENTMAIL_PHASE1_ENABLED: '1' }); assert.deepEqual(ids(), [], 'old lane on for everyone and nobody named');
+  write({ NLC_AGENTMAIL_PHASE1_ENABLED: '1', NLC_AGENTMAIL_PHASE1_CLAUDE_ENABLED: '0' }); assert.deepEqual(ids(), [A, B].sort(), 'off for Claude: every Claude agent');
+  write({ NLC_AGENTMAIL_PHASE1_ENABLED: '1', NLC_AGENTMAIL_PHASE1_CLAUDE_ENABLED: '1' }); assert.deepEqual(ids(), [], 'explicitly on for Claude');
+});
