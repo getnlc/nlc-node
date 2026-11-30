@@ -28,7 +28,9 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
     const named = name.slice(0, -5);
     if (!binding || binding.enabled !== true || !UUID.test(String(binding.sessionId || '')) || !UUID.test(String(binding.agentId || '')) || (binding.sessionId !== named && binding.agentId !== named)) continue;
     if (rows.has(binding.agentId)) continue;
-    rows.set(binding.agentId, { agentId: binding.agentId, sessionId: binding.sessionId, ...(typeof binding.name === 'string' && binding.name.trim() ? { displayName: binding.name.trim().slice(0, 200) } : {}) });
+    // The agent's own conversation record: the Node signs for a post when its marker is written there.
+    const receiptFile = typeof binding.transcriptPath === 'string' && path.isAbsolute(binding.transcriptPath) && binding.transcriptPath.endsWith('.jsonl') ? binding.transcriptPath : null;
+    rows.set(binding.agentId, { agentId: binding.agentId, sessionId: binding.sessionId, ...(receiptFile ? { receiptFile } : {}), ...(typeof binding.name === 'string' && binding.name.trim() ? { displayName: binding.name.trim().slice(0, 200) } : {}) });
   }
   return [...rows.values()];
 }
