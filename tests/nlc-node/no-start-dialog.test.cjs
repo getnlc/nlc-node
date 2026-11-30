@@ -51,3 +51,30 @@ test('Node mail runs the shared receiver registered-only', () => {
   fs.rmSync(root, { recursive: true, force: true });
   assert.equal(captured.receiverOptions.registeredOnly, true);
 });
+
+// Central's own posts are named decision-<hash>.json and carry no time. Such a post is live only after the receiver has finished its first catch-up
+// and opened its stream (found on Felix's PC 30 Nov 2026: with the time-only rule no post to Nex was ever rung).
+test('a post with no time in its name is rung only after the receiver\'s first catch-up is done and its stream is open', () => {
+  const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
+  let captured;
+  const doorbell = { list: () => [{ agentId: 'A', plug: 'p', sessionId: 's', registeredAt: '2026-11-30T03:00:00.000Z' }], ring: async () => ({ ok: true }) };
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-live-'));
+  createNodeMail({ stateRoot: root, credential: {}, doorbell, portBus: { subscribe: () => () => {} }, install: (opts) => { captured = opts; return { installation: {}, async stop() {} }; } });
+  fs.rmSync(root, { recursive: true, force: true });
+  const post = { recipientId: 'A', filename: 'decision-' + 'a'.repeat(64) + '.json' };
+  assert.equal(captured.deliverable(post), false, 'history: read before the stream opened');
+  captured.onStreamStart();
+  assert.equal(captured.deliverable(post), true, 'live: arrives after the stream opened');
+  assert.equal(captured.deliverable({ recipientId: 'B', filename: post.filename }), false, 'never for an agent that is not on the Doorbell');
+  assert.equal(captured.deliverable({ recipientId: 'A', filename: '20261129T235959_x.json' }), false, 'a timed post from before the registration is still history');
+});
+
+test('the Node receiver tells its host when its stream opens', () => {
+  const { createNodeInstallation } = require('../../lib/carrier-receiver-node.cjs');
+  let opened = 0; const streams = [];
+  const provider = { stream: (a) => { streams.push(a); return (async function* () {})(); }, catchUp: async () => ({}), admit: () => true };
+  const node = createNodeInstallation({ root: fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-ss-')), credential: {}, provider, directory: () => [], submit: async () => {}, observe: async () => null, resolveNaturalIdentity: async () => null, onStreamStart: () => { opened++; } });
+  node.installation.receiver; // composed
+  const wrapped = node.provider; wrapped.stream({ cursor: null });
+  assert.equal(opened, 1); assert.equal(streams.length, 1, 'the real stream is still opened');
+});
