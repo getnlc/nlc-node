@@ -26,6 +26,13 @@ test('the Node answers the Memo hook of an agent on its Doorbell with what the r
   assert.deepEqual(f.asked[0], { hook_event_name: 'UserPromptSubmit', trustedBinding: { recipientId: AGENT, naturalTurnId: 'turn-1', boundary: 'UserPromptSubmit', nativeContext: { recipientId: AGENT, runtime: 'fake' } } });
 });
 
+test('a Memo hook that names the agent by its session is answered for the agent itself (the Claude hook on the PC sends the session id)', async (t) => {
+  const f = fixture(t); const module = f.connector.descriptor.create(); await module.start(); await f.register(); await new Promise((r) => setImmediate(r));
+  await f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: 's1' });
+  assert.equal(f.asked[0].trustedBinding.recipientId, AGENT, 'the receiver is asked for the agent, not for its session');
+  assert.equal(f.asked[0].trustedBinding.nativeContext.recipientId, AGENT);
+});
+
 test('the Memo hook is refused for an agent that is not on the Doorbell, before the receiver runs, and for a bad boundary', async (t) => {
   const f = fixture(t); const module = f.connector.descriptor.create(); await module.start(); await f.register(); await new Promise((r) => setImmediate(r));
   await assert.rejects(() => f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: '11111111-1111-4111-8111-111111111111' }), (e) => e.status === 404);
