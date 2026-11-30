@@ -15,7 +15,9 @@ test('the Central module is started even while the mail receiver is still starti
   const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
   let release; const slow = new Promise(resolve => { release = resolve; });
-  const module = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ start: () => slow, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) }).descriptor.create();
+  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ start: () => slow, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const module = connector.descriptor.create();
+  await connector.service.handleDoorbell('register', { agentId: 'agent-1', command: process.execPath, plug: 'fake' }); // the receiver runs only while an agent is on the Doorbell
   const outcome = await Promise.race([module.start().then(() => 'started'), new Promise(resolve => setTimeout(() => resolve('blocked'), 500))]);
   assert.equal(outcome, 'started');
   assert.equal(module.health().mail.state, 'starting');
@@ -38,4 +40,14 @@ test('a post is rung only if it was accepted after the agent was put on the Door
   assert.equal(captured.deliverable(row('20261129T235959_x.json')), false, 'the backlog from before');
   assert.equal(captured.deliverable(row('not-a-time.json')), false, 'unreadable time');
   assert.equal(captured.deliverable({ recipientId: 'unknown', filename: '20261130T030500_x.json' }), false, 'not on the Doorbell');
+});
+
+// The receiver is told that only agents on this Doorbell are its business (so the installation's own history is passed over, not staged or refused).
+test('Node mail runs the shared receiver registered-only', () => {
+  const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
+  let captured;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-regonly-'));
+  createNodeMail({ stateRoot: root, credential: {}, doorbell: { list: () => [], ring: async () => ({ ok: true }) }, portBus: { subscribe: () => () => {} }, install: (opts) => { captured = opts; return { installation: {}, async stop() {} }; } });
+  fs.rmSync(root, { recursive: true, force: true });
+  assert.equal(captured.receiverOptions.registeredOnly, true);
 });

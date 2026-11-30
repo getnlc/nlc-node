@@ -14,22 +14,25 @@ function fixture(t, { credential = true } = {}) {
   const started = [], stopped = [];
   const createMail = args => { started.push(args); return { async start() { args.started = true; }, async stop() { stopped.push(args); } }; };
   const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
-  return { connector, started, stopped, writeCredential, stateRoot };
+  const addAgent = () => connector.service.handleDoorbell('register', { agentId: 'agent-1', command: process.execPath, plug: 'fake' });
+  return { connector, started, stopped, writeCredential, stateRoot, addAgent };
 }
 test('the receiver starts with the connector once the Central connection exists, with the Doorbell and the port bus, and stops with it', async t => {
   const f = fixture(t); const module = f.connector.descriptor.create();
   await module.start();
+  assert.equal(f.started.length, 0, 'no agent is on the Doorbell yet: nothing starts');
+  await f.addAgent(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.started.length, 1);
   const args = f.started[0];
   assert.equal(args.stateRoot, f.stateRoot); assert.equal(args.credential.installationToken, 'tok'); assert.equal(args.credential.localPrincipalDigest, 'a'.repeat(64));
   assert.equal(typeof args.doorbell.ring, 'function'); assert.equal(typeof args.portBus.subscribe, 'function'); assert.equal(args.started, true);
-  await module.start(); assert.equal(f.started.length, 1, 'never started twice');
+  await module.start(); await f.addAgent(); assert.equal(f.started.length, 1, 'never started twice');
   await module.stop(); assert.equal(f.stopped.length, 1);
 });
 test('before the connection exists nothing starts, and the first agent event after it does', async t => {
   const f = fixture(t, { credential: false }); const module = f.connector.descriptor.create();
   await module.start(); assert.equal(f.started.length, 0);
-  f.writeCredential();
+  f.writeCredential(); await f.addAgent();
   await f.connector.service.handleLifecycle({ plug: 'fake', port: 'UserPromptSubmit', input: { hook_event_name: 'UserPromptSubmit' } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.started.length, 1);
@@ -40,15 +43,17 @@ test('the receiver reports running, waiting for a connection, or failed with its
   const none = fixture(t, { credential: false }); const waiting = none.connector.descriptor.create(); await waiting.start();
   assert.equal(waiting.health().mail.state, 'waiting_for_connection');
   assert.equal(JSON.parse(fs.readFileSync(path.join(none.stateRoot, 'mail-status.json'), 'utf8')).state, 'waiting_for_connection');
-  const ok = fixture(t); const running = ok.connector.descriptor.create(); await running.start();
+  const idle = fixture(t); const quiet = idle.connector.descriptor.create(); await quiet.start();
+  assert.equal(quiet.health().mail.state, 'waiting_for_agent', 'a connection but no agent on the Doorbell: the receiver waits, using nothing');
+  const ok = fixture(t); const running = ok.connector.descriptor.create(); await running.start(); await ok.addAgent(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(running.health().mail.state, 'running');
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-fail-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'); fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
   fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[]}};');
   const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
-  const failing = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ async start() { throw new Error('receiver exploded for the test'); }, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) }).descriptor.create();
-  await failing.start();
+  const failConnector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ async start() { throw new Error('receiver exploded for the test'); }, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const failing = failConnector.descriptor.create(); await failing.start(); await failConnector.service.handleDoorbell('register', { agentId: 'agent-1', command: process.execPath, plug: 'fake' }); await new Promise(resolve => setImmediate(resolve));
   assert.equal(failing.health().mail.state, 'failed'); assert.match(failing.health().mail.error, /receiver exploded for the test/);
   assert.match(JSON.parse(fs.readFileSync(path.join(stateRoot, 'mail-status.json'), 'utf8')).error, /receiver exploded for the test/);
 });
