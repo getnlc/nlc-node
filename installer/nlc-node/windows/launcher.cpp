@@ -716,7 +716,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   const bool hostWasRunning = existingReadyRecordIsLive(readReadyRecord());
   if (!hostWasRunning && !startHostAndWait()) {
-    if (!suppressUi) MessageBoxW(nullptr, L"NLC Node could not start. Please try again.", L"NLC Node", MB_OK | MB_ICONWARNING);
+    // Never a dialog on the computer: the failure is recorded in the state folder, where the Node and anyone supporting it can read it.
+    recordWindowState(L"launch-failure.json", "{\"state\":\"host_not_ready\",\"message\":\"NLC Node did not become ready in time.\"}");
     return 1;
   }
 
