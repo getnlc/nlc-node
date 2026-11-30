@@ -33,6 +33,17 @@ test('a Memo hook that names the agent by its session is answered for the agent 
   assert.equal(f.asked[0].trustedBinding.nativeContext.recipientId, AGENT);
 });
 
+test('a session named by two Doorbell entries (the agent and a listing keyed by the session id) is answered for the agent, not for the listing', async (t) => {
+  const f = fixture(t); const module = f.connector.descriptor.create(); await module.start();
+  // The PC Claude plug lists the session itself as an agent whose id is the session id, beside the agent it serves; the alias is registered first.
+  await f.connector.service.handleDoorbell('register', { agentId: 's1', command: process.execPath, plug: 'fake', sessionId: 's1' });
+  await f.register(); await new Promise((r) => setImmediate(r));
+  await f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: 's1' });
+  assert.equal(f.asked[0].trustedBinding.recipientId, AGENT, 'the receiver is asked for the agent, not for the session-named listing');
+  await f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: AGENT, naturalTurnId: 'turn-2' });
+  assert.equal(f.asked[1].trustedBinding.recipientId, AGENT);
+});
+
 test('the Memo hook is refused for an agent that is not on the Doorbell, before the receiver runs, and for a bad boundary', async (t) => {
   const f = fixture(t); const module = f.connector.descriptor.create(); await module.start(); await f.register(); await new Promise((r) => setImmediate(r));
   await assert.rejects(() => f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: '11111111-1111-4111-8111-111111111111' }), (e) => e.status === 404);
