@@ -26,6 +26,7 @@ jobs:
         run: brew install ffmpeg
       - name: Run the NLC Node tests that need no other part of NLC
         continue-on-error: true
+        timeout-minutes: 8
         run: node --test tests/nlc-node/*.test.cjs
       - name: Make a throwaway update key for this test build
         run: |
@@ -68,6 +69,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run the NLC Node tests that need no other part of NLC
         continue-on-error: true
+        timeout-minutes: 8
         shell: pwsh
         run: node --test (Get-ChildItem tests/nlc-node/*.test.cjs | ForEach-Object { $_.FullName })
       - name: Make a throwaway update key for this test build
