@@ -34,3 +34,21 @@ test('before the connection exists nothing starts, and the first agent event aft
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.started.length, 1);
 });
+
+// BUIL-2026-11-29-10 P3: a receiver that fails to start says so. Its state is in the Node's health and in <state>/mail-status.json (the failure's own message).
+test('the receiver reports running, waiting for a connection, or failed with its own message, in health and in mail-status.json', async t => {
+  const none = fixture(t, { credential: false }); const waiting = none.connector.descriptor.create(); await waiting.start();
+  assert.equal(waiting.health().mail.state, 'waiting_for_connection');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(none.stateRoot, 'mail-status.json'), 'utf8')).state, 'waiting_for_connection');
+  const ok = fixture(t); const running = ok.connector.descriptor.create(); await running.start();
+  assert.equal(running.health().mail.state, 'running');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-fail-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'); fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
+  fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[]}};');
+  const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
+  const failing = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ async start() { throw new Error('receiver exploded for the test'); }, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) }).descriptor.create();
+  await failing.start();
+  assert.equal(failing.health().mail.state, 'failed'); assert.match(failing.health().mail.error, /receiver exploded for the test/);
+  assert.match(JSON.parse(fs.readFileSync(path.join(stateRoot, 'mail-status.json'), 'utf8')).error, /receiver exploded for the test/);
+});
