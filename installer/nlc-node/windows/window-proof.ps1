@@ -143,6 +143,17 @@ try {
     Start-Sleep -Seconds 3
     if (@([NodeWin]::Find("NLCNodeWindow")).Count -ne 1) { throw "More than one NLC Node window is open ($theme)." }
     if (@(Get-Process -Name "NLC Node" -ErrorAction SilentlyContinue).Count -ne 1) { throw "More than one NLC Node tray app is running ($theme)." }
+    # Click-away: another program coming to the front closes the flyout (Felix, 30 Nov 11:16 PM SGT: it would not hide).
+    $other = Start-Process -FilePath "notepad.exe" -PassThru
+    $closed = $false
+    for ($n = 0; $n -lt 20; $n++) { Start-Sleep -Milliseconds 500; if (@([NodeWin]::Find("NLCNodeWindow")).Count -eq 0) { $closed = $true; break } }
+    Stop-Process -Id $other.Id -Force -ErrorAction SilentlyContinue
+    if (-not $closed) { throw "The Node window did not close when another program came to the front ($theme)." }
+    Write-Output "click-away: the flyout closed when another program came to the front"
+    # The tray click opens it again.
+    Start-Process -FilePath $launcher | Out-Null
+    [void](Wait-Until { [NodeWin]::Find("NLCNodeWindow") | Select-Object -First 1 } 30 "the NLC Node window to open again")
+    Write-Output "reopened by the tray click"
     Write-Output "$theme proof ok"
   }
   Write-Output "NLC Node tray window opened natively in light and dark."

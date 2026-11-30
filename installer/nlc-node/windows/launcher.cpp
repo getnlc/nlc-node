@@ -246,6 +246,8 @@ static bool webViewStarting = false;
 static bool runtimeMessageShown = false;
 static std::wstring webViewTarget;
 static ULONGLONG flyoutHiddenAt = 0;
+static ULONGLONG flyoutShownAt = 0;
+static HWINEVENTHOOK foregroundHook = nullptr;
 
 static void writeTextFile(const std::wstring& filePath, const std::string& text);
 
@@ -474,6 +476,16 @@ static LRESULT CALLBACK nodeWindowProc(HWND window, UINT message, WPARAM wParam,
   return DefWindowProcW(window, message, wParam, lParam);
 }
 
+// Click-away: the moment any window that is not the flyout becomes the foreground window (a click on the desktop, the taskbar or another
+// program, or Alt+Tab), the flyout closes. Event-driven, no timer; the first 300 ms after it opens are ignored so opening it cannot close it.
+static void CALLBACK onForegroundChanged(HWINEVENTHOOK, DWORD, HWND window, LONG, LONG, DWORD, DWORD) {
+  if (nodeWindow == nullptr || window == nullptr || !IsWindowVisible(nodeWindow)) return;
+  if (GetAncestor(window, GA_ROOT) == nodeWindow) return;
+  if (GetTickCount64() - flyoutShownAt < 300) return;
+  flyoutHiddenAt = GetTickCount64();
+  ShowWindow(nodeWindow, SW_HIDE);
+}
+
 static bool ensureNodeWindow() {
   if (nodeWindow != nullptr) return true;
   HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -509,6 +521,8 @@ static bool ensureNodeWindow() {
 static void showNodeWindow(const std::wstring& url) {
   if (!ensureNodeWindow()) return;
   webViewTarget = url;
+  flyoutShownAt = GetTickCount64();
+  if (foregroundHook == nullptr) foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, onForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
   if (IsIconic(nodeWindow)) ShowWindow(nodeWindow, SW_RESTORE); else ShowWindow(nodeWindow, SW_SHOW);
   SetForegroundWindow(nodeWindow);
   if (webView) navigateWebViewIfNeeded(); else startWebView();
@@ -548,28 +562,40 @@ static Indicator readIndicator() {
   return Indicator::Offline;
 }
 
-static HICON makeDot(COLORREF color) {
-  const int size = 16;
+// The NLC logo as the tray icon, as in the approved mockup's taskbar: a cream square with a dark border, a bold N and a short orange
+// bar at the bottom-left. The connection state is no longer a colour of the icon; it is the dot in the window and the icon's tooltip.
+static HICON makeLogo() {
+  const int size = GetSystemMetrics(SM_CXSMICON) > 0 ? GetSystemMetrics(SM_CXSMICON) : 16;
   HDC screen = GetDC(nullptr);
   HDC dc = CreateCompatibleDC(screen);
   HBITMAP colorBitmap = CreateCompatibleBitmap(screen, size, size);
   HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, nullptr);
-  HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
   HGDIOBJ oldBitmap = SelectObject(dc, colorBitmap);
-  PatBlt(dc, 0, 0, size, size, BLACKNESS);
-  HBRUSH brush = CreateSolidBrush(color);
-  HGDIOBJ oldBrush = SelectObject(dc, brush);
-  Ellipse(dc, 1, 1, size, size);
-  SelectObject(dc, maskBitmap);
-  PatBlt(dc, 0, 0, size, size, WHITENESS);
-  SelectObject(dc, GetStockObject(BLACK_BRUSH));
-  Ellipse(dc, 1, 1, size, size);
-  SelectObject(dc, oldBrush);
+  const COLORREF cream = RGB(0xf4, 0xf4, 0xef), ink = RGB(0x14, 0x18, 0x24), orange = RGB(0xd9, 0x5f, 0x12);
+  HBRUSH creamBrush = CreateSolidBrush(cream), inkBrush = CreateSolidBrush(ink), orangeBrush = CreateSolidBrush(orange);
+  RECT all = { 0, 0, size, size };
+  FillRect(dc, &all, creamBrush);
+  const int line = size >= 24 ? 2 : 1;
+  RECT top = { 0, 0, size, line }, bottom = { 0, size - line, size, size }, left = { 0, 0, line, size }, right = { size - line, 0, size, size };
+  FillRect(dc, &top, inkBrush); FillRect(dc, &bottom, inkBrush); FillRect(dc, &left, inkBrush); FillRect(dc, &right, inkBrush);
+  HFONT font = CreateFontW(-MulDiv(size, 17, 32), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+  HGDIOBJ oldFont = SelectObject(dc, font);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, ink);
+  RECT letter = { 0, -MulDiv(size, 1, 16), size, size - MulDiv(size, 4, 32) };
+  DrawTextW(dc, L"N", 1, &letter, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+  RECT bar = { MulDiv(size, 4, 32), size - MulDiv(size, 5, 32), MulDiv(size, 10, 32), size - MulDiv(size, 3, 32) };
+  FillRect(dc, &bar, orangeBrush);
+  SelectObject(dc, oldFont);
   SelectObject(dc, oldBitmap);
-  SelectObject(dc, oldPen);
+  // The whole square is opaque: an all-zero mask.
+  SelectObject(dc, maskBitmap);
+  PatBlt(dc, 0, 0, size, size, BLACKNESS);
+  SelectObject(dc, oldBitmap);
   ICONINFO iconInfo = { TRUE, 0, 0, maskBitmap, colorBitmap };
   HICON icon = CreateIconIndirect(&iconInfo);
-  DeleteObject(brush);
+  DeleteObject(font);
+  DeleteObject(creamBrush); DeleteObject(inkBrush); DeleteObject(orangeBrush);
   DeleteObject(colorBitmap);
   DeleteObject(maskBitmap);
   DeleteDC(dc);
@@ -578,7 +604,7 @@ static HICON makeDot(COLORREF color) {
 }
 
 static NOTIFYICONDATAW trayIcon = {};
-static HICON dotConnected = nullptr, dotPaused = nullptr, dotOffline = nullptr;
+static HICON logoIcon = nullptr;
 static int shownIndicator = -1;
 static UINT taskbarCreatedMessage = 0;
 
@@ -589,12 +615,12 @@ static void showIndicator(HWND window, bool force) {
   const wchar_t* text = indicator == Indicator::Connected ? L"NLC Node - connected"
     : indicator == Indicator::Paused ? L"NLC Node - paused"
     : L"NLC Node - offline";
-  trayIcon.hIcon = indicator == Indicator::Connected ? dotConnected : indicator == Indicator::Paused ? dotPaused : dotOffline;
+  trayIcon.hIcon = logoIcon;
   trayIcon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
   wcsncpy_s(trayIcon.szTip, text, _TRUNCATE);
   if (!Shell_NotifyIconW(NIM_MODIFY, &trayIcon)) Shell_NotifyIconW(NIM_ADD, &trayIcon);
   SetWindowTextW(window, text);
-  // The Node window wears the same coloured dot in its title bar and on the taskbar.
+  // The same logo for the Node window.
   nodeWindowIcon = trayIcon.hIcon;
   if (nodeWindow != nullptr) {
     SendMessageW(nodeWindow, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(nodeWindowIcon));
@@ -669,9 +695,7 @@ static int runTray(HINSTANCE instance, bool showWindowFirst) {
   RegisterClassW(&windowClass);
   HWND window = CreateWindowExW(0, TRAY_CLASS, L"NLC Node", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
   if (window == nullptr) return 1;
-  dotConnected = makeDot(RGB(34, 197, 94));
-  dotPaused = makeDot(RGB(148, 163, 184));
-  dotOffline = makeDot(RGB(239, 68, 68));
+  logoIcon = makeLogo();
   taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
   trayIcon = {};
   trayIcon.cbSize = sizeof(trayIcon);
@@ -679,7 +703,7 @@ static int runTray(HINSTANCE instance, bool showWindowFirst) {
   trayIcon.uID = 1;
   trayIcon.uCallbackMessage = WM_TRAY;
   trayIcon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-  trayIcon.hIcon = dotOffline;
+  trayIcon.hIcon = logoIcon;
   Shell_NotifyIconW(NIM_ADD, &trayIcon);
   showIndicator(window, true);
   SetTimer(window, TIMER_REFRESH, 2000, nullptr);
