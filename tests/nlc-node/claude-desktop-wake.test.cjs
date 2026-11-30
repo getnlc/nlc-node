@@ -49,3 +49,11 @@ test('while the old mail lane still serves this computer, only the agents named 
   flag('0'); assert.deepEqual(ids(), [A, B].sort(), 'old lane off: every agent');
   flag(null); assert.deepEqual(ids(), [A, B].sort(), 'no old lane at all: every agent');
 });
+test('an agent whose binding file is named by its permanent agent id (and holds the live session) is listed once, by that id', t => {
+  const dir = home(t), P = '88888888-8888-4888-8888-888888888888';
+  const root = path.join(dir, '.codex', 'gateway-runtime', 'claude-agent-bindings'); fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, P + '.json'), JSON.stringify({ sessionId: S, agentId: P, name: 'Lead', enabled: true }));
+  fs.writeFileSync(path.join(root, P + '.state.json'), JSON.stringify({ anything: true }));
+  fs.writeFileSync(path.join(root, S + '.json'), JSON.stringify({ sessionId: S, agentId: S, name: 'Claude Lead', enabled: true }));
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }).map(row => row.agentId).sort(), [P, S].sort());
+});

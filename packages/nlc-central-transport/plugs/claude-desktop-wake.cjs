@@ -24,7 +24,9 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
     if (!name.endsWith('.json') || !UUID.test(name.slice(0, -5))) continue;
     let binding;
     try { binding = JSON.parse(fs.readFileSync(path.join(bindingsDir({ homeDir, env }), name), 'utf8')); } catch { continue; }
-    if (!binding || binding.enabled !== true || binding.sessionId !== name.slice(0, -5) || !UUID.test(String(binding.agentId || ''))) continue;
+    // A file is named by a session (its own agent) or by a permanent agent id (it then names the live session now linked to that agent).
+    const named = name.slice(0, -5);
+    if (!binding || binding.enabled !== true || !UUID.test(String(binding.sessionId || '')) || !UUID.test(String(binding.agentId || '')) || (binding.sessionId !== named && binding.agentId !== named)) continue;
     if (rows.has(binding.agentId)) continue;
     rows.set(binding.agentId, { agentId: binding.agentId, sessionId: binding.sessionId, ...(typeof binding.name === 'string' && binding.name.trim() ? { displayName: binding.name.trim().slice(0, 200) } : {}) });
   }
