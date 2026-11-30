@@ -62,3 +62,24 @@ test('the Claude desktop plug names each agent\'s own record as its record file'
   const rows = require('../../packages/nlc-central-transport/plugs/claude-desktop-wake.cjs').listAgents({ env: { NLC_CLAUDE_BINDINGS_DIR: bindings } });
   assert.equal(rows[0].receiptFile, record);
 });
+
+test('a Memo the agent\'s hook was given is signed for from the agent\'s own record: the receiver is asked to confirm it when the record changes, with no timer', async (t) => {
+  const file = recordFile('memo'); t.after(() => fs.rmSync(file, { force: true }));
+  fs.writeFileSync(file, line('earlier', '2026-11-30T07:00:00.000Z'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-memo-sign-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const confirmed = [];
+  const doorbell = { list: () => [{ agentId: AGENT, plug: 'claude', sessionId: SESSION, registeredAt: '2026-11-30T03:00:00.000Z', receiptFile: file }], ring: async () => ({ ok: true }) };
+  const mail = createNodeMail({ stateRoot: root, credential: {}, doorbell, portBus: { subscribe: () => () => {} }, install: () => ({
+    installation: { receiver: { recover: async () => {}, drain: async () => {} } },
+    naturalHook: async () => ({ receipts: [{ identity: 'x', marker: MARKER, naturalTurnId: 'turn-1' }], hookSpecificOutput: { additionalContext: 'MEMO' } }),
+    reconcileMemos: async (id) => { const inRecord = fs.readFileSync(file, 'utf8').includes(MARKER); if (inRecord) confirmed.push(id); return { checked: 1, confirmed: inRecord ? 1 : 0 }; },
+    async stop() {},
+  }) });
+  const answer = await mail.naturalHook({ hook_event_name: 'UserPromptSubmit', trustedBinding: { recipientId: AGENT, naturalTurnId: 'turn-1', boundary: 'UserPromptSubmit', nativeContext: { recipientId: AGENT } } });
+  assert.equal(answer.hookSpecificOutput.additionalContext, 'MEMO', 'the hook answer is passed through unchanged');
+  assert.deepEqual(confirmed, [], 'not in the record yet');
+  fs.appendFileSync(file, line('[Memo] ' + MARKER, '2026-11-30T10:26:50.000Z'));
+  for (let i = 0; i < 40 && !confirmed.length; i++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(confirmed, [AGENT], 'the receiver was asked to confirm the Memo for the agent once its marker was in the record');
+  await mail.stop();
+});
