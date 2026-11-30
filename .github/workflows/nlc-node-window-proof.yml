@@ -5,7 +5,7 @@ name: NLC Node window proof (unsigned)
 on:
   workflow_dispatch:
   push:
-    branches: [pc03-proof, win-native-window]
+    branches: [pc03-proof, win-native-window, node-window-mockup]
 
 permissions:
   contents: read
