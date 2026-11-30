@@ -101,6 +101,7 @@ async function main() {
         await settle();
         // Make the pulsing dot hold still for the pixel read.
         await evalJs('(() => { const s = document.createElement("style"); s.textContent = ".dot{animation:none!important}"; document.head.appendChild(s); })()');
+        await settle();
         const png = await shot(`window-${theme}-${s}.png`);
         const info = await evalJs(`(() => { const r = (e) => { const b = e.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom }; };
           const dot = document.querySelector('.dot'); const host = document.querySelector('[data-role="host"]'); const st = document.querySelector('.status');
