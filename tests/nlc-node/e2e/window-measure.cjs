@@ -77,7 +77,7 @@ async function main() {
   const win = createWindow({ grants, actionLog: { tools: { log_recent: async () => [] } }, connectionState: conn, machineName: HOST });
   const server = await startLoopbackServer({ token: TOKEN, getIdentity: () => ({}), getModules: () => [], getReadiness: () => ({ state: 'ready' }), windowPage: win.windowPage, windowApi: win.windowApi });
   const browser = await launch();
-  const results = []; const failures = [];
+  const results = []; const failures = []; let loads = 0;
   const check = (ok, what) => { results.push(`${ok ? 'PASS' : 'FAIL'}  ${what}`); if (!ok) failures.push(what); };
   try {
     const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
@@ -94,7 +94,9 @@ async function main() {
       await page('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
       for (const s of ['connected', 'paused', 'reconnecting', 'offline']) {
         paused = s === 'paused'; state = s === 'paused' ? 'connected' : s;
-        await page('Page.navigate', { url: `http://127.0.0.1:${server.port}/window#k=${TOKEN}` });
+        // A fresh load for every state (a new query each time, after a blank page), never a same-address hash change.
+        await page('Page.navigate', { url: 'about:blank' });
+        await page('Page.navigate', { url: `http://127.0.0.1:${server.port}/window?n=${++loads}#k=${TOKEN}` });
         await evalJs('new Promise(r => { const t = setInterval(() => { if (document.querySelector(".dot")) { clearInterval(t); r(true); } }, 100); })');
         await settle();
         // Make the pulsing dot hold still for the pixel read.
