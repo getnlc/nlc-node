@@ -55,7 +55,7 @@ func openWindow(recordOnly: Bool) {
     NodeWindow.shared.show(url)
 }
 
-// The Node window: a small native popover under the menu-bar icon holding the host's loopback page.
+// The Node window: the approved 422 x 372 flyout under the menu-bar icon holding the host's loopback page.
 // It follows the system light / dark setting by itself and never opens a browser tab.
 final class NodeWindow: NSObject, WKNavigationDelegate {
     static let shared = NodeWindow()
@@ -65,13 +65,13 @@ final class NodeWindow: NSObject, WKNavigationDelegate {
 
     func show(_ url: URL) {
         if webView == nil {
-            let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 620))
+            let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 422, height: 372))
             view.navigationDelegate = self
             view.setValue(false, forKey: "drawsBackground")
             let controller = NSViewController()
             controller.view = view
             popover.contentViewController = controller
-            popover.contentSize = NSSize(width: 400, height: 620)
+            popover.contentSize = NSSize(width: 422, height: 372)
             popover.behavior = .transient
             webView = view
         }

@@ -1,0 +1,43 @@
+name: NLC Node window measurements (no window shown)
+
+# Draws the real Node window page with a real browser engine that shows no window, then reads the pixels: the 1 px border on all four
+# sides, one solid dot with no halo to the right of the computer name, no status word and the tooltip on hover, the dot centre within
+# 1 px of the middle of the capital letters, and the dot colour per state, in dark and in light. Keeps the screenshots.
+on:
+  workflow_dispatch:
+  push:
+    branches: [node-window-mockup]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: Window measurements on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+      - name: Window tests
+        run: node --test tests/nlc-node/window.test.cjs tests/nlc-node/window-flyout.test.cjs tests/nlc-node/window-assets.test.cjs tests/nlc-node/window-agent-folder.test.cjs
+      - name: Measure the page (Windows, Chrome)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: node tests/nlc-node/e2e/window-measure.cjs --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe" --out "$env:RUNNER_TEMP\measure"
+      - name: Measure the page (Linux, Chrome)
+        if: runner.os == 'Linux'
+        run: node tests/nlc-node/e2e/window-measure.cjs --chrome "$(command -v google-chrome)" --out "${RUNNER_TEMP}/measure"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NLC-Node-window-measurements-${{ matrix.os }}
+          path: ${{ runner.temp }}/measure/*
+          if-no-files-found: warn
+          retention-days: 14

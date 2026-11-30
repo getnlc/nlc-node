@@ -73,17 +73,17 @@ test('the page loads without a key but shows no data; data and every POST need t
   } finally { await t.server.close(); }
 });
 
-test('U02: after connecting the window has exactly four things and no pairing box', async () => {
+test('U02: after connecting the window has the header, the folders, the Pause button and the Activity page, and no pairing box', async () => {
   const t = await boot({ state: 'connected', folders: ['/Users/amy/Footage'] });
   try {
     const html = await t.view();
     assert.equal(count(html, /role="status"/g), 1, 'one connection indicator');
     assert.equal(count(html, /aria-label="Shared folders"/g), 1);
-    assert.equal(count(html, /role="switch"/g), 1, 'one pause switch');
+    assert.equal(count(html, /data-action="pause"/g), 1, 'one Pause button');
     assert.equal(count(html, /aria-label="Recent activity"/g), 1);
     assert.equal(count(html, /<form/g), 0, 'no pairing box once paired');
-    assert.equal(count(html, /<section/g), 4);
-    assert.match(visible(html), /Connected/);
+    assert.equal(count(html, /<section/g), 2, 'folders and activity, no cards');
+    assert.doesNotMatch(visible(html), /Connected/, 'the dot carries the state, not a word');
     assert.match(visible(html), /Amy&#39;s MacBook/);
     assert.match(html, /class="dot connected"/);
   } finally { await t.server.close(); }
@@ -97,8 +97,8 @@ test('indicator: grey when paused or not paired yet, red when offline', async ()
     await t.post('/v1/window/pause', { paused: true });
     const paused = await t.view();
     assert.match(paused, /class="dot paused"/);
-    assert.match(paused, /aria-checked="true"/);
-    assert.match(visible(paused), /Paused/);
+    assert.match(paused, /aria-pressed="true"/);
+    assert.match(visible(paused), /Resume file access/);
   } finally { await t.server.close(); }
 });
 
@@ -115,7 +115,7 @@ test('first run: the pairing box shows only while unpaired, with the plain instr
     assert.equal(out.ok, true);
     const after = await t.view();
     assert.equal(count(after, /<form/g), 0);
-    assert.match(visible(after), /Connected/);
+    assert.match(after, /class="dot connected"/, 'now connected: the dot says so');
   } finally { await t.server.close(); }
 });
 
@@ -178,12 +178,12 @@ test('G03: Remove takes the folder out of the list; removing a missing one says 
 test('Pause switch turns file access off and back on', async () => {
   const t = await boot();
   try {
-    assert.match(await t.view(), /aria-checked="false"/);
+    assert.match(await t.view(), /aria-pressed="false"/);
     await t.post('/v1/window/pause', { paused: true });
     assert.equal(t.f.grants.isPaused(), true);
     await t.post('/v1/window/pause', { paused: false });
     assert.equal(t.f.grants.isPaused(), false);
-    assert.match(await t.view(), /aria-checked="false"/);
+    assert.match(await t.view(), /aria-pressed="false"/);
   } finally { await t.server.close(); }
 });
 
@@ -234,43 +234,19 @@ function declarations(css) {
   return out;
 }
 
-test('U01: every colour in the window is a colour from the NLC token map (or an alias of one); no new radius or text size', () => {
+test('U01: every colour in the window is a token from tokens.css, the colours of the approved mockup (Felix, 30 Nov 2026); no raw colour in window.css', () => {
   const tokenNames = new Set(declarations(tokensCss).filter(([n]) => n.startsWith('--')).map(([n]) => n));
-  assert.ok(tokenNames.size >= 9);
+  assert.ok(tokenNames.size >= 15);
   const decls = declarations(windowCss);
-  const aliases = new Map(decls.filter(([n]) => n.startsWith('--')));
-  const resolves = (name, seen = new Set()) => {
-    if (tokenNames.has(name)) return true;
-    if (seen.has(name) || !aliases.has(name)) return false;
-    seen.add(name);
-    const inner = aliases.get(name).match(/^var\((--[a-z-]+)\)$/);
-    return Boolean(inner) && resolves(inner[1], seen);
-  };
-  const colourProps = /^(color|background|background-color|border|border-top|border-color|outline|fill|stroke|box-shadow|--win-.*)$/;
+  const colourProps = /^(color|background|background-color|border|border-top|border-bottom|border-color|outline|fill|stroke|box-shadow)$/;
   const named = /\b(red|green|blue|white|black|gray|grey|orange|yellow|purple|pink|silver|navy|teal)\b/i;
   for (const [name, value] of decls) {
     if (!colourProps.test(name)) continue;
-    for (const m of value.matchAll(/var\((--[a-z-]+)\)/g)) assert.ok(resolves(m[1]), `${name}: ${m[1]} is not in the token map`);
+    for (const m of value.matchAll(/var\((--[a-z-]+)\)/g)) assert.ok(tokenNames.has(m[1]), `${name}: ${m[1]} is not in tokens.css`);
     const rest = value.replace(/var\(--[a-z-]+\)/g, '');
+    if (name === 'box-shadow') continue; // only the tooltip, toast and flyout shadows (rgba black), never a halo on the dot
     assert.ok(!/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i.test(rest), `${name}: raw colour in "${value}"`);
     assert.ok(!named.test(rest.replace(/\b(solid|none|transparent|inherit)\b/g, '')), `${name}: named colour in "${value}"`);
-  }
-  // The token copy matches the product's own map, so the window can never drift from it.
-  const productCss = path.join(__dirname, '..', '..', 'ui', 'public', 'css', 'style.css');
-  if (fs.existsSync(productCss)) {
-    // The product now keeps its colours in numbered --k-* tokens across the css folder; a window colour must be one of them.
-    const cssFolder = path.dirname(productCss);
-    const mapFiles = [productCss, path.join(cssFolder, 'themes', 'dark.css')].filter((f) => fs.existsSync(f));
-    const product = mapFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n').toLowerCase();
-    for (const [name, value] of declarations(tokensCss).filter(([n]) => n.startsWith('--'))) {
-      const literal = /^#[0-9a-f]{3,8}$/i.test(value.trim());
-      assert.ok(literal ? product.includes(value.trim().toLowerCase()) : true, `${name}: ${value} differs from the NLC colour map`);
-    }
-    for (const prop of ['border-radius', 'font-size']) {
-      for (const [name, value] of decls.filter(([n]) => n === prop)) {
-        assert.ok(product.includes(`${name}: ${value}`), `${prop} ${value} is not used anywhere in NLC`);
-      }
-    }
   }
 });
 
@@ -301,7 +277,7 @@ test('when another copy of NLC Node took over, the window says so in plain words
   try {
     const text = visible(await t.view());
     assert.match(text, /Another copy of NLC Node took over/);
-    assert.equal(count(await t.view(), /class="card pair"/g), 0, 'no code box: this computer is already paired');
+    assert.equal(count(await t.view(), /class="pair"/g), 0, 'no code box: this computer is already paired');
   } finally { await t.server.close(); }
 });
 
@@ -338,7 +314,7 @@ test('Y4: after the dashboard disconnected this computer the window says Disconn
     assert.match(text, /This computer was disconnected\. Press Allow on the Installations page in NLC Central, next to this computer, to connect it again\./);
     assert.doesNotMatch(text, /your assistant gave you/);
     assert.doesNotMatch(text, /Not connected yet/);
-    assert.equal(count(html, /class="card pair"/g), 1, 'the pairing box is there');
+    assert.equal(count(html, /class="pair"/g), 1, 'the pairing box is there');
     assert.match(html, /class="dot offline"/);
     for (const word of ['token', 'grant', 'module', 'websocket', 'endpoint']) assert.ok(!text.toLowerCase().includes(word), word);
   } finally { await t.server.close(); }

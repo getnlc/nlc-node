@@ -22,6 +22,17 @@ public static class NodeWin {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+  // Window style bits of the first visible window of the class (GWL_STYLE = -16).
+  public static long StyleOf(string className) {
+    long found = 0;
+    EnumWindows((h, l) => {
+      var c = new StringBuilder(256); GetClassName(h, c, 256);
+      if (c.ToString() == className && IsWindowVisible(h)) { found = (uint)GetWindowLong(h, -16); return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   // Visible top-level windows of the given class: "pid|title|left,top,right,bottom".
   public static List<string> Find(string className) {
@@ -101,6 +112,16 @@ try {
     $parts = $window.Split("|")
     Write-Output "native window: owner process id $($parts[0]), title '$($parts[1])', rectangle $($parts[2])"
     if ([int]$parts[0] -ne $tray.Id) { throw "The window belongs to process $($parts[0]), not the NLC Node tray app $($tray.Id) ($theme)." }
+    # The approved flyout: no title bar, no resize frame, 422 x 372 at the bottom-right of the work area (dpi 96 on the runner).
+    $style = [NodeWin]::StyleOf("NLCNodeWindow")
+    Write-Output ("window style bits: 0x{0:X}" -f $style)
+    if (($style -band 0xC00000L) -ne 0) { throw "The Node window still has a title bar ($theme)." }
+    if (($style -band 0x40000L) -ne 0) { throw "The Node window still has a resize frame ($theme)." }
+    $box = @($parts[2].Split(",") | ForEach-Object { [int]$_ })
+    $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    if (($box[2] - $box[0]) -ne 422 -or ($box[3] - $box[1]) -ne 372) { throw "The Node window is not 422 x 372: $($box -join ',') ($theme)." }
+    if ([math]::Abs($work.Right - $box[2]) -gt 16 -or [math]::Abs($work.Bottom - $box[3]) -gt 16) { throw "The Node window is not at the bottom-right of the work area: $($box -join ',') ($theme)." }
+    Write-Output "flyout: frameless, 422 x 372, at the bottom-right of the work area"
     $loaded = Wait-Until {
       $p = Join-Path $stateRoot "window-loaded.txt"
       if (Test-Path $p) { (Get-Content -Raw $p).Trim() }

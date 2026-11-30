@@ -1,6 +1,14 @@
-/* Copy of the NLC colour token map (ui/public/css/style.css :root). Colours only; the window adds no colours of its own. */
+/* The NLC Node window colours (the approved mockup, 30 Nov 2026): dark by default, light when the system is light.
+   Every colour in window.css is one of these. */
 :root {
-  --bg: #0d1117; --surface: #161b22; --border: #30363d;
-  --text: #e6edf3; --text-dim: #8b949e; --accent: #58a6ff;
-  --accent-dim: #1f6feb; --danger: #f85149; --success: #3fb950;
+  --bg: #1e2025; --bar: #17181c; --fg: #eceef2; --mute: #8d939e; --line: #2d3037; --hover: #272a31;
+  --accent: #4c9bff; --accent-fg: #06121f; --ok: #34c759; --warn: #f5a524; --warn-bg: #3a2c0e; --warn-fg: #ffc766;
+  --bad: #ff5d5d; --btn: #2a2d34; --tip-bg: #0d0e11; --tip-fg: #eceef2; --toast-link: #7db8ff; --toast-hover: rgba(255, 255, 255, .1);
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f3f4f7; --bar: #e9ebef; --fg: #1c1e22; --mute: #6a707b; --line: #d9dce2; --hover: #e6e9ee;
+    --accent: #1f6fe0; --accent-fg: #ffffff; --ok: #1f9d46; --warn: #b26a00; --warn-bg: #fdecc8; --warn-fg: #b26a00;
+    --bad: #d13438; --btn: #ffffff; --tip-bg: #25272c; --tip-fg: #f4f5f7; --toast-link: #7db8ff; --toast-hover: rgba(255, 255, 255, .1);
+  }
 }

@@ -231,8 +231,10 @@ static void writeTextFile(const std::wstring& filePath, const std::string& text)
 }
 
 // ---- The Node window: the tray app's own native window holding the host's loopback page (a WebView2 control) ----
-// It never starts Edge or a browser. It follows the Windows light / dark setting, stays resident when closed
-// (closing hides it, Quit from the tray ends it) and sends links that leave the Node to the default browser.
+// It is a frameless flyout, like the Windows volume or network flyouts: no title bar, no buttons, a one pixel border drawn by the page,
+// opened flush above the taskbar at the bottom-right. It closes when the person clicks elsewhere or presses Escape and stays resident
+// (Quit from the tray ends it). It never starts Edge or a browser, follows the Windows light / dark setting and sends links that
+// leave the Node to the default browser.
 static const wchar_t* NODE_WINDOW_CLASS = L"NLCNodeWindow";
 static const wchar_t* NODE_WINDOW_TITLE = L"NLC Node";
 static const wchar_t* WEBVIEW2_RUNTIME_PAGE = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
@@ -243,6 +245,7 @@ static ComPtr<ICoreWebView2> webView;
 static bool webViewStarting = false;
 static bool runtimeMessageShown = false;
 static std::wstring webViewTarget;
+static ULONGLONG flyoutHiddenAt = 0;
 
 static void writeTextFile(const std::wstring& filePath, const std::string& text);
 
@@ -265,7 +268,7 @@ static bool systemUsesDarkApps() {
 }
 
 // The same colours as the page's own light and dark sets (lib/nlc-node/ui/tokens.css --bg), so no white flash shows in dark.
-static COLORREF pageBackground(bool dark) { return dark ? RGB(0x0d, 0x11, 0x17) : RGB(0xf6, 0xf5, 0xf2); }
+static COLORREF pageBackground(bool dark) { return dark ? RGB(0x1e, 0x20, 0x25) : RGB(0xf3, 0xf4, 0xf7); }
 
 static UINT windowDpi(HWND window) {
   typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
@@ -381,6 +384,16 @@ static void startWebView() {
                   }
                   return S_OK;
                 }).Get(), &token);
+              // The page asks to be closed with Escape.
+              webView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                  LPWSTR message = nullptr;
+                  if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message != nullptr) {
+                    if (wcscmp(message, L"dismiss") == 0 && nodeWindow != nullptr) { flyoutHiddenAt = GetTickCount64(); ShowWindow(nodeWindow, SW_HIDE); }
+                    CoTaskMemFree(message);
+                  }
+                  return S_OK;
+                }).Get(), &token);
               // Records that the page finished loading inside the window (its title), for verification runs.
               webView->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
                 [](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
@@ -415,13 +428,19 @@ static LRESULT CALLBACK nodeWindowProc(HWND window, UINT message, WPARAM wParam,
     case WM_SIZE:
       fitWebViewToWindow();
       return 0;
-    case WM_GETMINMAXINFO: {
-      const UINT dpi = windowDpi(window);
-      MINMAXINFO* limits = reinterpret_cast<MINMAXINFO*>(lParam);
-      limits->ptMinTrackSize.x = MulDiv(360, dpi, 96);
-      limits->ptMinTrackSize.y = MulDiv(480, dpi, 96);
+    case WM_ACTIVATE:
+      // Clicking another program closes the flyout (the Node keeps running in the tray). Focus going to nothing, or to this
+      // program's own tray menu, keeps it open.
+      if (LOWORD(wParam) == WA_INACTIVE) {
+        HWND next = reinterpret_cast<HWND>(lParam);
+        DWORD nextProcess = 0;
+        if (next != nullptr) GetWindowThreadProcessId(next, &nextProcess);
+        if (next != nullptr && nextProcess != GetCurrentProcessId() && IsWindowVisible(window)) {
+          flyoutHiddenAt = GetTickCount64();
+          ShowWindow(window, SW_HIDE);
+        }
+      }
       return 0;
-    }
     case WM_DPICHANGED: {
       const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
       SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -463,21 +482,22 @@ static bool ensureNodeWindow() {
   windowClass.hInstance = instance;
   windowClass.lpszClassName = NODE_WINDOW_CLASS;
   windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  windowClass.style = CS_DROPSHADOW;
   RegisterClassW(&windowClass);
   const UINT dpi = windowDpi(nullptr);
   RECT work;
   SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-  // A phone-shaped column like the Mac popover (400 x 620), opened above the tray in the bottom-right corner.
-  RECT frame = { 0, 0, MulDiv(420, dpi, 96), MulDiv(640, dpi, 96) };
-  const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME;
-  AdjustWindowRectEx(&frame, style, FALSE, 0);
-  const int width = frame.right - frame.left;
-  const int height = frame.bottom - frame.top;
+  // The approved flyout is 422 x 372, opened above the taskbar in the bottom-right corner. No frame: the page draws its own border.
+  const DWORD style = WS_POPUP | WS_CLIPCHILDREN;
+  const int width = MulDiv(422, dpi, 96);
+  const int height = MulDiv(372, dpi, 96);
   const int margin = MulDiv(12, dpi, 96);
   const int x = max(work.left, work.right - width - margin);
   const int y = max(work.top, work.bottom - height - margin);
-  nodeWindow = CreateWindowExW(0, NODE_WINDOW_CLASS, NODE_WINDOW_TITLE, style, x, y, width, height, nullptr, nullptr, instance, nullptr);
+  nodeWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, NODE_WINDOW_CLASS, NODE_WINDOW_TITLE, style, x, y, width, height, nullptr, nullptr, instance, nullptr);
   if (nodeWindow == nullptr) return false;
+  const int rounded = 2; // DWMWCP_ROUND
+  DwmSetWindowAttribute(nodeWindow, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &rounded, sizeof(rounded));
   if (nodeWindowIcon != nullptr) {
     SendMessageW(nodeWindow, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(nodeWindowIcon));
     SendMessageW(nodeWindow, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(nodeWindowIcon));
@@ -610,6 +630,8 @@ static LRESULT CALLBACK trayProc(HWND window, UINT message, WPARAM wParam, LPARA
       return 0;
     case WM_TRAY:
       if (LOWORD(lParam) == WM_LBUTTONUP || LOWORD(lParam) == WM_LBUTTONDBLCLK) {
+        // The click on the tray icon took focus from the open flyout and so already closed it: that click closes, it does not reopen.
+        if (GetTickCount64() - flyoutHiddenAt < 400) return 0;
         openWindow(false);
       } else if (LOWORD(lParam) == WM_RBUTTONUP) {
         HMENU menu = CreatePopupMenu();
