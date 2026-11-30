@@ -15,7 +15,7 @@ function fixture(t, agents) {
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
   const started = [];
   const createMail = args => { started.push(args); return { async start() {}, async stop() {} }; };
-  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], agentWindowMs: 0, createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   return { connector, started, list, stateRoot };
 }
 const ids = f => f.started[0].doorbell.list().map(e => e.agentId).sort();
