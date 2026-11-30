@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NLC Node Window Mockup</title>
+<style>
+  :root { --page-bg:#16181d; --page-fg:#e8eaee; --page-mute:#9aa0ab; --page-line:#2a2e36; --accent:#4c9bff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--page-bg); color:var(--page-fg); font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; }
+  header.page { padding:20px 24px 4px; max-width:1500px; margin:0 auto; }
+  header.page h1 { font-size:18px; margin:0 0 2px; font-weight:600; }
+  header.page p { margin:0; color:var(--page-mute); font-size:13px; }
+  .stage { display:flex; flex-wrap:wrap; gap:32px; justify-content:center; align-items:flex-start; padding:20px 24px 12px; max-width:1500px; margin:0 auto; }
+  .col { width:422px; max-width:100%; }
+  .col h2 { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--page-mute); margin:0 0 8px; font-weight:600; }
+  .col h2 b { color:var(--page-fg); font-weight:600; }
+  .demo { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:10px; font-size:12px; color:var(--page-mute); }
+  .demo button { background:transparent; color:var(--page-fg); border:1px solid var(--page-line); border-radius:6px; padding:3px 9px; font:inherit; cursor:pointer; }
+  .demo button[aria-pressed="true"] { background:var(--accent); border-color:var(--accent); color:#06121f; }
+  .demo button:hover { border-color:var(--page-mute); }
+  .notes { max-width:1100px; margin:8px auto 40px; padding:0 24px; display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:28px; }
+  .notes h3 { font-size:13px; margin:0 0 8px; }
+  .notes ul { margin:0; padding-left:18px; color:var(--page-mute); font-size:13px; }
+  .notes li { margin-bottom:4px; }
+  .notes li b { color:var(--page-fg); font-weight:600; }
+  .before-frame img { display:block; width:422px; max-width:100%; height:auto; border:1px solid var(--page-line); }
+
+  /* ====== The window (After) ====== */
+  .win { --bg:#1e2025; --bar:#17181c; --fg:#eceef2; --mute:#8d939e; --line:#2d3037; --hover:#272a31; --accent:#4c9bff; --accent-fg:#06121f; --ok:#34c759; --warn:#f5a524; --warn-bg:#3a2c0e; --bad:#ff5d5d; --btn:#2a2d34; --tip-bg:#0d0e11; --tip-fg:#eceef2;
+    width:422px; max-width:100%; height:372px; position:relative; display:flex; flex-direction:column; overflow:hidden; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:8px; box-shadow:0 12px 32px rgba(0,0,0,.45); font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif; font-size:13px; line-height:1.35; user-select:none; }
+  .win.light { --bg:#f3f4f7; --bar:#e9ebef; --fg:#1c1e22; --mute:#6a707b; --line:#d9dce2; --hover:#e6e9ee; --accent:#1f6fe0; --accent-fg:#fff; --ok:#1f9d46; --warn:#b26a00; --warn-bg:#fdecc8; --bad:#d13438; --btn:#fff; --tip-bg:#25272c; --tip-fg:#f4f5f7; box-shadow:0 12px 32px rgba(0,0,0,.25); }
+  .win button { font:inherit; color:inherit; cursor:default; }
+  .win button:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+
+  .hdr { flex:none; display:flex; flex-direction:row; align-items:center; gap:12px; background:var(--bar); border-bottom:1px solid var(--line); padding:10px 14px; }
+  .hdr .brand { display:flex; align-items:center; gap:9px; }
+  .hdr .mark { width:18px; height:18px; display:block; flex:none; border-radius:4px; }
+  .hdr .name { font-size:13px; font-weight:600; }
+
+  /* tray scene: flyout opens flush above the taskbar, bottom-right */
+  .scene { width:422px; max-width:100%; background:linear-gradient(160deg,#2b3a55,#1a2236 60%,#2a2038); border:1px solid var(--page-line); display:flex; flex-direction:column; align-items:flex-end; padding-top:14px; }
+  .scene.light { background:linear-gradient(160deg,#cfe0f7,#e7ecf6 60%,#f1e4f0); }
+  .scene .win { margin-right:12px; margin-bottom:12px; box-shadow:0 8px 24px rgba(0,0,0,.4); }
+  .status .dot { box-shadow:none !important; transform:translateY(1px); } /* one solid dot, no halo ring; centred on the capital letters (measured), not the line box */
+  .status .state { display:none; } /* the dot carries the state; the words live in the tooltip */
+  .taskbar { width:100%; height:40px; display:flex; align-items:center; justify-content:flex-end; gap:2px; padding:0 6px; background:#14161b; border-top:1px solid #2a2e36; color:#e8eaee; font-size:11px; }
+  .scene.light .taskbar { background:#eceff4; border-top-color:#d3d7de; color:#1c1e22; }
+  .taskbar .ti { width:30px; height:30px; display:grid; place-items:center; border-radius:5px; }
+  .taskbar .ti svg { width:14px; height:14px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; opacity:.8; }
+  .taskbar .ti.nlc { background:rgba(128,128,128,.28); position:relative; }
+  .taskbar .ti.nlc::before { content:""; position:absolute; top:-5px; left:50%; width:6px; height:6px; background:inherit; transform:translateX(-50%) rotate(45deg); }
+  .taskbar .ti.nlc .mark { width:18px; height:18px; display:block; opacity:1; stroke:none; }
+  .taskbar .clock { text-align:right; line-height:1.2; padding:0 8px 0 6px; }
+
+  .views { position:relative; flex:1; overflow:hidden; }
+  .view { position:absolute; inset:0; display:flex; flex-direction:column; transition:transform .22s ease, opacity .22s ease; }
+  .view.activity { transform:translateX(100%); opacity:0; pointer-events:none; background:var(--bg); }
+  .win.show-activity .view.main { transform:translateX(-12%); opacity:0; pointer-events:none; }
+  .win.show-activity .view.activity { transform:none; opacity:1; pointer-events:auto; }
+
+  /* status line */
+  .status { height:20px; flex:1; min-width:0; display:flex; align-items:center; justify-content:flex-end; gap:7px; padding:0; position:relative; font-size:12px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--ok); flex:none; box-shadow:0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+  .status.reconnecting .dot { background:var(--warn); box-shadow:0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); animation:pulse 1.1s ease-in-out infinite; }
+  .status.paused .dot { background:var(--warn); box-shadow:0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
+  .status.offline .dot { background:var(--bad); box-shadow:0 0 0 3px color-mix(in srgb, var(--bad) 22%, transparent); }
+  @keyframes pulse { 50% { opacity:.35; } }
+  .status .host { font-weight:600; }
+  .status .state { color:var(--mute); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .status .retry { background:transparent; border:0; color:var(--accent); padding:2px 6px; border-radius:4px; }
+  .status .retry:hover { background:var(--hover); }
+
+  /* folders */
+  .sec { display:flex; align-items:center; gap:6px; padding:12px 14px 4px; }
+  .sec h3 { margin:0; font-size:11px; letter-spacing:.07em; text-transform:uppercase; color:var(--mute); font-weight:600; }
+  .sec .grow { flex:1; }
+  .ib { width:28px; height:28px; border:0; background:transparent; border-radius:5px; display:grid; place-items:center; color:var(--mute); position:relative; flex:none; }
+  .ib:hover { background:var(--hover); color:var(--fg); }
+  .ib svg { width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+  .ib.add { color:var(--accent); }
+  .ib.info svg { width:14px; height:14px; }
+  .list { flex:1; overflow:visible; padding:2px 6px; }
+  .row { display:flex; align-items:center; gap:10px; height:44px; padding:0 4px 0 8px; border-radius:6px; transition:background .12s, opacity .15s; }
+  .row:hover { background:var(--hover); }
+  .row .fi { width:18px; height:18px; flex:none; stroke:var(--mute); fill:none; stroke-width:1.5; stroke-linejoin:round; }
+  .row .txt { flex:1; min-width:0; }
+  .row .nm { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row .pth { color:var(--mute); font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; }
+  .row .pth bdi { direction:ltr; unicode-bidi:plaintext; }
+  .row .ib.del { opacity:.55; }
+  .row:hover .ib.del, .row .ib.del:focus-visible { opacity:1; }
+  .row .ib.del:hover { color:var(--bad); }
+  .win.is-paused .row { opacity:.5; }
+  .empty { padding:28px 20px; text-align:center; color:var(--mute); }
+  .empty b { color:var(--fg); display:block; margin-bottom:2px; }
+
+  /* footer actions */
+  .foot { flex:none; height:52px; display:flex; align-items:center; gap:8px; padding:0 12px; border-top:1px solid var(--line); background:var(--bar); }
+  .foot .grow { flex:1; }
+  .btn { height:30px; display:inline-flex; align-items:center; gap:7px; padding:0 12px; border-radius:5px; border:1px solid var(--line); background:var(--btn); position:relative; }
+  .btn svg { width:14px; height:14px; stroke:currentColor; fill:none; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+  .btn:hover { border-color:var(--mute); }
+  .btn:active { transform:translateY(1px); }
+  .btn.ghost { background:transparent; border-color:transparent; color:var(--mute); }
+  .btn.ghost:hover { background:var(--hover); color:var(--fg); }
+  .btn.pause.on { background:var(--warn-bg); border-color:var(--warn); color:var(--warn); font-weight:600; }
+  .win.dark .btn.pause.on { color:#ffc766; }
+
+  /* activity */
+  .ahead { height:44px; flex:none; display:flex; align-items:center; gap:6px; padding:0 8px; border-bottom:1px solid var(--line); }
+  .ahead h3 { margin:0; font-size:14px; font-weight:600; flex:1; }
+  .alist { flex:1; overflow:auto; padding:4px 0 8px; user-select:text; }
+  .alist::-webkit-scrollbar { width:8px; } .alist::-webkit-scrollbar-thumb { background:var(--line); border-radius:4px; }
+  .alist .day { padding:10px 14px 4px; font-size:11px; letter-spacing:.07em; text-transform:uppercase; color:var(--mute); font-weight:600; }
+  .alist .a { display:flex; gap:12px; padding:5px 14px; }
+  .alist .a:hover { background:var(--hover); }
+  .alist .a time { width:62px; flex:none; color:var(--mute); font-size:12px; }
+  .alist .a span b { font-weight:600; }
+
+  /* toast */
+  .toast { position:absolute; left:12px; right:12px; bottom:62px; display:flex; align-items:center; gap:10px; padding:8px 12px; background:var(--tip-bg); color:var(--tip-fg); border-radius:6px; box-shadow:0 6px 18px rgba(0,0,0,.4); transform:translateY(12px); opacity:0; pointer-events:none; transition:all .18s ease; z-index:5; }
+  .toast.on { transform:none; opacity:1; pointer-events:auto; }
+  .toast span { flex:1; }
+  .toast button { background:transparent; border:0; color:#7db8ff; font-weight:600; padding:2px 6px; border-radius:4px; }
+  .toast button:hover { background:rgba(255,255,255,.1); }
+
+  /* tooltips */
+  [data-tip] { position:relative; }
+  [data-tip]::after { content:attr(data-tip); position:absolute; z-index:20; background:var(--tip-bg); color:var(--tip-fg); font-size:11.5px; line-height:1.35; padding:5px 8px; border-radius:5px; width:max-content; max-width:240px; white-space:normal; text-align:left; font-weight:400; text-transform:none; letter-spacing:0; box-shadow:0 4px 14px rgba(0,0,0,.35); opacity:0; pointer-events:none; transition:opacity .12s .35s; left:50%; transform:translateX(-50%); bottom:calc(100% + 6px); }
+  [data-tip]:hover::after, [data-tip]:focus-visible::after { opacity:1; }
+  [data-tip][data-tip-pos="below"]::after { bottom:auto; top:calc(100% + 6px); }
+  [data-tip][data-tip-pos="left"]::after { left:auto; right:0; transform:none; }
+  [data-tip][data-tip-pos="right"]::after { left:0; transform:none; }
+  .status[data-tip]::after { right:0; left:auto; transform:none; bottom:auto; top:calc(100% + 4px); }
+</style>
+</head>
+<body>
+<header class="page">
+  <h1>NLC Node window: before and after</h1>
+  <p>Clickable mockup (BUIL-2026-11-30-15). Hover for tooltips; click the icons, Pause and Activity. The demo buttons under each window only simulate states.</p>
+</header>
+
+<main class="stage">
+  <section class="col">
+    <h2><b>Before</b> &middot; Felix's screenshot SC1</h2>
+    <div class="before-frame"><img src="before-sc1-not-shipped.png" alt="Current NLC Node window: large Connected card, large Shared folders card with Remove and Add folder buttons, Pause card, long Recent activity list"></div>
+  </section>
+  <section class="col">
+    <h2><b>After</b> &middot; dark</h2>
+    <div id="win-dark"></div>
+    <div class="demo" id="demo-dark"></div>
+  </section>
+  <section class="col">
+    <h2><b>After</b> &middot; light</h2>
+    <div id="win-light"></div>
+    <div class="demo" id="demo-light"></div>
+  </section>
+</main>
+
+<section class="notes">
+  <div>
+    <h3>Your points, and what the mockup does</h3>
+    <ul>
+      <li><b>Tray flyout, not a window:</b> no title bar and no minimize, maximize or close. It opens straight above the NLC tray icon, flush to the bottom-right of the screen, with the NLC logo, the app name and the connection status together in one header band. Flat surfaces separated by hairlines instead of cards.</li>
+      <li><b>Connected too big:</b> one 36 px line, dot plus computer name. The sentence moves to a tooltip; it only grows when something is wrong (Retry appears when offline).</li>
+      <li><b>Shared folders too big:</b> one 44 px row each, name and path only. The explanation sentence became an (i) tooltip.</li>
+      <li><b>+ and trash icons:</b> + sits in the section header, trash on each row. Both have tooltips; removing is undoable from a toast instead of a confirm dialog.</li>
+      <li><b>Pause is a button:</b> label, colour and icon flip to amber "Resume file access"; the status line and folder rows follow.</li>
+      <li><b>Recent activity:</b> behind the Activity button, opens as its own page with a back arrow. First surface has no scrollbar.</li>
+      <li><b>Boxes in boxes:</b> none. Only buttons have an outline.</li>
+    </ul>
+  </div>
+  <div>
+    <h3>More I suggest (not built, your call)</h3>
+    <ul>
+      <li>Click a folder row to open it in File Explorer. The path shows its tail first when long (full path in tooltip).</li>
+      <li>Clicking away or pressing Esc dismisses the flyout; the app keeps running in the tray, so Connected stays true.</li>
+      <li>A folder that no longer exists dims with a warning icon and a "Find it again" action.</li>
+      <li>Drag a folder onto the window to share it.</li>
+      <li>Activity could filter to "Changed or deleted" only, and link deleted files to NLC Trash.</li>
+      <li>Window remembers its size and position; follows Windows light and dark automatically.</li>
+    </ul>
+  </div>
+</section>
+
+<script>
+(function () {
+  var ICON = {
+    folder:'<svg class="fi" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>',
+    plus:'<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+    trash:'<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12.5A1.5 1.5 0 0 0 8.5 21h7a1.5 1.5 0 0 0 1.5-1.5L18 7M9 7V4.5h6V7"/></svg>',
+    info:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8v.2"/></svg>',
+    pause:'<svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>',
+    play:'<svg viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></svg>',
+    clock:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>',
+    back:'<svg viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>'
+  };
+  var HOST = 'DESKTOP-FFOPAGE';
+  var SEED = [
+    {name:'NLC-Shared', path:'D:\\NLC-Shared'},
+    {name:'NLC', path:'C:\\Users\\User\\OneDrive\\Desktop\\NLC'}
+  ];
+  var SAMPLES = [
+    {name:'Documents', path:'C:\\Users\\User\\Documents'},
+    {name:'Projects', path:'D:\\Work\\Projects'},
+    {name:'Downloads', path:'C:\\Users\\User\\Downloads'}
+  ];
+  var ACTIVITY = [
+    ['Today',[['9:02 AM','Read a file in <b>NLC-Shared</b>/mailbox-management/STATE.md'],['9:01 AM','Opened folder <b>NLC-Shared</b>/mailbox-management'],['8:57 AM','Changed <b>NLC</b>/notes/plan.txt'],['8:57 AM','Moved <b>NLC</b>/inbox/old.docx to <b>NLC</b>/archive'],['8:41 AM','Deleted <b>NLC</b>/tmp/draft1.txt (kept in NLC Trash)'],['8:40 AM','Read a file in <b>NLC</b>/notes/plan.txt']]],
+    ['Yesterday',[['6:12 PM','Changed <b>NLC-Shared</b>/agent-roster/roster.md'],['5:30 PM','Read a file in <b>NLC-Shared</b>/felix-list/list.md'],['3:08 PM','Added folder <b>NLC</b>'],['3:07 PM','Connected to your assistant']]]
+  ];
+
+  function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+
+  function create(rootId, demoId, theme) {
+    var root = document.getElementById(rootId), demo = document.getElementById(demoId);
+    var S = { folders: SEED.slice(), paused:false, conn:'connected', activity:false, sample:0, undo:null, toastTimer:null };
+    var win = document.createElement('div');
+    win.className = 'win ' + theme;
+    win.innerHTML =
+      '<div class="hdr"><div class="brand"><svg class="mark" viewBox="0 0 32 32"><rect width="32" height="32" fill="#f4f4ef"/><rect x="1.5" y="1.5" width="29" height="29" fill="none" stroke="#141824" stroke-width="1.5"/><text x="16" y="23" font-family="monospace" font-size="17" font-weight="bold" fill="#141824" text-anchor="middle">N</text><path d="M4 27.5 H10" stroke="#d95f12" stroke-width="2"/></svg><span class="name">NLC Node</span></div>' +
+          '<div class="status" data-role="status" tabindex="0"><span class="host">' + HOST + '</span><span class="state" data-role="state"></span><span class="dot"></span><button class="retry" data-role="retry" hidden>Retry</button></div></div>' +
+      '<div class="views">' +
+        '<div class="view main">' +
+          '<div class="sec"><h3>Shared folders</h3><button class="ib info" aria-label="About shared folders" data-tip="Your assistant can open, change and move files in these folders. Deleted files go to NLC Trash." data-tip-pos="right">' + ICON.info + '</button><span class="grow"></span><button class="ib add" data-role="add" aria-label="Add a folder" data-tip="Add a folder" data-tip-pos="left">' + ICON.plus + '</button></div>' +
+          '<div class="list" data-role="list"></div>' +
+          '<div class="foot"><button class="btn pause" data-role="pause"></button><span class="grow"></span><button class="btn ghost" data-role="open-activity" data-tip="See what your assistant did with your files" data-tip-pos="left">' + ICON.clock + 'Activity</button></div>' +
+        '</div>' +
+        '<div class="view activity">' +
+          '<div class="ahead"><button class="ib" data-role="back" aria-label="Back" data-tip="Back" data-tip-pos="right">' + ICON.back + '</button><h3>Recent activity</h3></div>' +
+          '<div class="alist" data-role="alist"></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="toast" data-role="toast"><span data-role="toast-text"></span><button data-role="toast-undo" hidden>Undo</button></div>';
+    var scene = document.createElement('div');
+    scene.className = 'scene ' + theme;
+    scene.appendChild(win);
+    var tb = document.createElement('div');
+    tb.className = 'taskbar';
+    tb.innerHTML = '<span class="ti"><svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg></span><span class="ti nlc"><svg class="mark" viewBox="0 0 32 32"><rect width="32" height="32" fill="#f4f4ef"/><rect x="1.5" y="1.5" width="29" height="29" fill="none" stroke="#141824" stroke-width="1.5"/><text x="16" y="23" font-family="monospace" font-size="17" font-weight="bold" fill="#141824" text-anchor="middle">N</text><path d="M4 27.5 H10" stroke="#d95f12" stroke-width="2"/></svg></span><span class="ti"><svg viewBox="0 0 24 24"><path d="M4 9a12 12 0 0 1 16 0M7 12.5a8 8 0 0 1 10 0M10 16a4 4 0 0 1 4 0"/></svg></span><span class="ti"><svg viewBox="0 0 24 24"><path d="M5 10v4h3l4 3.5v-11L8 10zM16 9.5a3.5 3.5 0 0 1 0 5"/></svg></span><span class="clock">4:43 PM<br>30/11/2026</span>';
+    scene.appendChild(tb);
+    root.appendChild(scene);
+    var q = function (r) { return win.querySelector('[data-role="' + r + '"]'); };
+
+    // activity (static)
+    var ah = '';
+    ACTIVITY.forEach(function (g) {
+      ah += '<div class="day">' + g[0] + '</div>';
+      g[1].forEach(function (a) { ah += '<div class="a"><time>' + a[0] + '</time><span>' + a[1] + '</span></div>'; });
+    });
+    q('alist').innerHTML = ah;
+
+    function toast(text, undo) {
+      q('toast-text').textContent = text;
+      q('toast-undo').hidden = !undo;
+      S.undo = undo || null;
+      q('toast').classList.add('on');
+      clearTimeout(S.toastTimer);
+      S.toastTimer = setTimeout(function () { q('toast').classList.remove('on'); S.undo = null; }, 5000);
+    }
+
+    function render() {
+      // status
+      var st = q('status'), stateEl = q('state'), tip, label;
+      st.className = 'status';
+      var eff = S.conn === 'offline' ? 'offline' : S.conn === 'reconnecting' ? 'reconnecting' : S.paused ? 'paused' : 'connected';
+      st.classList.add(eff);
+      if (eff === 'connected') { label = 'Connected'; tip = HOST + ' is connected to your assistant.'; }
+      if (eff === 'paused') { label = 'Paused \u00b7 files off limits'; tip = 'Connected, but your assistant cannot use your files until you resume.'; }
+      if (eff === 'reconnecting') { label = 'Reconnecting\u2026'; tip = 'Lost the connection. Trying again automatically.'; }
+      if (eff === 'offline') { label = 'Offline'; tip = 'Your assistant cannot reach this computer. Check your internet connection.'; }
+      stateEl.textContent = label;
+      st.setAttribute('data-tip', tip);
+      q('retry').hidden = eff !== 'offline';
+
+      win.classList.toggle('is-paused', S.paused);
+
+      // folders
+      var list = q('list'), h = '';
+      if (!S.folders.length) {
+        h = '<div class="empty"><b>No folders shared</b>Your assistant cannot see any files yet. Use + to add one.</div>';
+      }
+      S.folders.forEach(function (f, i) {
+        h += '<div class="row" data-i="' + i + '" data-tip="' + esc(f.path) + '" data-tip-pos="below">' + ICON.folder +
+          '<div class="txt"><div class="nm">' + esc(f.name) + '</div><div class="pth"><bdi>' + esc(f.path) + '</bdi></div></div>' +
+          '<button class="ib del" data-del="' + i + '" aria-label="Stop sharing ' + esc(f.name) + '" data-tip="Stop sharing this folder" data-tip-pos="left">' + ICON.trash + '</button></div>';
+      });
+      list.innerHTML = h;
+
+      // pause
+      var pb = q('pause');
+      pb.className = 'btn pause' + (S.paused ? ' on' : '');
+      pb.innerHTML = (S.paused ? ICON.play + 'Resume file access' : ICON.pause + 'Pause file access');
+      pb.setAttribute('data-tip', S.paused ? 'Let your assistant use your files again' : 'Stop your assistant using your files');
+      pb.setAttribute('data-tip-pos', 'right');
+      pb.setAttribute('aria-pressed', String(S.paused));
+
+      win.classList.toggle('show-activity', S.activity);
+      renderDemo();
+    }
+
+    win.addEventListener('click', function (e) {
+      var t = e.target.closest('button'); if (!t) return;
+      var del = t.getAttribute('data-del');
+      if (del !== null) {
+        var i = +del, f = S.folders[i];
+        S.folders.splice(i, 1); render();
+        toast('Stopped sharing ' + f.name, function () { S.folders.splice(i, 0, f); render(); q('toast').classList.remove('on'); });
+        return;
+      }
+      var role = t.getAttribute('data-role');
+      if (role === 'add') {
+        var s = SAMPLES[S.sample++ % SAMPLES.length];
+        if (S.folders.some(function (x) { return x.path === s.path; })) { toast('Already shared: ' + s.name); return; }
+        S.folders.push(s); render(); toast('Now sharing ' + s.name);
+      } else if (role === 'pause') { S.paused = !S.paused; render(); toast(S.paused ? 'File access paused' : 'File access resumed');
+      } else if (role === 'open-activity') { S.activity = true; render();
+      } else if (role === 'back') { S.activity = false; render();
+      } else if (role === 'retry') { S.conn = 'reconnecting'; render(); setTimeout(function () { S.conn = 'connected'; render(); toast('Connected'); }, 1400);
+      } else if (role === 'toast-undo') { if (S.undo) S.undo();
+      }
+    });
+
+    function renderDemo() {
+      demo.innerHTML = '<span>Simulate:</span>' +
+        ['connected','reconnecting','offline'].map(function (c) { return '<button data-c="' + c + '" aria-pressed="' + (S.conn === c) + '">' + c + '</button>'; }).join('') +
+        '<button data-reset="1">reset</button>';
+    }
+    demo.addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b) return;
+      if (b.getAttribute('data-c')) S.conn = b.getAttribute('data-c');
+      if (b.getAttribute('data-reset')) { S.folders = SEED.slice(); S.paused = false; S.conn = 'connected'; S.activity = false; }
+      render();
+    });
+    render();
+  }
+  create('win-dark', 'demo-dark', 'dark');
+  create('win-light', 'demo-light', 'light');
+})();
+</script>
+</body>
+</html>

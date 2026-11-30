@@ -33,7 +33,7 @@ jobs:
         run: node tests/nlc-node/e2e/window-measure.cjs --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe" --out "$env:RUNNER_TEMP\measure"
       - name: Measure the page (Linux, Chrome)
         if: runner.os == 'Linux'
-        run: node tests/nlc-node/e2e/window-measure.cjs --chrome "$(command -v google-chrome)" --out "${RUNNER_TEMP}/measure"
+        run: node tests/nlc-node/e2e/window-measure.cjs --chrome "$(command -v google-chrome)" --out "${RUNNER_TEMP}/measure" --mockup "${GITHUB_WORKSPACE}/tests/nlc-node/e2e/fixtures/window-mockup-approved-20261130.html"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
