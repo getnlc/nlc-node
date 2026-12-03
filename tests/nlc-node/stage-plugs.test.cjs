@@ -11,7 +11,8 @@ for (const [target, resource] of [['windows-x64', false], ['macos-arm64', true],
   test('a ' + target + ' build with no private Central package still carries every plug file', () => {
     const extras = planExtras({ target, ...noTools }).filter((entry) => entry.rel.startsWith('central-transport/plugs/'));
     const staged = extras.map((entry) => entry.rel.slice('central-transport/plugs/'.length)).sort();
-    assert.deepEqual(staged, fs.readdirSync(SOURCE).filter((name) => name.endsWith('.cjs')).sort());
+    // the plugs' one shared worker-selection rule is the lib file itself, staged beside them
+    assert.deepEqual(staged, [...fs.readdirSync(SOURCE).filter((name) => name.endsWith('.cjs')), 'agentmail-worker-selection.cjs'].sort());
     for (const entry of extras) { assert.equal(!!entry.resource, resource); assert.ok(fs.existsSync(entry.from)); }
     assert.ok(staged.includes('claude-plug.cjs') && staged.includes('claude-desktop-wake.cjs'));
   });

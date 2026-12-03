@@ -150,6 +150,54 @@ function findCodexExecutable({ homeDir = os.homedir(), platform = process.platfo
   return '';
 }
 
+
+// NN2-2026-12-04-02: the enrolled durable headless workers on this computer, one row each, with the command that wakes them (a real node program running
+// codex-headless-wake.cjs, written beside Node's own state). Whether a worker is enrolled is the one shared rule (lib/agentmail-worker-selection.cjs; a build stages
+// that same file beside the plugs). With no node program, no worker is offered.
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+function workerRule() {
+  try { return require('./agentmail-worker-selection.cjs').validWorkerSelection; } catch { /* run from the source tree */ }
+  return require('../../../lib/agentmail-worker-selection.cjs').validWorkerSelection;
+}
+function findNodeProgram({ env = process.env, platform = process.platform } = {}) {
+  if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return path.isAbsolute(env.NLC_WAKE_NODE) && fs.existsSync(env.NLC_WAKE_NODE) ? env.NLC_WAKE_NODE : null;
+  const name = platform === 'win32' ? 'node.exe' : 'node';
+  const folders = String(env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':').filter(Boolean);
+  if (platform === 'win32' && env.ProgramFiles) folders.push(path.join(env.ProgramFiles, 'nodejs'));
+  for (const folder of folders) { const file = path.join(folder, name); try { if (path.isAbsolute(file) && fs.statSync(file).isFile()) return file; } catch { /* not here */ } }
+  return null;
+}
+function enrollmentDir({ homeDir, env }) {
+  return env.NLC_AGENTMAIL_ENROLLMENT_DIR || path.join(env.CODEX_HOME || path.join(homeDir, '.codex'), 'gateway-runtime', 'agentmail-desktop-ingress');
+}
+function headlessWorkers({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+  const node = findNodeProgram({ env });
+  if (!node || !stateRoot) return [];
+  const dir = enrollmentDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const valid = workerRule();
+  const rows = [];
+  for (const name of names.sort()) {
+    const id = name.slice(0, -5);
+    if (!name.endsWith('.json') || !UUID.test(id)) continue;
+    let config; try { config = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
+    if (!config || config.enabled !== true || config.taskId !== id || config.agentId !== id || (config.runtime && config.runtime !== 'codex')) continue;
+    if (config.placement !== 'cli' || config.source !== 'exec' || !valid(config.workerSelection, id)) continue;
+    rows.push({ agentId: id, sessionId: id, ...(typeof config.name === 'string' && config.name.trim() ? { displayName: config.name.trim().slice(0, 200) } : {}) });
+  }
+  if (!rows.length) return [];
+  const script = path.join(stateRoot, 'doorbell', 'codex-headless-wake.cjs');
+  try {
+    const source = fs.readFileSync(path.join(__dirname, 'codex-headless-wake.cjs'), 'utf8');
+    let current = null; try { current = fs.readFileSync(script, 'utf8'); } catch { /* first time */ }
+    if (current !== source) { fs.mkdirSync(path.dirname(script), { recursive: true }); fs.writeFileSync(script + '.tmp', source, { mode: 0o600 }); fs.renameSync(script + '.tmp', script); }
+  } catch { return []; }
+  const wakeEnv = {};
+  for (const key of ['NLC_DESKTOP_HOOKS_DIR', 'CODEX_HOME']) if (typeof env[key] === 'string' && env[key]) wakeEnv[key] = env[key];
+  return rows.map((row) => ({ ...row, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
+}
+
 // BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
   places({ homeDir, platform, env }) {
@@ -161,6 +209,7 @@ const desktop = Object.freeze({
   },
   configRoot({ homeDir, env }) { return env.CODEX_HOME || path.join(homeDir, '.codex'); },
   installerArgs(where) { const codex = findCodexExecutable(where); return codex ? ['--codex-executable', codex] : []; },
+  agents({ homeDir, env, stateRoot }) { return headlessWorkers({ homeDir, env, stateRoot }); },
 });
 
 module.exports = {

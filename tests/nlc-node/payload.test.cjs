@@ -72,7 +72,7 @@ test('Windows payload: a zip holding the launcher and the host (and nothing else
   const result = buildPayload({ target: 'windows-x64', outputDir: path.join(root, 'out'), launcherPath: path.join(root, 'launcher.exe'), hostPath: path.join(root, 'host.exe') });
   assert.equal(path.basename(result.file), 'payload-win-x64.zip');
   const files = readZip(result.file);
-  assert.deepEqual(Object.keys(files).sort(), ['NLC Node Host.exe', 'NLC Node.exe', 'central-transport/plugs/antigravity-desktop-wake.cjs', 'central-transport/plugs/antigravity-plug.cjs', 'central-transport/plugs/claude-desktop-wake.cjs', 'central-transport/plugs/claude-plug.cjs', 'central-transport/plugs/codex-plug.cjs', 'central-transport/plugs/plug-client.cjs']); // the runtime plugs travel in every build
+  assert.deepEqual(Object.keys(files).sort(), ['NLC Node Host.exe', 'NLC Node.exe', 'central-transport/plugs/agentmail-worker-selection.cjs', 'central-transport/plugs/antigravity-desktop-wake.cjs', 'central-transport/plugs/antigravity-plug.cjs', 'central-transport/plugs/claude-desktop-wake.cjs', 'central-transport/plugs/claude-plug.cjs', 'central-transport/plugs/codex-headless-wake.cjs', 'central-transport/plugs/codex-plug.cjs', 'central-transport/plugs/plug-client.cjs']); // the runtime plugs travel in every build
   assert.equal(files['NLC Node.exe'].toString(), 'LAUNCHER'.repeat(500));
   assert.deepEqual(files['NLC Node Host.exe'], fs.readFileSync(path.join(root, 'host.exe')));
   const actual = crypto.createHash('sha256').update(fs.readFileSync(result.file)).digest('hex');
@@ -115,7 +115,7 @@ test('Windows payload with the tools: ffmpeg, ffprobe, whisper and the notices a
     'LICENSE-LGPL-2.1.txt', 'NLC Node Host.exe', 'NLC Node.exe', 'NOTICE-ffmpeg.txt', 'NOTICE-whisper.txt',
     'ffmpeg/win32-x64/ffmpeg.exe', 'ffmpeg/win32-x64/ffprobe.exe',
     'whisper/win32-x64/ggml-cpu-sse42.dll', 'whisper/win32-x64/whisper-cli.exe', 'whisper/win32-x64/whisper.dll',
-    'central-transport/plugs/antigravity-desktop-wake.cjs', 'central-transport/plugs/antigravity-plug.cjs', 'central-transport/plugs/claude-desktop-wake.cjs', 'central-transport/plugs/claude-plug.cjs', 'central-transport/plugs/codex-plug.cjs', 'central-transport/plugs/plug-client.cjs',
+    'central-transport/plugs/agentmail-worker-selection.cjs', 'central-transport/plugs/antigravity-desktop-wake.cjs', 'central-transport/plugs/antigravity-plug.cjs', 'central-transport/plugs/claude-desktop-wake.cjs', 'central-transport/plugs/claude-plug.cjs', 'central-transport/plugs/codex-headless-wake.cjs', 'central-transport/plugs/codex-plug.cjs', 'central-transport/plugs/plug-client.cjs',
   ].sort());
   assert.equal(files['ffmpeg/win32-x64/ffmpeg.exe'].toString(), 'FFMPEG-BIN');
   assert.match(files['NOTICE-whisper.txt'].toString(), /MIT/);
@@ -163,7 +163,7 @@ test('staging the tools for the Windows setup program lays them out exactly like
     'LICENSE-LGPL-2.1.txt', 'NOTICE-ffmpeg.txt', 'NOTICE-whisper.txt',
     'ffmpeg/win32-x64/ffmpeg.exe', 'ffmpeg/win32-x64/ffprobe.exe',
     'whisper/win32-x64/ggml-cpu-sse42.dll', 'whisper/win32-x64/whisper-cli.exe', 'whisper/win32-x64/whisper.dll',
-    'central-transport/plugs/antigravity-desktop-wake.cjs', 'central-transport/plugs/antigravity-plug.cjs', 'central-transport/plugs/claude-desktop-wake.cjs', 'central-transport/plugs/claude-plug.cjs', 'central-transport/plugs/codex-plug.cjs', 'central-transport/plugs/plug-client.cjs',
+    'central-transport/plugs/agentmail-worker-selection.cjs', 'central-transport/plugs/antigravity-desktop-wake.cjs', 'central-transport/plugs/antigravity-plug.cjs', 'central-transport/plugs/claude-desktop-wake.cjs', 'central-transport/plugs/claude-plug.cjs', 'central-transport/plugs/codex-headless-wake.cjs', 'central-transport/plugs/codex-plug.cjs', 'central-transport/plugs/plug-client.cjs',
   ].sort());
 });
 

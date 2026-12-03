@@ -111,6 +111,9 @@ function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE
   // The runtime plugs travel in this repo (packages/nlc-central-transport/plugs), so every build carries them, with or without the private Central package.
   const plugSource = path.join(root, 'packages', 'nlc-central-transport', 'plugs');
   const plugExtras = fs.existsSync(plugSource) ? listFiles(plugSource).filter((name) => name.endsWith('.cjs')).map((name) => ({ rel: 'central-transport/plugs/' + name, from: path.join(plugSource, name), resource: !isWin })) : [];
+  // The plugs apply the one shared worker-selection rule: the build stages that lib file itself beside them (no rewritten copy).
+  const ruleFile = path.join(root, 'lib', 'agentmail-worker-selection.cjs');
+  if (fs.existsSync(ruleFile)) plugExtras.push({ rel: 'central-transport/plugs/agentmail-worker-selection.cjs', from: ruleFile, resource: !isWin });
   const packageExtras = planCentralPackage({ centralTransportDir, centralRuntimePath, target });
   const packaged = new Set(packageExtras.map((entry) => entry.rel));
   extras.push(...packageExtras, ...plugExtras.filter((entry) => !packaged.has(entry.rel)));
