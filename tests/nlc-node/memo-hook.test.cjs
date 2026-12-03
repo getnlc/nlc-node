@@ -229,3 +229,28 @@ test('SC-003: lib/nlc-node/central.cjs compares through carrier-memo-facade equa
   assert.doesNotMatch(source, /\bsameText\b/, 'no duplicate sameText helper');
   assert.doesNotMatch(source, /\btimingSafeEqual\b/, 'no second timingSafeEqual compare in central.cjs');
 });
+
+test('a helper (subagent) Memo hook call, which shares the parent session id, is not asked for, shows nothing and does not consume the main agent Memo', async (t) => {
+  const f = fixture(t); const mod = f.connector.descriptor.create(); await mod.start(); t.after(() => mod.stop()); await f.register(); await new Promise((r) => setImmediate(r));
+  for (const field of ['agent_id', 'agentId']) {
+    const answer = await f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: 's1', [field]: 'helper-1', naturalTurnId: 'helper-turn' });
+    assert.equal(answer.hookSpecificOutput.additionalContext, '', field + ': nothing shown to the helper');
+    assert.deepEqual(answer.releasedMemos, []);
+  }
+  assert.equal(f.asked.length, 0, 'the receiver was never asked, so nothing is consumed');
+  const main = await f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: 's1' });
+  assert.equal(main.hookSpecificOutput.additionalContext, 'MEMO: hello', 'the main agent still gets its Memo');
+  assert.equal(f.asked.length, 1);
+  await assert.rejects(() => f.connector.service.handleMemoHook({ ...body, event: 'Stop', agent_id: 'helper-1' }), (e) => e.status === 400);
+});
+
+test('POST /v1/memo/natural-hook passes agent_id through to the handler', async (t) => {
+  const token = 't'.repeat(40); let got = null;
+  const server = await startLoopbackServer({ token, getIdentity: () => ({}), getModules: () => [], getReadiness: () => ({ state: 'ready' }), handleMemoHook: async (b) => { got = b; return { ok: true }; } });
+  t.after(() => server.close && server.close());
+  await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: server.port, path: '/v1/memo/natural-hook', method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token } }, (res) => { res.resume(); res.on('end', resolve); });
+    req.on('error', reject); req.end(JSON.stringify({ ...body, agent_id: 'helper-1' }));
+  });
+  assert.equal(got.agent_id, 'helper-1');
+});
