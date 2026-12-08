@@ -83,3 +83,36 @@ test('a Memo the agent\'s hook was given is signed for from the agent\'s own rec
   assert.deepEqual(confirmed, [AGENT], 'the receiver was asked to confirm the Memo for the agent once its marker was in the record');
   await mail.stop();
 });
+
+test('a plug with desktop.findReceipt signs a post from a real SQLite WAL store when the WAL changes, with no timer', async (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-wal-receipt-'));
+  const dbPath = path.join(root, AGENT + '.db');
+  const writer = new DatabaseSync(dbPath);
+  t.after(() => { try { writer.close(); } catch { /* closed */ } fs.rmSync(root, { recursive: true, force: true }); });
+  writer.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob);');
+  writer.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 101, Buffer.from('earlier prompt', 'utf8'));
+  const rings = [], rechecks = [];
+  const PLUGS = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transport', 'plugs');
+  const doorbell = { list: () => [{ agentId: AGENT, plug: 'antigravity', sessionId: AGENT, registeredAt: '2026-12-06T00:00:00.000Z', receiptFile: dbPath }], ring: async (b) => { rings.push(b); return { ok: true }; } };
+  let opts;
+  const mail = createNodeMail({ stateRoot: root, credential: {}, doorbell, portBus: { subscribe: () => () => {} }, plugsDirs: [PLUGS], install: (o) => { opts = o; return { installation: { receiver: { recover: async () => { rechecks.push('recover'); }, drain: async () => { rechecks.push('drain'); } } }, async stop() {} }; } });
+  try {
+    const agyRow = { recipientId: AGENT, filename: 'decision-' + 'a'.repeat(64) + '.json', digest: 'd'.repeat(64), mode: 'agentmail' };
+    await opts.submit({ row: agyRow, content: { marker: MARKER, prompt: 'hello worker' }, binding: { agentId: AGENT } });
+    assert.equal(rings.length, 1);
+    assert.equal(await opts.observe({ row: agyRow, marker: MARKER }), null, 'not in SQLite store yet');
+    assert.deepEqual(rechecks, [], 'receiver not asked before WAL write');
+    writer.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(2, 101, Buffer.from('hello worker ' + MARKER, 'utf8'));
+    for (let i = 0; i < 40 && !rechecks.length; i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(rechecks.includes('recover') && rechecks.includes('drain'), 'WAL write triggered settlement: ' + JSON.stringify(rechecks));
+    const proof = await opts.observe({ row: agyRow, marker: MARKER });
+    assert.ok(proof, 'proof signed from SQLite WAL store');
+    assert.equal(proof.agentId, AGENT);
+    assert.equal(proof.marker, MARKER);
+    assert.ok(Number.isFinite(Date.parse(proof.receivedAt)));
+  } finally {
+    await mail.stop();
+    try { writer.close(); } catch { /* closed */ }
+  }
+});

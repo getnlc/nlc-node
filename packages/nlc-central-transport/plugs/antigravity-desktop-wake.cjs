@@ -9,6 +9,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const INCOMING_STEP = 101;
+const RECEIPT_SCAN_LIMIT = 50;
 
 function bindingsDir({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_ANTIGRAVITY_BINDINGS_DIR || path.join(homeDir, '.codex', 'gateway-runtime', 'antigravity-agent-bindings');
@@ -16,11 +18,15 @@ function bindingsDir({ homeDir = os.homedir(), env = process.env } = {}) {
 function readerDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_ANTIGRAVITY_READER_DIR || path.join(homeDir, '.codex', 'local-agentmail');
 }
+function conversationsDir({ homeDir = os.homedir(), env = process.env } = {}) {
+  return env.NLC_ANTIGRAVITY_CONVERSATIONS_DIR || path.join(homeDir, '.gemini', 'antigravity', 'conversations');
+}
 
 // The Antigravity workers switched on on this computer, one row per worker. A registration that is off, names another runtime or another conversation than
 // its own file, or is not a conversation id is not offered, so Central never holds a mail capability for a worker that cannot be woken.
 function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
   const dir = bindingsDir({ homeDir, env });
+  const convDir = conversationsDir({ homeDir, env });
   let names = [];
   try { names = fs.readdirSync(dir); } catch { return []; }
   const rows = [];
@@ -30,9 +36,34 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
     try { binding = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
     const id = name.slice(0, -5);
     if (!binding || binding.runtime !== 'antigravity' || binding.enabled !== true || binding.agentId !== id || binding.conversationId !== id) continue;
-    rows.push({ agentId: id, sessionId: id, ...(typeof binding.name === 'string' && binding.name.trim() ? { displayName: binding.name.trim().slice(0, 200) } : {}) });
+    const dbPath = path.join(convDir, id + '.db');
+    const receiptFile = fs.existsSync(dbPath) ? dbPath : null;
+    rows.push({ agentId: id, sessionId: id, ...(receiptFile ? { receiptFile } : {}), ...(typeof binding.name === 'string' && binding.name.trim() ? { displayName: binding.name.trim().slice(0, 200) } : {}) });
   }
   return rows;
+}
+
+// Arrival receipt from the worker's own SQLite conversation store (read-only; SQLite reads both <id>.db and <id>.db-wal).
+function findReceipt({ file, marker } = {}) {
+  if (typeof file !== 'string' || !file || typeof marker !== 'string' || !marker || !fs.existsSync(file)) return null;
+  let db;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    db = new DatabaseSync(file, { readOnly: true });
+    const rows = db.prepare('SELECT step_payload FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT ?').all(INCOMING_STEP, RECEIPT_SCAN_LIMIT);
+    const needle = Buffer.from(marker, 'utf8');
+    const matched = rows.some((row) => row && row.step_payload && Buffer.from(row.step_payload).includes(needle));
+    if (!matched) return null;
+    let mtimeMs = 0;
+    for (const candidate of [file, file + '-wal']) {
+      try { mtimeMs = Math.max(mtimeMs, fs.statSync(candidate).mtimeMs || 0); } catch { /* absent */ }
+    }
+    return { at: new Date(mtimeMs > 0 ? mtimeMs : Date.now()).toISOString() };
+  } catch {
+    return null;
+  } finally {
+    if (db) try { db.close(); } catch { /* closed */ }
+  }
 }
 
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
@@ -57,5 +88,5 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
 }
 
-module.exports = { listAgents, wake, bindingsDir, readerDirOf };
+module.exports = { listAgents, wake, findReceipt, bindingsDir, readerDirOf, conversationsDir };
 if (require.main === module) main();

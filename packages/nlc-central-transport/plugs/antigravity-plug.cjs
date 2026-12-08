@@ -92,6 +92,7 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
 
 const desktop = Object.freeze({
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  findReceipt(args) { return require('./antigravity-desktop-wake.cjs').findReceipt(args); },
 });
 
 module.exports = {

@@ -65,3 +65,40 @@ test('wake says nothing was submitted when the Antigravity app refuses or the co
   await assert.rejects(() => wakeModule.wake({ packet: { agentId: A, message: 'x' }, reader: refusing }), (e) => e.notSubmitted === true && /not running/.test(e.message));
   await assert.rejects(() => wakeModule.wake({ packet: { agentId: A, message: 'x' }, readerDir: path.join(os.tmpdir(), "no-such-agy-reader") }), (e) => e.notSubmitted === true);
 });
+test('listAgents attaches receiptFile only when the conversation store exists on disk', t => {
+  const dir = home(t);
+  registrations(dir, [[A, reg(A)], [B, reg(B)]]);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const dbPath = path.join(convDir, A + '.db');
+  fs.writeFileSync(dbPath, '');
+  const rows = wakeModule.listAgents({ homeDir: dir, env: {} });
+  assert.deepEqual(rows, [
+    { agentId: A, sessionId: A, receiptFile: dbPath, displayName: 'Worker 1' },
+    { agentId: B, sessionId: B, displayName: 'Worker 2' },
+  ]);
+});
+test('findReceipt reads an incoming step (step_type 101) from a real SQLite WAL store, ignores other step types, and handles missing or unreadable files', t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = home(t);
+  const file = path.join(dir, A + '.db');
+  const marker = 'NLC-AGENTMAIL-INCOMING-' + 'a'.repeat(64);
+  const wrongMarker = 'NLC-AGENTMAIL-INCOMING-' + 'b'.repeat(64);
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob);');
+    writer.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 102, Buffer.from('wrong step ' + wrongMarker, 'utf8'));
+    assert.equal(typeof plug.desktop.findReceipt, 'function');
+    assert.equal(plug.desktop.findReceipt({ file, marker }), null, 'marker not yet written');
+    assert.equal(plug.desktop.findReceipt({ file, marker: wrongMarker }), null, 'non-incoming step_type 102 is ignored');
+    writer.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(2, 101, Buffer.from('incoming mail ' + marker, 'utf8'));
+    const found = plug.desktop.findReceipt({ file, marker });
+    assert.ok(found && Number.isFinite(Date.parse(found.at)), 'found in SQLite WAL with valid ISO timestamp');
+    assert.equal(plug.desktop.findReceipt({ file: path.join(dir, 'missing.db'), marker }), null);
+    const corrupt = path.join(dir, 'corrupt.db');
+    fs.writeFileSync(corrupt, 'not a sqlite database');
+    assert.equal(plug.desktop.findReceipt({ file: corrupt, marker }), null);
+  } finally {
+    try { writer.close(); } catch { /* closed */ }
+  }
+});
