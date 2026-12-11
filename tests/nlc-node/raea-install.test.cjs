@@ -61,3 +61,66 @@ test('the payload builder carries the fetched raea archive and its raea.json', (
   const out = planExtras({ target: PLATFORM === 'win32' ? 'windows-x64' : 'macos-arm64', raeaDir: path.join(f.nodeDir, 'raea'), centralTransportDir: '', centralRuntimePath: '' });
   assert.deepEqual(out.filter((e) => e.rel.startsWith('raea/')).map((e) => e.rel).sort(), ['raea/raea-9.9.9-test.zip', 'raea/raea.json']);
 });
+
+test('raea: concurrent installRaea calls for the same homeDir share one unpack without colliding', async () => {
+  const f = fixture();
+  let unpacks = 0;
+  const runImpl = async (file, args) => {
+    unpacks += 1;
+    await new Promise((r) => setTimeout(r, 30));
+    await f.runImpl(file, args);
+  };
+  const [a, b] = await Promise.all([
+    installRaea({ platform: PLATFORM, homeDir: f.homeDir, nodeDir: f.nodeDir, runImpl, addToPath: async () => {} }),
+    installRaea({ platform: PLATFORM, homeDir: f.homeDir, nodeDir: f.nodeDir, runImpl, addToPath: async () => {} }),
+  ]);
+  assert.equal(unpacks, 1, 'only one unpack runs for concurrent callers');
+  assert.equal(a.status, 'installed');
+  assert.equal(b.status, 'installed');
+  assert.ok(fs.existsSync(path.join(f.homeDir, '.raea', 'bin', 'raea')));
+});
+
+test('raea_run installs bundled raea on demand when ~/.raea is not unpacked yet', async () => {
+  const { createReelModule } = require('../../lib/nlc-node/modules/reel.cjs');
+  const f = fixture();
+  const exeName = PLATFORM === 'win32' ? 'raea.exe' : 'raea';
+  const workDir = path.join(f.root, 'shared');
+  fs.mkdirSync(workDir, { recursive: true });
+  const pathGuard = { async resolve() { return { realPath: workDir }; } };
+  const calls = [];
+  const reel = createReelModule({
+    pathGuard, homeDir: f.homeDir, platform: PLATFORM, nodeDir: f.nodeDir,
+    installRaeaImpl: async ({ homeDir }) => {
+      const bin = path.join(homeDir, '.raea', 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(path.join(bin, exeName), 'stub');
+      return { status: 'installed', version: '9.9.9' };
+    },
+    runImpl: async (file, args) => { calls.push({ file, args }); return { stdout: 'raea guide\n', stderr: '' }; },
+  });
+  const res = await reel.raea_run({ folder: 'NLC', args: ['guide', 'router'] });
+  assert.equal(res.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, path.join(f.homeDir, '.raea', 'bin', exeName));
+});
+
+test('createNodeApp starts raea installation from nodeDir on start() and wires nodeDir into reel', async (t) => {
+  const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
+  const f = fixture();
+  const stateRoot = path.join(f.root, 'state');
+  const installCalls = [];
+  const app = createNodeApp({
+    stateRoot, homeDir: f.homeDir, nodeDir: f.nodeDir, platform: PLATFORM,
+    installRaeaImpl: async (opts) => { installCalls.push(opts); return { status: 'installed', version: '9.9.9' }; },
+  });
+  t.after(async () => { try { await app.stop(); } catch { /* stopped */ } });
+  await app.start();
+  assert.equal(installCalls.length, 1, 'app.start() invokes installRaea for bundled raea');
+  assert.equal(installCalls[0].nodeDir, f.nodeDir);
+  assert.equal(installCalls[0].homeDir, f.homeDir);
+  // Also prove app.dispatcher.describeTools() lists all 4 reel/video tools
+  const toolNames = app.dispatcher.describeTools().map((x) => x.name);
+  for (const needed of ['video_cut_silence', 'audio_mix_music', 'reel_setup', 'raea_run']) {
+    assert.ok(toolNames.includes(needed), `describeTools() includes ${needed}`);
+  }
+});

@@ -83,3 +83,66 @@ test('the Node says which tools it has and how long each may take', () => {
   const tools = Object.fromEntries(dispatcher.describeTools().map((t) => [t.name, t.timeoutMs]));
   assert.deepEqual(tools, { list: 30000, video_cut_silence: 600000, raea_run: 600000, reel_setup: 30000 });
 });
+
+test('connection sign-in sends dispatcher.describeTools() so reported tools like raea_run and video_cut_silence are accepted by the server', async () => {
+  const { createConnection } = require('../../lib/nlc-node/connection.cjs');
+  const { backend, paired, call } = await setup();
+  const dispatcher = createDispatcher({
+    host: [{ tools: { list: async () => [], video_cut_silence: async () => ({ jobId: 'job-cut' }), raea_run: async () => ({ ok: true }), reel_setup: async () => ({}), audio_mix_music: async () => ({ jobId: 'job-mix' }) } }],
+  });
+  const sentByClient = [];
+  let clientSocket;
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      clientSocket = this;
+      setImmediate(() => {
+        if (this.onopen) this.onopen();
+        if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: 'node-auth-challenge' }) });
+      });
+    }
+    send(frame) {
+      const msg = JSON.parse(frame);
+      sentByClient.push(msg);
+      if (msg.type === 'node-auth') {
+        backend.attach(paired.machineId, {
+          readyState: 1,
+          send: (serverFrame) => { if (this.onmessage) this.onmessage({ data: serverFrame }); },
+          close() {},
+        }, { version: msg.version, tools: msg.tools });
+        if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: 'node-auth-ok', machineId: paired.machineId }) });
+      } else if (msg.type === 'res') {
+        backend.handleResponse(paired.machineId, msg);
+      }
+    }
+    close() { this.readyState = 3; }
+  }
+  const conn = createConnection({
+    origin: 'https://nlc.test',
+    tokenStore: { load: async () => ({ machineId: paired.machineId, token: paired.token, expiresAt: paired.expiresAt }), save: async () => {}, clear: async () => {} },
+    dispatcher,
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: async () => ({ ok: false, status: 500, json: async () => ({}) }),
+    keepaliveMs: 600000,
+  });
+  try {
+    await conn.start();
+    for (let i = 0; i < 40 && !sentByClient.some((m) => m.type === 'node-auth'); i++) await new Promise((r) => setTimeout(r, 10));
+    const auth = sentByClient.find((m) => m.type === 'node-auth');
+    assert.ok(auth, 'node-auth frame was sent');
+    assert.ok(Array.isArray(auth.tools) && auth.tools.length >= 5, 'node-auth includes tools from dispatcher.describeTools()');
+    const byName = Object.fromEntries(auth.tools.map((t) => [t.name, t.timeoutMs]));
+    assert.equal(byName.video_cut_silence, 600000);
+    assert.equal(byName.raea_run, 600000);
+    assert.equal(byName.reel_setup, 30000);
+    assert.equal(byName.audio_mix_music, 600000);
+    // End-to-end: server accepts video_cut_silence and raea_run through POST /api/node/agent/command
+    const r = await call({ machineId: paired.machineId, tool: 'raea_run', args: { folder: 'F', args: ['guide'] } });
+    await r.p;
+    assert.equal(r.get().status, 200);
+    assert.equal(r.get().body.ok, true);
+  } finally {
+    await conn.stop();
+    if (clientSocket) clientSocket.close();
+  }
+});
