@@ -40,3 +40,38 @@ test('a plug that fails keeps what it had, and entries another plug registered s
   fs.writeFileSync(f.list, 'not json');
   assert.deepEqual(ids(f), ['manual', A].sort());
 });
+
+test('when two plugs list the same agentId, the one with the newer conversation activity wins deterministically without flapping', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-multiplug-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const plugs = path.join(base, 'plugs'), stateRoot = path.join(base, 'state');
+  fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
+  const olderFile = path.join(base, 'older.jsonl'), newerFile = path.join(base, 'newer.db');
+  fs.writeFileSync(olderFile, 'old'); fs.writeFileSync(newerFile, 'new');
+  const tOld = new Date('2026-12-11T13:53:20.000Z'), tNew = new Date('2026-12-12T01:28:46.000Z');
+  fs.utimesSync(olderFile, tOld, tOld); fs.utimesSync(newerFile, tNew, tNew);
+  // Alphabetically earlier plug ('alpha') has the NEWER receiptFile; alphabetically later plug ('zeta') has the OLDER receiptFile.
+  fs.writeFileSync(path.join(plugs, 'alpha-plug.cjs'),
+    'module.exports={desktop:{agents:()=>[{agentId:' + JSON.stringify(A) + ',sessionId:"sess-alpha",receiptFile:' + JSON.stringify(newerFile) + ',command:process.execPath,args:["alpha"]}]}};');
+  fs.writeFileSync(path.join(plugs, 'zeta-plug.cjs'),
+    'module.exports={desktop:{agents:()=>[{agentId:' + JSON.stringify(A) + ',sessionId:"sess-zeta",receiptFile:' + JSON.stringify(olderFile) + ',command:process.execPath,args:["zeta"]}]}};');
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
+  const doorbell = createDoorbell({ stateRoot });
+  const sync = createDesktopAgentSync({ doorbell, homeDir: base, plugsDirs: [plugs], stateRoot, windowMs: 0 });
+  sync.sync();
+  let row = doorbell.list().find((e) => e.agentId === A);
+  assert.equal(row.plug, 'alpha', 'alpha has newer activity and must not be overwritten by alphabetically later zeta');
+  assert.equal(row.sessionId, 'sess-alpha');
+  const firstRegisteredAt = row.registeredAt;
+  sync.sync();
+  row = doorbell.list().find((e) => e.agentId === A);
+  assert.equal(row.plug, 'alpha');
+  assert.equal(row.registeredAt, firstRegisteredAt, 'repeated sync with same winner does not churn registeredAt');
+  // Once zeta becomes newer, ownership transfers cleanly to zeta.
+  const tLater = new Date('2026-12-12T16:30:00.000Z');
+  fs.utimesSync(olderFile, tLater, tLater);
+  sync.sync();
+  row = doorbell.list().find((e) => e.agentId === A);
+  assert.equal(row.plug, 'zeta');
+  assert.equal(row.sessionId, 'sess-zeta');
+});

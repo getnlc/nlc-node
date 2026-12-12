@@ -102,3 +102,118 @@ test('findReceipt reads an incoming step (step_type 101) from a real SQLite WAL 
     try { writer.close(); } catch { /* closed */ }
   }
 });
+
+function agentRecords(dir, agents) {
+  const file = path.join(dir, '.gemini', 'config', 'nlc-central-v2', 'credentials', 'agent-records.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ version: 1, agents }));
+  return file;
+}
+
+test('listAgents includes continue_agent-bound Antigravity agents from agent-records.json and bindings with agentId !== conversationId, while skipping unlinked, missing-db, and disabled entries', t => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const P2 = '019fc74d-dc7f-7292-9107-ac85db9e355f', S2 = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const P3 = '6e42f90d-41ec-4fca-8d37-3c8695e48950', S3 = '51192011-d058-4b75-9f23-0520a0546699';
+  const P4 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', S4 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const db1 = path.join(convDir, S1 + '.db');
+  const db2 = path.join(convDir, S2 + '.db');
+  const db4 = path.join(convDir, S4 + '.db');
+  fs.writeFileSync(db1, '');
+  fs.writeFileSync(db2, '');
+  fs.writeFileSync(db4, '');
+  // P2 disabled in bindings must NOT be resurrected by agent-records.json; P4 explicitly bound with agentId !== conversationId must be listed.
+  registrations(dir, [
+    [P2, { schema: 1, runtime: 'antigravity', agentId: P2, conversationId: S2, name: 'Disabled Partner', enabled: false }],
+    [P4, { schema: 1, runtime: 'antigravity', agentId: P4, conversationId: S4, name: 'Explicit Linked', enabled: true }],
+  ]);
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-11T13:19:15.815Z' },
+    [P2]: { id: P2, name: 'Disabled Partner', runtime: 'antigravity', linkedSessionId: S2, updatedAt: '2026-12-11T15:06:38.583Z' },
+    [P3]: { id: P3, name: 'No DB Yet', runtime: 'antigravity', linkedSessionId: S3, updatedAt: '2026-12-12T01:23:09.409Z' },
+    [A]: { id: A, name: 'Casual Self Chat', runtime: 'antigravity', linkedSessionId: A, updatedAt: '2026-12-12T02:00:00.000Z' },
+    [B]: { id: B, name: 'Claude Record', runtime: 'claude', linkedSessionId: C, updatedAt: '2026-12-12T02:00:00.000Z' },
+  });
+  const rows = wakeModule.listAgents({ homeDir: dir, env: {} });
+  assert.deepEqual(rows, [
+    { agentId: P1, sessionId: S1, receiptFile: db1, displayName: 'Tess' },
+    { agentId: P4, sessionId: S4, receiptFile: db4, displayName: 'Explicit Linked' },
+  ]);
+});
+
+test('wake resolves a continue_agent-bound permanent agentId to its linked Antigravity conversationId when reader.binding has no direct registration file', async t => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  fs.writeFileSync(path.join(convDir, S1 + '.db'), '');
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-11T13:19:15.815Z' },
+  });
+  const seen = [];
+  const reader = {
+    binding: async () => { throw Object.assign(new Error('This PC holds no Antigravity registration for that recipient'), { code: 'LOCAL_NO_ROUTE' }); },
+    deliver: async (b, text) => { seen.push([b.agentId, b.conversationId, text]); return { sent: true }; },
+  };
+  assert.deepEqual(await wakeModule.wake({ packet: { agentId: P1, message: 'hello tess' }, reader, homeDir: dir, env: {} }), { sent: true });
+  assert.deepEqual(seen, [[P1, S1, 'hello tess']]);
+});
+
+test('Node mail routes mail addressed to a continue_agent-bound Antigravity agentId, wakes its linked conversation, and signs receipt from its WAL db', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  const readerDir = path.join(dir, 'reader');
+  const logFile = path.join(dir, 'deliveries.json');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(readerDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const dbPath = path.join(convDir, S1 + '.db');
+  const db = new DatabaseSync(dbPath);
+  let mail;
+  try {
+    db.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob);');
+    const recordsFile = agentRecords(dir, {
+      [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-11T13:19:15.815Z' },
+    });
+    fs.writeFileSync(path.join(readerDir, 'antigravity.cjs'),
+      'const fs=require("node:fs");module.exports={async binding(){throw Object.assign(new Error("no binding"),{code:"LOCAL_NO_ROUTE"});},async deliver(b,text){fs.writeFileSync(' + JSON.stringify(logFile) + ',JSON.stringify({agentId:b.agentId,conversationId:b.conversationId,text}));return {sent:true};}};');
+    const env = {
+      PATH: path.dirname(process.execPath),
+      NLC_ANTIGRAVITY_READER_DIR: readerDir,
+      NLC_ANTIGRAVITY_BINDINGS_DIR: path.join(dir, 'empty-bindings'),
+      NLC_ANTIGRAVITY_CONVERSATIONS_DIR: convDir,
+      NLC_ANTIGRAVITY_AGENT_RECORDS_FILE: recordsFile,
+    };
+    const doorbell = createDoorbell({ stateRoot });
+    const sync = createDesktopAgentSync({ doorbell, homeDir: dir, env, plugsDirs: [PLUGS], stateRoot, windowMs: 0 });
+    const wrappedDoorbell = sync.wrap(doorbell);
+    let opts;
+    mail = createNodeMail({
+      stateRoot, credential: {}, doorbell: wrappedDoorbell, portBus: { subscribe: () => () => {} }, plugsDirs: [PLUGS],
+      install: (o) => { opts = o; return { installation: { receiver: { recover: async () => {}, drain: async () => {} } }, async stop() {} }; },
+    });
+    const dirRows = opts.directory().filter((r) => r.runtime === 'antigravity');
+    assert.deepEqual(dirRows.map((r) => r.agentId).sort(), [P1, S1].sort());
+    opts.onStreamStart();
+    const marker = 'NLC-AGENTMAIL-INCOMING-' + 'f'.repeat(64);
+    const row = { recipientId: P1, filename: 'decision-' + 'e'.repeat(64) + '.json', digest: 'd'.repeat(64), mode: 'agentmail' };
+    assert.equal(opts.deliverable(row), true);
+    await opts.submit({ row, content: { marker, prompt: 'ping tess ' + marker }, binding: { agentId: P1 } });
+    const delivered = JSON.parse(fs.readFileSync(logFile, 'utf8'));
+    assert.equal(delivered.conversationId, S1);
+    assert.ok(delivered.text.includes(marker));
+    assert.equal(await opts.observe({ row, marker }), null);
+    db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 101, Buffer.from('ping tess ' + marker, 'utf8'));
+    const proof = await opts.observe({ row, marker });
+    assert.ok(proof && proof.agentId === P1 && proof.nativeSessionId === S1 && Number.isFinite(Date.parse(proof.receivedAt)));
+  } finally {
+    if (mail) try { await mail.stop(); } catch { /* stopped */ }
+    try { db.close(); } catch { /* closed */ }
+  }
+});

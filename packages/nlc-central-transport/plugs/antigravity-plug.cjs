@@ -86,7 +86,9 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
     if (current !== source) { fs.mkdirSync(path.dirname(script), { recursive: true }); fs.writeFileSync(script + '.tmp', source, { mode: 0o600 }); fs.renameSync(script + '.tmp', script); }
   } catch { return []; }
   const wakeEnv = {};
-  for (const name of ['NLC_ANTIGRAVITY_READER_DIR']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
+  for (const name of ['NLC_ANTIGRAVITY_READER_DIR', 'NLC_ANTIGRAVITY_BINDINGS_DIR', 'NLC_ANTIGRAVITY_CONVERSATIONS_DIR', 'NLC_ANTIGRAVITY_AGENT_RECORDS_FILE']) {
+    if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
+  }
   return agents.map((agent) => ({ ...agent, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
 }
 
