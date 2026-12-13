@@ -211,3 +211,68 @@ test('at startup, rows already signed in signed.json settle promptly ahead of ol
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('priorityReconcile drains multiple signed rows without retryHold throttling when recipient has a prior uncertain error, newest live row first', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-starve-prio-'));
+  let mail;
+  try {
+    const oldDead = Array.from({ length: 10 }, (_, i) => makeRow(i + 1));
+    const preSigned = Array.from({ length: 6 }, (_, i) => makeRow(20 + i));
+    const mailDir = path.join(dir, 'mail');
+    fs.mkdirSync(mailDir, { recursive: true });
+    const signedLedger = { pending: {}, signed: {} };
+    preSigned.forEach((r, idx) => {
+      signedLedger.signed[markerFor(r.recipientId, r.filename, r.digest)] = {
+        agentId: AGENT,
+        at: new Date(Date.UTC(2026, 11, 8 + idx, 10, 0, 0)).toISOString(),
+        port: 'record-file',
+        plug: 'antigravity',
+        sessionId: SESSION,
+      };
+    });
+    fs.writeFileSync(path.join(mailDir, 'signed.json'), JSON.stringify(signedLedger));
+    const receivedOrder = [];
+    const doorbell = {
+      list: () => [{ agentId: AGENT, plug: 'antigravity', sessionId: SESSION, registeredAt: '2026-12-01T00:00:00.000Z' }],
+      ring: async () => ({ ok: true }),
+    };
+    const provider = {
+      admit: () => true,
+      admitNotification: () => true,
+      stream: async function* () { await new Promise(() => {}); },
+      catchUp: async ({ cursor }) => ({ events: [], cursor: cursor || 'cur-30', hasMore: false, scanned: 0, mailReconcile: { hasMore: false, cursor: null } }),
+      content: async (row) => ({ recipientId: row.recipientId, filename: row.filename, digest: row.digest, marker: markerFor(row.recipientId, row.filename, row.digest), prompt: 'hello' }),
+      received: async (row) => { receivedOrder.push(row.filename); return { ok: true }; },
+    };
+    let triggerStreamStart = () => {};
+    mail = createNodeMail({
+      stateRoot: dir,
+      credential: {},
+      doorbell,
+      portBus: { subscribe: () => () => {} },
+      provider,
+      // Long retryMs (60s) proves retryHold must NOT throttle healthy prioritized reconciles even after an uncertain dispatch error.
+      install: (opts) => { triggerStreamStart = opts.onStreamStart; return createNodeInstallation({ ...opts, receiverOptions: { ...opts.receiverOptions, retryMs: 60000 } }); },
+    });
+    seedUncertain(mail.installation.state, [...oldDead, ...preSigned]);
+    // Stage a brand-new row that fails its initial submit with "Native acceptance remains uncertain", populating receiver errors[AGENT]!
+    const liveRow = makeRow(99);
+    await mail.installation.state.save({
+      ...mail.installation.state.load(),
+      rows: {
+        ...mail.installation.state.load().rows,
+        [JSON.stringify([liveRow.recipientId, liveRow.filename, liveRow.digest])]: { row: liveRow, status: 'staged' },
+      },
+    });
+    await mail.installation.receiver.recover();
+    triggerStreamStart();
+    for (let i = 0; i < 40 && receivedOrder.length < preSigned.length; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(receivedOrder.length, preSigned.length, 'all 6 pre-signed rows must drain immediately despite uncertain error; got ' + receivedOrder.length);
+    assert.equal(receivedOrder[0], preSigned[preSigned.length - 1].filename, 'newest pre-signed row must settle first');
+  } finally {
+    if (mail) try { await mail.stop(); } catch { /* stopped */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
