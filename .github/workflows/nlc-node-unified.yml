@@ -41,7 +41,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm install --prefix ui --no-audit --no-fund --ignore-scripts
       - name: Unit tests (tray window, folders, raea step)
-        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/grants-follow.test.cjs tests/nlc-node/grants.test.cjs tests/nlc-node/path-guard.test.cjs tests/nlc-node/dispatcher.test.cjs
+        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/grants-follow.test.cjs tests/nlc-node/grants.test.cjs tests/nlc-node/path-guard.test.cjs tests/nlc-node/dispatcher.test.cjs tests/nlc-node/visual-inspection.test.cjs
       - name: Make a throwaway update key for this test build
         run: |
           node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519');console.log('NLC_NODE_UPDATE_PUBLIC_KEY_B64='+k.publicKey.export({format:'der',type:'spki'}).toString('base64'))" >> "${GITHUB_ENV}"
@@ -52,6 +52,8 @@ jobs:
           if [ -f "${RUNNER_TEMP}/raea/raea.json" ]; then echo "NLC_NODE_RAEA_DIR=${RUNNER_TEMP}/raea" >> "${GITHUB_ENV}"; fi
       - name: Fetch the video and captioning tools (our own release, checked against the hash pinned in the script)
         run: node scripts/nlc-node/fetch-tools.cjs darwin-${{ matrix.arch }} "${RUNNER_TEMP}/tools"
+      - name: Prove visual inspection tools (view_image & video_contact_sheet) on bundled ffmpeg
+        run: TEST_FFMPEG="${RUNNER_TEMP}/tools/ffmpeg/ffmpeg" TEST_FFPROBE="${RUNNER_TEMP}/tools/ffmpeg/ffprobe" node --test tests/nlc-node/visual-inspection.test.cjs
       - name: Build the app and dmg, and pack the payload
         run: |
           set -euo pipefail
@@ -104,7 +106,7 @@ jobs:
       - name: Unit tests (tray window, raea step; the older folder tests compare 8.3 short temp paths on Windows)
         shell: pwsh
         continue-on-error: true
-        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs
+        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/visual-inspection.test.cjs
       - name: Make a throwaway update key for this test build
         shell: pwsh
         run: |
@@ -121,6 +123,13 @@ jobs:
         run: |
           node scripts/nlc-node/fetch-tools.cjs win32-x64 "$env:RUNNER_TEMP\tools"
           if ($LASTEXITCODE -ne 0) { throw 'tools fetch failed' }
+      - name: Prove visual inspection tools (view_image & video_contact_sheet) on bundled ffmpeg
+        shell: pwsh
+        run: |
+          $env:TEST_FFMPEG = "$env:RUNNER_TEMP\tools\ffmpeg\ffmpeg.exe"
+          $env:TEST_FFPROBE = "$env:RUNNER_TEMP\tools\ffmpeg\ffprobe.exe"
+          node --test tests/nlc-node/visual-inspection.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'visual inspection tests failed' }
       - name: Build the launcher, host and setup program, and pack the payload
         shell: pwsh
         run: |
