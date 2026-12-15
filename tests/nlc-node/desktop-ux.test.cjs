@@ -548,3 +548,70 @@ test('connection detects wall-clock sleep jump on keepalive timer, resets backof
 
   await conn.stop();
 });
+
+test('createNodeApp wires all 21 new tools, long timeouts, jobsProvider, and clipboardState end-to-end', async () => {
+  const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
+  const { ensurePrivateToken } = require('../../lib/nlc-node/local-state.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-app-e2e-'));
+  const app = createNodeApp({
+    stateRoot: tmpDir,
+    installRaeaImpl: null,
+    indicatorEveryMs: 600000,
+    centralOptions: { start: async () => {}, stop: async () => {}, health: async () => ({ ok: true }) },
+  });
+  try {
+    await app.start();
+    const described = Object.fromEntries(app.dispatcher.describeTools().map((t) => [t.name, t.timeoutMs]));
+    const expectedLong = [
+      'read_binary', 'unzip', 'zip', 'read_document', 'view_pdf_page',
+      'audio_extract', 'audio_normalize', 'audio_trim', 'audio_join',
+      'video_reframe', 'video_compress', 'video_transform', 'image_convert', 'image_edit',
+    ];
+    const expectedFast = [
+      'search_content', 'folder_summary', 'disk_space', 'archive_list',
+      'reveal_file', 'clipboard_read', 'clipboard_write',
+    ];
+    for (const name of expectedLong) {
+      assert.equal(described[name], 600000, `${name} should be registered with 600000 ms timeout`);
+    }
+    for (const name of expectedFast) {
+      assert.equal(described[name], 30000, `${name} should be registered with 30000 ms timeout`);
+    }
+
+    const ep = app.localEndpoint();
+    assert.ok(ep && ep.port, 'local endpoint started');
+    const base = `http://${ep.host || '127.0.0.1'}:${ep.port}`;
+    const token = ensurePrivateToken(tmpDir);
+    const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    const st1 = await (await fetch(`${base}/v1/window/state`, { headers })).json();
+    assert.equal(st1.clipboardEnabled, false);
+    assert.deepEqual(st1.activeJobs, []);
+
+    const clipOn = await (await fetch(`${base}/v1/window/clipboard`, {
+      method: 'POST', headers, body: JSON.stringify({ enabled: true }),
+    })).json();
+    assert.equal(clipOn.ok, true);
+    assert.equal(clipOn.enabled, true);
+
+    const st2 = await (await fetch(`${base}/v1/window/state`, { headers })).json();
+    assert.equal(st2.clipboardEnabled, true);
+
+    const clipOff = await (await fetch(`${base}/v1/window/clipboard`, {
+      method: 'POST', headers, body: JSON.stringify({ enabled: false }),
+    })).json();
+    assert.equal(clipOff.ok, true);
+    assert.equal(clipOff.enabled, false);
+
+    const jobsRes = await (await fetch(`${base}/v1/window/jobs`, { headers })).json();
+    assert.deepEqual(jobsRes.jobs, []);
+
+    const cancelRes = await (await fetch(`${base}/v1/window/jobs/cancel`, {
+      method: 'POST', headers, body: JSON.stringify({ jobId: 'no-such-job' }),
+    })).json();
+    assert.equal(cancelRes.ok, false);
+  } finally {
+    await app.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
