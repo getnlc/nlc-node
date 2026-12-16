@@ -187,3 +187,105 @@ test('LINK: the paste-this-link box comes first on the page, and every Allow ins
   assert.match(html, /Installations<\/b> page in NLC Central/);
   assert.match(JSON.parse(files['install.json']).pairing.agent_action, /Installations page in NLC Central/);
 });
+
+test('LINK: sandboxed-assistant fallback rule appears in HTML For AI assistants, llms.txt, and install.json (schema-valid)', () => {
+  const { files } = render();
+  const doc = JSON.parse(files['install.json']);
+  assert.deepEqual(validate(doc, INSTALL_SCHEMA), []);
+  const fb = doc.sandboxed_assistant_fallback;
+  assert.ok(fb && typeof fb === 'object');
+  assert.match(fb.when, /environment or sandbox blocks downloading or running the installer/i);
+  assert.match(fb.rule, /ONLY the single Terminal \(Mac\) or PowerShell \(Windows\) command/i);
+  assert.match(fb.rule, /NLC Node is installed and running\./);
+  assert.match(fb.rule, /Do not list the Allow step on the Installations page in NLC Central or folder-sharing steps before installation succeeds/i);
+  assert.equal(fb.wait_for, 'NLC Node is installed and running.');
+  assert.match(fb.commands.macos, /^curl -fsSL "https:\/\/nlc\.example\.com\/downloads\/nlc-node\/install\.sh" \| sh$/);
+  assert.match(fb.commands.windows, /^irm "https:\/\/nlc\.example\.com\/downloads\/nlc-node\/install\.ps1" \| iex$/);
+  assert.match(fb.permission_summary, /only access the specific folders the user chooses to share/i);
+  assert.match(fb.permission_summary, /NLC Trash/i);
+
+  const agent = text(agentSection(files['index.html']));
+  assert.ok(agent.includes('If your environment cannot run commands on this computer'));
+  assert.match(agent, /sandbox blocks downloading or running the installer/i);
+  assert.match(agent, /ONLY the single Terminal \(Mac\) or PowerShell \(Windows\) command/i);
+  assert.match(agent, /Do not list the Allow step on the Installations page in NLC Central or folder-sharing steps before installation succeeds/i);
+  assert.match(agent, /only access the specific folders the user chooses to share/i);
+
+  const llms = files['llms.txt'];
+  assert.ok(llms.includes('## If your environment cannot run commands on this computer'));
+  assert.match(llms, /sandbox blocks downloading or running the installer/i);
+  assert.match(llms, /ONLY the single Terminal \(Mac\) or PowerShell \(Windows\) command/i);
+  assert.match(llms, /Do not list the Allow step on the Installations page in NLC Central or folder-sharing steps before installation succeeds/i);
+  assert.match(llms, /NLC Trash/);
+});
+
+test('LINK: human-facing intro clarifies desktop assistants vs chat apps that block downloads in both vps and hosted modes', () => {
+  for (const files of [render().files, buildLinkFiles({ mode: 'hosted', version: '0.1.0' })]) {
+    const html = files['index.html'];
+    const intro = text(html.slice(html.indexOf('<section id="people">'), html.indexOf('</section>', html.indexOf('<section id="people">'))));
+    assert.match(intro, /desktop assistants that can run commands on your computer/i);
+    assert.match(intro, /chat apps that block downloads cannot install it for you/i);
+    assert.match(intro, /one-line command/i);
+  }
+});
+
+test('LINK: Mac curl and Windows irm command boxes both have Copy buttons wired in the inline script', async () => {
+  const vm = require('node:vm');
+  const { files } = render({ link: 'https://nlc.example.com/n/ABC-123' });
+  const html = files['index.html'];
+  const download = html.slice(html.indexOf('<section id="download">'), html.indexOf('</section>', html.indexOf('<section id="download">')));
+  assert.match(download, /<code id="MacCmd">curl -fsSL &quot;https:\/\/nlc\.example\.com\/downloads\/nlc-node\/install\.sh\?link=https%3A%2F%2Fnlc\.example\.com%2Fn%2FABC-123&quot; \| sh<\/code>/);
+  assert.match(download, /<button type="button" id="copyMac" class="copycmd" data-copy-target="MacCmd"[^>]*>Copy<\/button>/);
+  assert.match(download, /<code id="WinCmd">irm &quot;https:\/\/nlc\.example\.com\/downloads\/nlc-node\/install\.ps1\?link=https%3A%2F%2Fnlc\.example\.com%2Fn%2FABC-123&quot; \| iex<\/code>/);
+  assert.match(download, /<button type="button" id="copyWin" class="copycmd" data-copy-target="WinCmd"[^>]*>Copy<\/button>/);
+
+  const scriptMatch = html.match(/<script>\(([\s\S]*?)\)\(\);<\/script>/);
+  assert.ok(scriptMatch, 'missing inline script');
+  const macCmdText = 'curl -fsSL "https://nlc.example.com/downloads/nlc-node/install.sh?link=https%3A%2F%2Fnlc.example.com%2Fn%2FABC-123" | sh';
+  const winCmdText = 'irm "https://nlc.example.com/downloads/nlc-node/install.ps1?link=https%3A%2F%2Fnlc.example.com%2Fn%2FABC-123" | iex';
+  const makeEl = (extra = {}) => ({ style: {}, textContent: '', value: '', attrs: {}, getAttribute(k) { return this.attrs[k]; }, select() {}, ...extra });
+  const els = {
+    mac: makeEl(), windows: makeEl(), switch: makeEl(),
+    copyLink: makeEl({ textContent: 'Copy' }), theLink: makeEl({ value: 'https://nlc.example.com/node' }), copied: makeEl(),
+    MacCmd: makeEl({ textContent: macCmdText }), copyMac: makeEl({ textContent: 'Copy', attrs: { 'data-copy-target': 'MacCmd' } }), copiedMac: makeEl(),
+    WinCmd: makeEl({ textContent: winCmdText }), copyWin: makeEl({ textContent: 'Copy', attrs: { 'data-copy-target': 'WinCmd' } }), copiedWin: makeEl(),
+  };
+  const copiedValues = [];
+  const timers = [];
+  const ctx = {
+    navigator: { userAgent: 'Linux', clipboard: { writeText: (v) => { copiedValues.push(v); return Promise.resolve(); } } },
+    document: { getElementById: (id) => els[id] || null, querySelectorAll: (sel) => (sel === '.copycmd' ? [els.copyMac, els.copyWin] : []) },
+    window: {},
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+  };
+  vm.runInNewContext(`(${scriptMatch[1]})();`, ctx);
+  assert.equal(typeof els.copyMac.onclick, 'function');
+  assert.equal(typeof els.copyWin.onclick, 'function');
+  els.copyMac.onclick();
+  els.copyWin.onclick();
+  await Promise.resolve();
+  assert.deepEqual(copiedValues, [macCmdText, winCmdText]);
+  assert.equal(els.copyMac.textContent, 'Copied');
+  assert.equal(els.copiedMac.textContent, 'Copied');
+  assert.equal(els.copyWin.textContent, 'Copied');
+  assert.equal(els.copiedWin.textContent, 'Copied');
+  timers.forEach((fn) => fn());
+  assert.equal(els.copyMac.textContent, 'Copy');
+  assert.equal(els.copyWin.textContent, 'Copy');
+});
+
+test('LINK: Allow sequencing makes unmistakable across HTML, llms.txt, and install.json that Allow only appears after install finishes and NLC Node opens', () => {
+  const { files } = render();
+  const html = files['index.html'];
+  const download = text(html.slice(html.indexOf('<section id="download">'), html.indexOf('</section>', html.indexOf('<section id="download">'))));
+  assert.match(download, /Allow button on the Installations page in NLC Central only appears after the install finishes and NLC Node opens/i);
+
+  const llms = files['llms.txt'];
+  assert.match(llms, /Allow button on the Installations page in NLC Central only appears after the Terminal or PowerShell install finishes and NLC Node opens/i);
+
+  const doc = JSON.parse(files['install.json']);
+  assert.match(doc.pairing.allow_appears_after, /Allow button on the Installations page in NLC Central only appears after the Terminal or PowerShell install finishes and NLC Node opens/i);
+  assert.match(doc.pairing.how, /Allow button on the Installations page in NLC Central only appears after the Terminal or PowerShell install finishes and NLC Node opens/i);
+  assert.match(doc.pairing.agent_action, /Allow button on the Installations page in NLC Central only appears after the Terminal or PowerShell install finishes and NLC Node opens/i);
+});
