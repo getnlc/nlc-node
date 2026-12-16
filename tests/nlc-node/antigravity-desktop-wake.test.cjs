@@ -217,3 +217,299 @@ test('Node mail routes mail addressed to a continue_agent-bound Antigravity agen
     try { db.close(); } catch { /* closed */ }
   }
 });
+
+test('previousSessionIds window with newer .db or non-empty -wal beats older linkedSessionId in both listAgents and wake', async t => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const S_PREV = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const S_LINKED = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const prevDb = path.join(convDir, S_PREV + '.db');
+  const linkedDb = path.join(convDir, S_LINKED + '.db');
+  fs.writeFileSync(prevDb, 'prev');
+  fs.writeFileSync(linkedDb, 'linked');
+  const tOld = new Date('2026-12-11T10:00:00.000Z');
+  const tNew = new Date('2026-12-12T10:00:00.000Z');
+  fs.utimesSync(linkedDb, tOld, tOld);
+  fs.utimesSync(prevDb, tNew, tNew);
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S_LINKED, previousSessionIds: [S_PREV], updatedAt: '2026-12-12T05:00:00.000Z' },
+  });
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }), [
+    { agentId: P1, sessionId: S_PREV, receiptFile: prevDb, displayName: 'Tess' },
+  ]);
+  const seen = [];
+  const reader = {
+    binding: async () => { throw Object.assign(new Error('no binding'), { code: 'LOCAL_NO_ROUTE' }); },
+    deliver: async (b, text) => { seen.push([b.agentId, b.conversationId, text]); return { sent: true }; },
+  };
+  await wakeModule.wake({ packet: { agentId: P1, message: 'ping-db' }, reader, homeDir: dir, env: {} });
+  assert.deepEqual(seen, [[P1, S_PREV, 'ping-db']]);
+
+  // Now linkedDb has a newer .db mtime, but prevDb has an even newer non-empty -wal.
+  const tMid = new Date('2026-12-12T12:00:00.000Z');
+  const tWal = new Date('2026-12-12T14:00:00.000Z');
+  fs.utimesSync(linkedDb, tMid, tMid);
+  fs.utimesSync(prevDb, tOld, tOld);
+  const prevWal = prevDb + '-wal';
+  fs.writeFileSync(prevWal, Buffer.alloc(64, 1));
+  fs.utimesSync(prevWal, tWal, tWal);
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }), [
+    { agentId: P1, sessionId: S_PREV, receiptFile: prevDb, displayName: 'Tess' },
+  ]);
+  await wakeModule.wake({ packet: { agentId: P1, message: 'ping-wal' }, reader, homeDir: dir, env: {} });
+  assert.deepEqual(seen, [[P1, S_PREV, 'ping-db'], [P1, S_PREV, 'ping-wal']]);
+});
+
+test('newer agent-records.json window beats older static binding in both listAgents and wake even when reader.binding returns the older static binding', async t => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const S_STATIC = '11111111-1111-4111-8111-111111111111';
+  const S_ACTIVE = '22222222-2222-4222-8222-222222222222';
+  const staticDb = path.join(convDir, S_STATIC + '.db');
+  const activeDb = path.join(convDir, S_ACTIVE + '.db');
+  fs.writeFileSync(staticDb, 'old');
+  fs.writeFileSync(activeDb, 'new');
+  const tOld = new Date('2026-12-11T10:00:00.000Z');
+  const tNew = new Date('2026-12-12T15:00:00.000Z');
+  fs.utimesSync(staticDb, tOld, tOld);
+  fs.utimesSync(activeDb, tNew, tNew);
+  registrations(dir, [
+    [P1, { schema: 1, runtime: 'antigravity', agentId: P1, conversationId: S_STATIC, name: 'Static Name', enabled: true, registeredAt: '2026-12-11T00:00:00.000Z' }],
+  ]);
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Record Name', runtime: 'antigravity', linkedSessionId: S_ACTIVE, previousSessionIds: [S_STATIC], updatedAt: '2026-12-12T15:00:00.000Z' },
+  });
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }), [
+    { agentId: P1, sessionId: S_ACTIVE, receiptFile: activeDb, displayName: 'Record Name' },
+  ]);
+  const seen = [];
+  const reader = {
+    binding: async (id) => ({ schema: 1, runtime: 'antigravity', agentId: id, conversationId: S_STATIC, enabled: true }),
+    deliver: async (b, text) => { seen.push([b.agentId, b.conversationId, text]); return { sent: true }; },
+  };
+  await wakeModule.wake({ packet: { agentId: P1, message: 'hello active' }, reader, homeDir: dir, env: {} });
+  assert.deepEqual(seen, [[P1, S_ACTIVE, 'hello active']]);
+});
+
+test('0-byte -wal with newer mtime does not beat an actually active conversation in listAgents, wake, or findReceipt', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const S_IDLE = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const S_ACTIVE = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const idleDb = path.join(convDir, S_IDLE + '.db');
+  const activeDb = path.join(convDir, S_ACTIVE + '.db');
+  fs.writeFileSync(idleDb, 'idle');
+  fs.writeFileSync(idleDb + '-wal', ''); // 0-byte checkpointed -wal
+  fs.writeFileSync(activeDb, 'active');
+  const tOld = new Date('2026-12-11T08:00:00.000Z');
+  const tActive = new Date('2026-12-12T12:00:00.000Z');
+  const tFakeWal = new Date('2026-12-12T23:59:59.000Z');
+  fs.utimesSync(idleDb, tOld, tOld);
+  fs.utimesSync(idleDb + '-wal', tFakeWal, tFakeWal);
+  fs.utimesSync(activeDb, tActive, tActive);
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S_IDLE, previousSessionIds: [S_ACTIVE], updatedAt: '2026-12-12T00:00:00.000Z' },
+  });
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }), [
+    { agentId: P1, sessionId: S_ACTIVE, receiptFile: activeDb, displayName: 'Tess' },
+  ]);
+  const seen = [];
+  const reader = {
+    binding: async () => { throw Object.assign(new Error('no binding'), { code: 'LOCAL_NO_ROUTE' }); },
+    deliver: async (b, text) => { seen.push([b.agentId, b.conversationId, text]); return { sent: true }; },
+  };
+  await wakeModule.wake({ packet: { agentId: P1, message: 'no fake wal' }, reader, homeDir: dir, env: {} });
+  assert.deepEqual(seen, [[P1, S_ACTIVE, 'no fake wal']]);
+
+  // Also verify findReceipt ignores a 0-byte -wal with a newer mtime.
+  const receiptDb = path.join(dir, 'receipt-zero-wal.db');
+  const marker = 'NLC-AGENTMAIL-INCOMING-' + '9'.repeat(64);
+  const db = new DatabaseSync(receiptDb);
+  try {
+    db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob);');
+    db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 101, Buffer.from('hi ' + marker, 'utf8'));
+  } finally {
+    db.close();
+  }
+  fs.utimesSync(receiptDb, tActive, tActive);
+  fs.writeFileSync(receiptDb + '-wal', '');
+  fs.utimesSync(receiptDb + '-wal', tFakeWal, tFakeWal);
+  const receipt = wakeModule.findReceipt({ file: receiptDb, marker });
+  assert.ok(receipt);
+  assert.equal(Date.parse(receipt.at), tActive.getTime(), 'findReceipt ignores 0-byte -wal mtime');
+});
+
+test('multiple binding files for the same agentId pick the most recently active window instead of alphabetically first', async t => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const S1 = '11111111-1111-4111-8111-111111111111';
+  const S2 = '99999999-9999-4999-8999-999999999999';
+  const db1 = path.join(convDir, S1 + '.db');
+  const db2 = path.join(convDir, S2 + '.db');
+  fs.writeFileSync(db1, 's1');
+  fs.writeFileSync(db2, 's2');
+  const tOld = new Date('2026-12-11T10:00:00.000Z');
+  const tNew = new Date('2026-12-12T18:00:00.000Z');
+  fs.utimesSync(db1, tOld, tOld);
+  fs.utimesSync(db2, tNew, tNew);
+  registrations(dir, [
+    [S1, { schema: 1, runtime: 'antigravity', agentId: P1, conversationId: S1, name: 'Window 1', enabled: true, registeredAt: '2026-12-11T00:00:00.000Z' }],
+    [S2, { schema: 1, runtime: 'antigravity', agentId: P1, conversationId: S2, name: 'Window 2', enabled: true, registeredAt: '2026-12-11T00:00:00.000Z' }],
+  ]);
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }), [
+    { agentId: P1, sessionId: S2, receiptFile: db2, displayName: 'Window 2' },
+  ]);
+  const seen = [];
+  const reader = {
+    binding: async () => ({ schema: 1, runtime: 'antigravity', agentId: P1, conversationId: S1, enabled: true }),
+    deliver: async (b, text) => { seen.push([b.agentId, b.conversationId, text]); return { sent: true }; },
+  };
+  await wakeModule.wake({ packet: { agentId: P1, message: 'newest binding' }, reader, homeDir: dir, env: {} });
+  assert.deepEqual(seen, [[P1, S2, 'newest binding']]);
+});
+
+test('enabled: false still blocks listing and refuses wake even when agent-records.json has newer windows or another binding file is enabled', async t => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P2 = '019fc74d-dc7f-7292-9107-ac85db9e355f';
+  const S1 = '11111111-1111-4111-8111-111111111111';
+  const S2 = '99999999-9999-4999-8999-999999999999';
+  const S3 = '33333333-3333-4333-8333-333333333333';
+  const db1 = path.join(convDir, S1 + '.db');
+  const db3 = path.join(convDir, S3 + '.db');
+  fs.writeFileSync(db1, 's1');
+  fs.writeFileSync(db3, 's3');
+  const tNew = new Date('2026-12-12T20:00:00.000Z');
+  fs.utimesSync(db3, tNew, tNew);
+  // S1 sorts alphabetically BEFORE S2 (which disables P2); P2 must still be excluded!
+  registrations(dir, [
+    [S1, { schema: 1, runtime: 'antigravity', agentId: P2, conversationId: S1, name: 'Earlier Enabled', enabled: true }],
+    [S2, { schema: 1, runtime: 'antigravity', agentId: P2, conversationId: S2, name: 'Disabled', enabled: false }],
+  ]);
+  agentRecords(dir, {
+    [P2]: { id: P2, name: 'Disabled Agent', runtime: 'antigravity', linkedSessionId: S3, previousSessionIds: [S1], updatedAt: '2026-12-12T20:00:00.000Z' },
+  });
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {} }), []);
+  const reader = {
+    binding: async () => { throw Object.assign(new Error('The worker is disabled.'), { code: 'LOCAL_RECIPIENT_DISABLED' }); },
+    deliver: async () => { throw new Error('must not deliver to disabled agent'); },
+  };
+  await assert.rejects(
+    () => wakeModule.wake({ packet: { agentId: P2, message: 'blocked' }, reader, homeDir: dir, env: {} }),
+    (e) => e.notSubmitted === true && /disabled/i.test(e.message)
+  );
+});
+
+test('NodeMail live-switches from S1 to S2 and back to S1 without restarting Node, delivering to the active window, signing from its WAL, and preserving registeredAt', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  const readerDir = path.join(dir, 'reader');
+  const logFile = path.join(dir, 'deliveries.jsonl');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(readerDir, { recursive: true });
+  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const S2 = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const dbPath1 = path.join(convDir, S1 + '.db');
+  const dbPath2 = path.join(convDir, S2 + '.db');
+  const db1 = new DatabaseSync(dbPath1);
+  const db2 = new DatabaseSync(dbPath2);
+  let mail;
+  try {
+    db1.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob);');
+    db2.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob);');
+    const setActivity = (basePath, iso) => {
+      const ts = new Date(iso);
+      fs.utimesSync(basePath, ts, ts);
+      if (fs.existsSync(basePath + '-wal')) fs.utimesSync(basePath + '-wal', ts, ts);
+    };
+    // Start with S1 newer than S2; agent-records points linkedSessionId at S2 and previousSessionIds at S1.
+    setActivity(dbPath2, '2026-12-12T01:00:00.000Z');
+    setActivity(dbPath1, '2026-12-12T02:00:00.000Z');
+    const recordsFile = agentRecords(dir, {
+      [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S2, previousSessionIds: [S1], updatedAt: '2026-12-12T01:00:00.000Z' },
+    });
+    fs.writeFileSync(path.join(readerDir, 'antigravity.cjs'),
+      'const fs=require("node:fs");module.exports={async binding(){throw Object.assign(new Error("no binding"),{code:"LOCAL_NO_ROUTE"});},async deliver(b,text){fs.appendFileSync(' + JSON.stringify(logFile) + ',JSON.stringify({agentId:b.agentId,conversationId:b.conversationId,text})+"\\n");return {sent:true};}};');
+    const env = {
+      PATH: path.dirname(process.execPath),
+      NLC_ANTIGRAVITY_READER_DIR: readerDir,
+      NLC_ANTIGRAVITY_BINDINGS_DIR: path.join(dir, 'empty-bindings'),
+      NLC_ANTIGRAVITY_CONVERSATIONS_DIR: convDir,
+      NLC_ANTIGRAVITY_AGENT_RECORDS_FILE: recordsFile,
+    };
+    const doorbell = createDoorbell({ stateRoot });
+    const sync = createDesktopAgentSync({ doorbell, homeDir: dir, env, plugsDirs: [PLUGS], stateRoot, windowMs: 0 });
+    const wrappedDoorbell = sync.wrap(doorbell);
+    let opts;
+    mail = createNodeMail({
+      stateRoot, credential: {}, doorbell: wrappedDoorbell, portBus: { subscribe: () => () => {} }, plugsDirs: [PLUGS],
+      install: (o) => { opts = o; return { installation: { receiver: { recover: async () => {}, drain: async () => {} } }, async stop() {} }; },
+    });
+    const readDeliveries = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+
+    // Round 1: S1 is active.
+    opts.directory();
+    const initialEntry = doorbell.list().find((e) => e.agentId === P1);
+    assert.equal(initialEntry.sessionId, S1);
+    const initialRegisteredAt = initialEntry.registeredAt;
+    opts.onStreamStart();
+    const m1 = 'NLC-AGENTMAIL-INCOMING-' + '1'.repeat(64);
+    const r1 = { recipientId: P1, filename: 'decision-' + '1'.repeat(64) + '.json', digest: '1'.repeat(64), mode: 'agentmail' };
+    await opts.submit({ row: r1, content: { marker: m1, prompt: 'round 1 ' + m1 }, binding: { agentId: P1 } });
+    assert.equal(readDeliveries().at(-1).conversationId, S1);
+    db1.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 101, Buffer.from('round 1 ' + m1, 'utf8'));
+    const proof1 = await opts.observe({ row: r1, marker: m1 });
+    assert.ok(proof1 && proof1.agentId === P1 && proof1.nativeSessionId === S1);
+
+    // Round 2: Switch to S2 (write a real WAL step so S2 becomes newer) without restarting Node.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    db2.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(1, 102, Buffer.from('user opened S2', 'utf8'));
+    setActivity(dbPath1, '2026-12-12T02:00:00.000Z');
+    setActivity(dbPath2, '2026-12-12T03:00:00.000Z');
+    const m2 = 'NLC-AGENTMAIL-INCOMING-' + '2'.repeat(64);
+    const r2 = { recipientId: P1, filename: 'decision-' + '2'.repeat(64) + '.json', digest: '2'.repeat(64), mode: 'agentmail' };
+    await opts.submit({ row: r2, content: { marker: m2, prompt: 'round 2 ' + m2 }, binding: { agentId: P1 } });
+    assert.equal(readDeliveries().at(-1).conversationId, S2);
+    const entry2 = doorbell.list().find((e) => e.agentId === P1);
+    assert.equal(entry2.sessionId, S2);
+    assert.equal(entry2.registeredAt, initialRegisteredAt, 'switching S1 -> S2 preserves registeredAt');
+    db2.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(2, 101, Buffer.from('round 2 ' + m2, 'utf8'));
+    const proof2 = await opts.observe({ row: r2, marker: m2 });
+    assert.ok(proof2 && proof2.agentId === P1 && proof2.nativeSessionId === S2);
+
+    // Round 3: Switch back to S1 without restarting Node.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    db1.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(2, 102, Buffer.from('user returned to S1', 'utf8'));
+    setActivity(dbPath2, '2026-12-12T03:00:00.000Z');
+    setActivity(dbPath1, '2026-12-12T04:00:00.000Z');
+    const m3 = 'NLC-AGENTMAIL-INCOMING-' + '3'.repeat(64);
+    const r3 = { recipientId: P1, filename: 'decision-' + '3'.repeat(64) + '.json', digest: '3'.repeat(64), mode: 'agentmail' };
+    await opts.submit({ row: r3, content: { marker: m3, prompt: 'round 3 ' + m3 }, binding: { agentId: P1 } });
+    assert.equal(readDeliveries().at(-1).conversationId, S1);
+    const entry3 = doorbell.list().find((e) => e.agentId === P1);
+    assert.equal(entry3.sessionId, S1);
+    assert.equal(entry3.registeredAt, initialRegisteredAt, 'switching S2 -> S1 preserves registeredAt');
+    db1.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(3, 101, Buffer.from('round 3 ' + m3, 'utf8'));
+    const proof3 = await opts.observe({ row: r3, marker: m3 });
+    assert.ok(proof3 && proof3.agentId === P1 && proof3.nativeSessionId === S1);
+  } finally {
+    if (mail) try { await mail.stop(); } catch { /* stopped */ }
+    try { db1.close(); } catch { /* closed */ }
+    try { db2.close(); } catch { /* closed */ }
+  }
+});
