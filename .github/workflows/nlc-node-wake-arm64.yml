@@ -4,6 +4,8 @@ name: NLC Node Claude wake on Apple chip
 # with only NLC Node's own files and no desktop hooks installed.
 on:
   workflow_dispatch:
+  push:
+    branches: [repa-77-claude-wake-node-only]
 
 permissions:
   contents: read
