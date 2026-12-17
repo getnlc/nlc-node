@@ -15,8 +15,23 @@ function hooksDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_DESKTOP_HOOKS_DIR || path.join(homeDir, '.codex', 'hooks');
 }
 
-// The enabled Claude desktop agents on this computer, one row per agent.
-function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
+// REPA-2026-12-17-77: what a computer with only NLC Node uses. Loaded beside this file, written next to it by the plug.
+function sessionModule() { try { return require('./claude-desktop-session.cjs'); } catch { return null; } }
+
+// The enabled Claude desktop agents on this computer, one row per agent: those the older desktop hooks bound (when they are installed), and every
+// other agent that has a live Claude desktop session here (the bundled link), so a Node-only computer offers its agents too.
+function listAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+  const rows = new Map();
+  for (const row of bindingRows({ homeDir, env })) rows.set(row.agentId, row);
+  const own = sessionModule();
+  if (own) {
+    if (stateRoot) own.refreshAnswers({ homeDir, env, stateRoot });
+    for (const row of own.sessionAgents({ homeDir, env, stateRoot })) if (!rows.has(row.agentId)) rows.set(row.agentId, row);
+  }
+  return [...rows.values()];
+}
+
+function bindingRows({ homeDir = os.homedir(), env = process.env } = {}) {
   let names = [];
   try { names = fs.readdirSync(bindingsDir({ homeDir, env })); } catch { return []; }
   const rows = new Map();
@@ -43,11 +58,19 @@ async function wake({ packet, hooksDir = hooksDirOf() } = {}) {
   try {
     link = require(path.join(hooksDir, 'claude-agent-link.cjs'));
     adapter = require(path.join(hooksDir, 'claude-desktop-agentmail.cjs'));
-  } catch { throw refuse('This computer has no Claude desktop host adapter to wake the agent with.'); }
-  let binding;
-  try { binding = link.resolve(packet.agentId); } catch { binding = null; }
-  if (!binding || binding.enabled !== true) throw refuse('The agent has no live Claude desktop session.');
-  try { return await adapter.deliver(binding, packet.message); }
+  } catch { link = null; adapter = null; }
+  if (link && adapter) {
+    let binding;
+    try { binding = link.resolve(packet.agentId); } catch { binding = null; }
+    if (binding && binding.enabled === true) {
+      try { return await adapter.deliver(binding, packet.message); }
+      catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+    }
+  }
+  // No older host adapter here, or it does not know this agent: the bundled link and adapter deliver to the live session itself.
+  const own = sessionModule();
+  if (!own) throw refuse('This computer has no Claude desktop host adapter to wake the agent with.');
+  try { return await own.wakeAgent({ agentId: packet.agentId, message: packet.message }, { homeDir: os.homedir(), env: process.env, stateRoot: process.env.NLC_NODE_STATE_ROOT }); }
   catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
 }
 
@@ -60,5 +83,5 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
 }
 
-module.exports = { listAgents, wake, bindingsDir, hooksDirOf };
+module.exports = { listAgents, wake, main, bindingsDir, hooksDirOf };
 if (require.main === module) main();

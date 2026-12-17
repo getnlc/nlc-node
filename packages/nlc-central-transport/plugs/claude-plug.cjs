@@ -19,11 +19,25 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
   return null;
 }
 
+// A Mac app opened from the Dock has a short PATH, so the usual places a Node program lives are looked in too; failing those, the Node host itself
+// runs the wake script (--run-wake-script), so a computer with no Node of its own still wakes its agents (REPA-2026-12-17-77).
+function findWakeRunner({ env = process.env, platform = process.platform, programDir = path.dirname(process.execPath) } = {}) {
+  const named = findNodeProgram({ env, platform });
+  if (named) return { file: named, prefix: [] };
+  if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return null;
+  const name = platform === 'win32' ? 'node.exe' : 'node';
+  const places = [path.join(programDir, 'central-runtime', name), ...(platform === 'win32' ? [] : ['/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node'])];
+  for (const file of places) { try { if (fs.statSync(file).isFile()) return { file, prefix: [] }; } catch { /* not here */ } }
+  const host = typeof env.NLC_NODE_HOST === 'string' && env.NLC_NODE_HOST ? env.NLC_NODE_HOST : path.join(programDir, platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host');
+  try { if (path.isAbsolute(host) && fs.statSync(host).isFile()) return { file: host, prefix: ['--run-wake-script'] }; } catch { /* not the Node app */ }
+  return null;
+}
+
 function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
   const wake = require('./claude-desktop-wake.cjs');
-  const node = findNodeProgram({ env });
-  if (!node || !stateRoot) return [];
-  let agents = wake.listAgents({ homeDir, env });
+  const runner = findWakeRunner({ env });
+  if (!runner || !stateRoot) return [];
+  let agents = wake.listAgents({ homeDir, env, stateRoot });
   // While this computer's older mail lane still serves its agents, an agent on the Doorbell would be delivered to twice, so only the agents named in
   // <state>/doorbell/allow.json are offered. Once that lane is off (or never existed), every agent is.
   let olderLane = false;
@@ -40,13 +54,17 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
   if (!agents.length) return [];
   const script = path.join(stateRoot, 'doorbell', 'claude-desktop-wake.cjs');
   try {
-    const source = fs.readFileSync(path.join(__dirname, 'claude-desktop-wake.cjs'), 'utf8');
-    let current = null; try { current = fs.readFileSync(script, 'utf8'); } catch { /* first time */ }
-    if (current !== source) { fs.mkdirSync(path.dirname(script), { recursive: true }); fs.writeFileSync(script + '.tmp', source, { mode: 0o600 }); fs.renameSync(script + '.tmp', script); }
+    // The wake script and the bundled session module are written side by side, so the script finds the module wherever Node runs it.
+    for (const file of ['claude-desktop-wake.cjs', 'claude-desktop-session.cjs']) {
+      const source = fs.readFileSync(path.join(__dirname, file), 'utf8');
+      const target = path.join(path.dirname(script), file);
+      let current = null; try { current = fs.readFileSync(target, 'utf8'); } catch { /* first time */ }
+      if (current !== source) { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target + '.tmp', source, { mode: 0o600 }); fs.renameSync(target + '.tmp', target); }
+    }
   } catch { return []; }
-  const wakeEnv = {};
-  for (const name of ['NLC_DESKTOP_HOOKS_DIR', 'NLC_CLAUDE_BINDINGS_DIR']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
-  return agents.map((agent) => ({ ...agent, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
+  const wakeEnv = { NLC_NODE_STATE_ROOT: stateRoot };
+  for (const name of ['NLC_DESKTOP_HOOKS_DIR', 'NLC_CLAUDE_BINDINGS_DIR', 'NLC_CLAUDE_SESSIONS_DIR', 'CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
+  return agents.map((agent) => ({ ...agent, command: runner.file, args: [...runner.prefix, script], env: wakeEnv, timeoutMs: 30000 }));
 }
 
 function callNodeCore(options, input) {
