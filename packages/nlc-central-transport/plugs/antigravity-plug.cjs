@@ -31,12 +31,23 @@ function toNodeEvent(nativeEventName, nativeInput = {}) {
     ...(typeof nativeInput.modelName === 'string' ? { model: nativeInput.modelName } : {}),
     ...(typeof nativeInput.invocationNum === 'number' ? { invocationNum: nativeInput.invocationNum } : {}),
   };
+  const transcriptPath = typeof nativeInput.transcriptPath === 'string' && nativeInput.transcriptPath
+    ? nativeInput.transcriptPath
+    : (typeof nativeInput.transcript_path === 'string' && nativeInput.transcript_path ? nativeInput.transcript_path : '');
+  if (transcriptPath) base.transcript_path = transcriptPath;
   if (port === 'UserPromptSubmit') {
     base.prompt = typeof nativeInput.lastUserInput === 'string' ? nativeInput.lastUserInput : String(nativeInput.prompt || '');
   }
   if (port === 'PreToolUse' && nativeInput.toolCall && typeof nativeInput.toolCall === 'object') {
     base.tool_name = nativeInput.toolCall.name || '';
     base.tool_input = nativeInput.toolCall.args || {};
+  }
+  if (port === 'Stop') {
+    base.stop_hook_active = nativeInput.continuationActive === true || nativeInput.stop_hook_active === true || nativeInput.stopHookActive === true;
+    const reply = typeof nativeInput.last_assistant_message === 'string' && nativeInput.last_assistant_message
+      ? nativeInput.last_assistant_message
+      : (typeof nativeInput.lastAssistantMessage === 'string' && nativeInput.lastAssistantMessage ? nativeInput.lastAssistantMessage : '');
+    if (reply) base.last_assistant_message = reply;
   }
   return { port, input: base, host: conversationId ? { NLC_AGENT_ID: conversationId, NLC_SESSION_ID: conversationId } : {} };
 }
