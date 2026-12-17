@@ -84,7 +84,7 @@ test('macOS and Linux secure-store adapters keep secrets on stdin rather than co
   await linux.credentialProtector.protect(Buffer.from('linux-secret'));
   assert.equal((await linux.credentialProtector.unprotect()).toString(), 'linux-secret');
   assert.equal(linuxCalls.some((call) => call.args.join(' ').includes('linux-secret')), false);
-  assert.equal(linuxCalls[0].options.input.toString(), 'linux-secret');
+  assert.equal(linuxCalls.find((call) => call.args.includes('store')).options.input.toString(), 'linux-secret');
 });
 
 test('platform selection is data-isolated from the shared Connector core', () => {
