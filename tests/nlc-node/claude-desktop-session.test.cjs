@@ -122,9 +122,9 @@ test('the plug offers the agent with a runner even when no Node program is on th
   assert.equal(answered, state);
   const programDir = path.join(dir, 'app'); fs.mkdirSync(path.join(programDir, 'central-runtime'), { recursive: true });
   const exe = process.platform === 'win32' ? '.exe' : '';
-  assert.equal(plug.desktop.agents({ homeDir: dir, env: { PATH: '' }, stateRoot: state }).length, 0, 'no node, no host: nothing can run the wake');
+  assert.equal(plug.desktop.agents({ homeDir: dir, env: { PATH: '', NLC_WAKE_NODE_PLACES: '' }, stateRoot: state }).length, 0, 'no node, no host: nothing can run the wake');
   fs.writeFileSync(path.join(programDir, 'NLC Node Host' + exe), '');
-  const viaHost = plug.desktop.agents({ homeDir: dir, env: { PATH: '', NLC_NODE_HOST: path.join(programDir, 'NLC Node Host' + exe) }, stateRoot: state });
+  const viaHost = plug.desktop.agents({ homeDir: dir, env: { PATH: '', NLC_WAKE_NODE_PLACES: '', NLC_NODE_HOST: path.join(programDir, 'NLC Node Host' + exe) }, stateRoot: state });
   assert.equal(viaHost.length, 1); assert.equal(viaHost[0].command, path.join(programDir, 'NLC Node Host' + exe));
   assert.equal(viaHost[0].args[0], '--run-wake-script'); assert.equal(path.basename(viaHost[0].args[1]), 'claude-desktop-wake.cjs');
   assert.equal(viaHost[0].env.NLC_NODE_STATE_ROOT, state);

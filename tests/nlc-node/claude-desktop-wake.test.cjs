@@ -36,7 +36,7 @@ test('the plug hands the Doorbell a wake command: a real node program running a 
   const rows = plug.desktop.agents({ homeDir: dir, env: { NLC_WAKE_NODE: process.execPath }, stateRoot: state });
   assert.equal(rows.length, 1); assert.equal(rows[0].agentId, A); assert.equal(rows[0].command, process.execPath);
   assert.ok(path.isAbsolute(rows[0].args[0]) && fs.existsSync(rows[0].args[0]), 'the script is on disk');
-  assert.equal(plug.desktop.agents({ homeDir: dir, env: { NLC_WAKE_NODE: '', PATH: '' }, stateRoot: state }).length, 0, 'no node program: nothing registered');
+  assert.equal(plug.desktop.agents({ homeDir: dir, env: { NLC_WAKE_NODE: '', PATH: '', NLC_WAKE_NODE_PLACES: '' }, stateRoot: state }).length, 0, 'no node program: nothing registered');
 });
 test('while the old mail lane still serves this computer, only the agents named in the allow file are on the Doorbell; with the old lane off, all are', t => {
   const dir = home(t), state = path.join(dir, 'state'), B = '66666666-6666-4666-8666-666666666666', T = '77777777-7777-4777-8777-777777777777';

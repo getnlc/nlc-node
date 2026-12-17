@@ -26,7 +26,9 @@ function findWakeRunner({ env = process.env, platform = process.platform, progra
   if (named) return { file: named, prefix: [] };
   if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return null;
   const name = platform === 'win32' ? 'node.exe' : 'node';
-  const places = [path.join(programDir, 'central-runtime', name), ...(platform === 'win32' ? [] : ['/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node'])];
+  // NLC_WAKE_NODE_PLACES (folders, path-delimited) replaces the usual places; set empty, it names none (a test seam).
+  const usual = typeof env.NLC_WAKE_NODE_PLACES === 'string' ? env.NLC_WAKE_NODE_PLACES.split(path.delimiter).filter(Boolean).map((folder) => path.join(folder, name)) : (platform === 'win32' ? [] : ['/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node']);
+  const places = [path.join(programDir, 'central-runtime', name), ...usual];
   for (const file of places) { try { if (fs.statSync(file).isFile()) return { file, prefix: [] }; } catch { /* not here */ } }
   const host = typeof env.NLC_NODE_HOST === 'string' && env.NLC_NODE_HOST ? env.NLC_NODE_HOST : path.join(programDir, platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host');
   try { if (path.isAbsolute(host) && fs.statSync(host).isFile()) return { file: host, prefix: ['--run-wake-script'] }; } catch { /* not the Node app */ }
