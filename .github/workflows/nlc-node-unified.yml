@@ -213,6 +213,9 @@ jobs:
           ls -l "${RUNNER_TEMP}/out"
       - name: Prove the unpacked payload starts and answers
         run: node tests/nlc-node/e2e/linux-smoke.cjs --payload "${RUNNER_TEMP}/out/payload-linux-${{ matrix.arch }}.tar.gz" --transcript "${RUNNER_TEMP}/linux-smoke.txt"
+      - name: Prove the install line, pairing, a wake, a self-update, a restart and the uninstall on Linux
+        continue-on-error: true
+        run: node tests/nlc-node/e2e/linux-proof.cjs --artifacts "${RUNNER_TEMP}/out" --transcript "${RUNNER_TEMP}/linux-proof.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: NLC-Node-unified-linux-${{ matrix.arch }}
@@ -222,7 +225,9 @@ jobs:
         if: always()
         with:
           name: NLC-Node-unified-linux-${{ matrix.arch }}-transcripts
-          path: ${{ runner.temp }}/linux-smoke.txt
+          path: |
+            ${{ runner.temp }}/linux-smoke.txt
+            ${{ runner.temp }}/linux-proof.txt
           if-no-files-found: warn
           retention-days: 14
 
@@ -246,7 +251,7 @@ jobs:
         run: |
           set -euo pipefail
           cd files
-          rm -f selfupdate.txt raea.txt linux-smoke.txt
+          rm -f selfupdate.txt raea.txt linux-smoke.txt linux-proof.txt
           for s in *.sha256; do f="${s%.sha256}"; want=$(awk '{print $1}' "$s"); got=$(sha256sum "$f" | awk '{print $1}'); [ "$want" = "$got" ] || { echo "BAD $f"; exit 1; }; echo "OK $f"; done
           ls -l
           gh release create "${{ inputs.publish_tag }}" --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "NLC Node ${{ inputs.publish_tag }}" --notes "Unsigned NLC Node build: tray window, folder fixes, self-update, raea, video and captioning tools. Commit ${{ github.sha }}." *
