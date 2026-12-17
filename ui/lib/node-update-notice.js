@@ -12,6 +12,8 @@ export function payloadNameFor({ platform, arch } = {}) {
   if (platform === 'win32' && (arch === 'x64' || !arch)) return 'win-x64.zip';
   if (platform === 'darwin' && arch === 'arm64') return 'mac-arm64.tar.gz';
   if (platform === 'darwin' && arch === 'x64') return 'mac-x64.tar.gz';
+  if (platform === 'linux' && arch === 'x64') return 'linux-x64.tar.gz';
+  if (platform === 'linux' && arch === 'arm64') return 'linux-arm64.tar.gz';
   return '';
 }
 

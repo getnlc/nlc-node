@@ -1,5 +1,5 @@
 #!/bin/sh
-# NLC Node installer for Mac. Run it with:  curl -fsSL __NLC_ORIGIN__/downloads/nlc-node/install.sh | sh
+# NLC Node installer for Mac and Linux. Run it with:  curl -fsSL __NLC_ORIGIN__/downloads/nlc-node/install.sh | sh
 # It installs for your user only (no password, no administrator rights), starts NLC Node and opens its window.
 # Remove it again with:  curl -fsSL __NLC_ORIGIN__/downloads/nlc-node/install.sh | sh -s -- --uninstall
 # Your own folders and the NLC Trash folder are never touched.
@@ -18,9 +18,14 @@ main() {
   done
   [ "${NLC_NODE_UNINSTALL:-}" = "1" ] && UNINSTALL=1
 
-  # NLC_NODE_FORCE_MAC / NLC_NODE_FORCE_ARCH exist only so the installer can be rehearsed on a Linux test machine.
+  # A Linux computer has its own steps (a systemd user service instead of a launchd job, no window program).
+  if [ "${NLC_NODE_FORCE_MAC:-}" != "1" ] && [ "$(uname -s)" = "Linux" ]; then
+    linux_main "$@"
+    return $?
+  fi
+  # NLC_NODE_FORCE_MAC / NLC_NODE_FORCE_ARCH exist only so the Mac steps can be rehearsed on a Linux test machine.
   if [ "${NLC_NODE_FORCE_MAC:-}" != "1" ] && [ "$(uname -s)" != "Darwin" ]; then
-    fail "this installer is for a Mac. On Windows, open PowerShell and use the Windows line from your NLC dashboard."
+    fail "this installer is for a Mac or a Linux computer. On Windows, open PowerShell and use the Windows line from your NLC dashboard."
   fi
   ARCH_RAW="${NLC_NODE_FORCE_ARCH:-$(uname -m)}"
   case "$ARCH_RAW" in
@@ -150,6 +155,128 @@ PLISTEOF
   say ""
   say "NLC Node is installed and running. It starts by itself when you log in."
   say "If your Mac asks whether NLC Node may run, choose Allow or Open. To remove it later, run the same line again with  | sh -s -- --uninstall"
+}
+
+# ---- Linux: user service, no password, no administrator rights ----
+linux_main() {
+  case "${NLC_NODE_FORCE_ARCH:-$(uname -m)}" in
+    x86_64|amd64) KIND='linux-x64' ;;
+    aarch64|arm64) KIND='linux-arm64' ;;
+    *) fail "this computer's chip ($(uname -m)) is not supported. NLC Node for Linux runs on 64-bit Intel/AMD (x86_64) and ARM (aarch64)." ;;
+  esac
+  [ -n "${HOME:-}" ] || fail "no home folder was found."
+  BASE="${XDG_DATA_HOME:-$HOME/.local/share}/nlc-node"
+  APP_DIR="$BASE/app"
+  APP="$APP_DIR/NLC Node"
+  HOST_BIN="$APP/NLC Node Host"
+  CRON_MARK='# nlc-node-start'
+  # A remote login (ssh) has no desktop session; the user's systemd manager still has a runtime folder and bus.
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then XDG_RUNTIME_DIR="/run/user/$(id -u)"; export XDG_RUNTIME_DIR; fi
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; export DBUS_SESSION_BUS_ADDRESS; fi
+
+  UNINSTALL=0
+  for arg in "$@"; do
+    case "$arg" in --uninstall) UNINSTALL=1 ;; esac
+  done
+  [ "${NLC_NODE_UNINSTALL:-}" = "1" ] && UNINSTALL=1
+
+  if [ "$UNINSTALL" = "1" ]; then
+    say "Removing NLC Node from this computer..."
+    # Take the restart supervisor away first, or it would start NLC Node again right after it is stopped.
+    [ -x "$HOST_BIN" ] && "$HOST_BIN" --remove-supervision >/dev/null 2>&1
+    [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1
+    linux_cron_remove
+    rm -f "$HOME/.config/systemd/user/nlc-node.service"
+    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1
+    case "$BASE" in */nlc-node) rm -rf "$BASE" ;; esac
+    say "NLC Node is removed. Your folders and the NLC Trash folder were left exactly as they were."
+    return 0
+  fi
+
+  command -v curl >/dev/null 2>&1 || fail "curl is needed and was not found. Install curl and run the same line again."
+  command -v tar >/dev/null 2>&1 || fail "tar is needed and was not found. Install tar and run the same line again."
+  say "Installing NLC Node for this Linux computer (no password needed)..."
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
+  trap 'rm -rf "$TMP"' EXIT
+
+  say "1/5  Downloading NLC Node..."
+  curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
+  curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
+  WANT="$(awk '{print $1; exit}' "$TMP/payload.sha256")"
+  if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$TMP/payload.tar.gz" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$TMP/payload.tar.gz" | awk '{print $1}')"
+  else fail "sha256sum is needed to check the download and was not found."; fi
+  [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || fail "the download is damaged (its check did not match). Nothing was installed. Please try again."
+  # A self-update names the build the server announced; anything else is refused.
+  [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
+
+  say "2/5  Putting it in place..."
+  mkdir -p "$TMP/unpacked" && tar -xzf "$TMP/payload.tar.gz" -C "$TMP/unpacked" || fail "the download could not be unpacked."
+  [ -f "$TMP/unpacked/NLC Node/NLC Node Host" ] || fail "the download did not hold NLC Node."
+  # An older copy stops first, so this is also how NLC Node is updated.
+  [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1
+  mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
+  chmod 700 "$BASE" 2>/dev/null
+  rm -rf "$APP"
+  mv "$TMP/unpacked/NLC Node" "$APP" || fail "could not place NLC Node."
+  chmod +x "$HOST_BIN" "$APP/central-runtime/node" 2>/dev/null
+  printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
+  # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.
+  printf '%s\n' "$WANT" > "$BASE/installed-build.txt"
+  # Installing is a deliberate start: an earlier Quit (or the Stop just above) must not keep the new copy off.
+  rm -f "$BASE/user-stopped.json"
+
+  say "3/5  Setting it to start by itself and to start again if it ever stops..."
+  # Lets the user's service run without anyone logged in (a server): needs no password for your own account on most systems.
+  command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(id -un)" >/dev/null 2>&1
+  SUPERVISED=0
+  if command -v systemctl >/dev/null 2>&1 && "$HOST_BIN" --install-supervision >/dev/null 2>&1; then SUPERVISED=1; linux_cron_remove; fi
+  if [ "$SUPERVISED" = "0" ]; then
+    say "     This computer has no systemd user service to use, so NLC Node is started now and again at each restart instead."
+    linux_cron_add
+  fi
+
+  say "4/5  Starting NLC Node..."
+  if [ "$SUPERVISED" = "1" ] && wait_ready 25; then
+    :
+  else
+    # No user service came up: start it directly, in its own session so it outlives this terminal.
+    if command -v setsid >/dev/null 2>&1; then setsid nohup "$HOST_BIN" --launch-id "install-$$" >/dev/null 2>&1 < /dev/null &
+    else nohup "$HOST_BIN" --launch-id "install-$$" >/dev/null 2>&1 < /dev/null & fi
+    wait_ready 25 || fail "NLC Node did not start. Please run the same line again; if it still fails, tell your assistant."
+  fi
+  PORT="$(sed -n 's/.*"port"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p' "$BASE/endpoint.json" 2>/dev/null | head -n 1)"
+  [ -n "$PORT" ] || fail "NLC Node started but did not say where its window is."
+
+  LINK="${NLC_NODE_LINK:-$LINK_DEFAULT}"
+  PAIRED_NOW=0
+  case "$LINK" in *[!A-Za-z0-9:/._-]*) LINK="" ;; esac
+  if [ -n "$LINK" ] && [ ! -f "$BASE/node-credential.bin" ] && [ -f "$BASE/token" ]; then
+    say "     Connecting this computer to your assistant..."
+    ANSWER="$(curl -fsS -X POST -H "Authorization: Bearer $(cat "$BASE/token")" -H 'Content-Type: application/json' -d "{\"code\":\"$LINK\"}" "http://127.0.0.1:$PORT/v1/window/pair" 2>/dev/null)"
+    case "$ANSWER" in *'"ok":true'*) PAIRED_NOW=1; say "     Connected." ;; *) say "     The link did not work (it may have expired). Press Allow in NLC Central under Installations, on your NLC card, or ask your assistant for a fresh link." ;; esac
+  fi
+
+  say "5/5  Done."
+  if [ "$PAIRED_NOW" = "0" ]; then
+    say ""
+    say "To finish, open NLC Central, go to Installations, and press Allow on your NLC card, where this computer shows wants to connect."
+  fi
+  say ""
+  say "NLC Node is installed and running. It starts by itself when this computer starts."
+  say "To remove it later, run the same line again with  | sh -s -- --uninstall"
+}
+
+# A computer without a systemd user service: the Node is started at each restart by the user's own crontab.
+linux_cron_add() {
+  command -v crontab >/dev/null 2>&1 || return 0
+  _tab="$(crontab -l 2>/dev/null | grep -v -F "$CRON_MARK")"
+  printf '%s\n@reboot "%s" --launch-id cron >/dev/null 2>&1 %s\n' "$_tab" "$HOST_BIN" "$CRON_MARK" | sed '/^$/d' | crontab - 2>/dev/null
+}
+linux_cron_remove() {
+  command -v crontab >/dev/null 2>&1 || return 0
+  crontab -l 2>/dev/null | grep -q -F "$CRON_MARK" || return 0
+  crontab -l 2>/dev/null | grep -v -F "$CRON_MARK" | crontab - 2>/dev/null
 }
 
 # Waits until NLC Node says it is ready and its process is alive.

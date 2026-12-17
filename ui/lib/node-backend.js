@@ -51,7 +51,7 @@ const MAX_PENDING_REQUESTS = 20;
 export const OFFLINE_MESSAGE = 'That computer is not connected: NLC Node is not running on it. The pairing and shared folders are still saved. Lead the customer in plain words, no terminal. Windows: open the Start menu, type NLC Node and press Enter; if that finds nothing, open File Explorer, paste %LOCALAPPDATA%\\Programs\\NLC Node in the address bar, press Enter and double-click NLC Node (not NLC Node Host); signing out of Windows and back in also starts it. Mac: Finder, Applications, NLC Node. The NLC Node window says Connected within about 20 seconds. Then try again. If NLC Node cannot be found, call pairing_code and give them the link to install it again.';
 export const BAD_CODE_MESSAGE = 'That code did not work. Ask your assistant for a new one.';
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // A-Z0-9 without 0, O, 1, I (32 symbols)
-const SUPPORTED_OS = new Set(['win32', 'darwin']);
+const SUPPORTED_OS = new Set(['win32', 'darwin', 'linux']);
 
 export class NodeCommandError extends Error {
   constructor(code, message) {
@@ -80,6 +80,7 @@ export function normalizeNodeOs(value) {
   const text = String(value || '').trim().toLowerCase();
   if (/^(win|windows)/.test(text)) return 'win32';
   if (/^(darwin|mac|osx)/.test(text)) return 'darwin';
+  if (/^linux/.test(text)) return 'linux';
   return null;
 }
 

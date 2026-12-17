@@ -23,6 +23,7 @@ export const ARTIFACTS = Object.freeze({
 });
 
 const WIN_WORDS = new Set(['win', 'windows', 'win32', 'win64', 'pc']);
+const LINUX_WORDS = new Set(['linux', 'ubuntu', 'debian', 'server']);
 const MAC_WORDS = new Set(['mac', 'macos', 'darwin', 'osx', 'apple']);
 const ARM_WORDS = new Set(['mac-arm64', 'mac_arm64', 'macarm64', 'mac-arm', 'mac-apple', 'apple-silicon']);
 const INTEL_WORDS = new Set(['mac-x64', 'mac_x64', 'macx64', 'mac-intel', 'intel']);
@@ -33,13 +34,14 @@ function page(response, status, title, bodyHtml) {
     .send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>${PAGE_STYLE}</style></head><body><h1>${title}</h1>${bodyHtml}</body></html>`);
 }
 const notReady = (response) => page(response, 503, 'NLC Node is being prepared', '<p>The download is not ready yet. Please try this link again in a little while.</p>');
-const unknownComputer = (response) => page(response, 404, 'NLC Node works on Windows and Mac', '<p>Open this link on the Windows or Mac computer you want your assistant to use.</p>');
+const unknownComputer = (response) => page(response, 404, 'NLC Node works on Windows, Mac and Linux', '<p>Open this link on the Windows, Mac or Linux computer you want your assistant to use.</p>');
 
 function chooseFromQuery(raw) {
   const text = String(Array.isArray(raw) ? raw[0] : raw ?? '').trim().toLowerCase();
   if (!text) return { kind: 'none' };
   if (text.length > 40) return { kind: 'unknown' };
   if (WIN_WORDS.has(text)) return { kind: 'win' };
+  if (LINUX_WORDS.has(text)) return { kind: 'linux' };
   if (ARM_WORDS.has(text)) return { kind: 'mac-arm64' };
   if (INTEL_WORDS.has(text)) return { kind: 'mac-x64' };
   if (MAC_WORDS.has(text)) return { kind: 'mac' };
@@ -50,6 +52,7 @@ function chooseFromBrowser(userAgent) {
   const ua = String(userAgent || '');
   if (/iphone|ipad|ipod|android/i.test(ua)) return 'unknown';
   if (/windows/i.test(ua)) return 'win';
+  if (/linux|x11/i.test(ua)) return 'linux';
   if (/macintosh|mac os x/i.test(ua)) return 'mac';
   return 'unknown';
 }
@@ -156,6 +159,8 @@ export const PAYLOADS = Object.freeze({
   'mac-arm64.tar.gz': { file: NAMES.PAYLOAD_ROUTE_NAMES['mac-arm64.tar.gz'], type: 'application/gzip' },
   'mac-x64.tar.gz': { file: NAMES.PAYLOAD_ROUTE_NAMES['mac-x64.tar.gz'], type: 'application/gzip' },
   'win-x64.zip': { file: NAMES.PAYLOAD_ROUTE_NAMES['win-x64.zip'], type: 'application/zip' },
+  'linux-x64.tar.gz': { file: NAMES.PAYLOAD_ROUTE_NAMES['linux-x64.tar.gz'], type: 'application/gzip' },
+  'linux-arm64.tar.gz': { file: NAMES.PAYLOAD_ROUTE_NAMES['linux-arm64.tar.gz'], type: 'application/gzip' },
 });
 const SAFE_ORIGIN = /^https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/;
 
@@ -203,8 +208,10 @@ export function registerNodeDownloadRoutes({ app, artifactDir, publicOrigin, env
   // The scripts are piped straight into a shell, so even a refusal is a short script that says what is going on.
   async function sendScript(request, response, kind) {
     const mac = kind === 'sh';
-    await checksumsFirst(mac ? [PAYLOADS['mac-arm64.tar.gz'].file, PAYLOADS['mac-x64.tar.gz'].file] : [PAYLOADS['win-x64.zip'].file]);
-    const ready = mac ? hasPayload(['mac-arm64.tar.gz', 'mac-x64.tar.gz']) : hasPayload(['win-x64.zip']);
+    // The one shell line serves Mac and Linux (the script itself picks by uname).
+    const shNames = ['mac-arm64.tar.gz', 'mac-x64.tar.gz', 'linux-x64.tar.gz', 'linux-arm64.tar.gz'];
+    await checksumsFirst(mac ? shNames.map((name) => PAYLOADS[name].file) : [PAYLOADS['win-x64.zip'].file]);
+    const ready = mac ? hasPayload(shNames) : hasPayload(['win-x64.zip']);
     const say = 'NLC Node is being prepared. Please try this line again in a little while.';
     const text = (status, body) => response.status(status).set({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).send(body);
     if (!ready) return text(503, mac ? `echo "${say}" >&2\nexit 1\n` : `Write-Host "${say}"\n`);
@@ -236,6 +243,15 @@ export function registerNodeDownloadRoutes({ app, artifactDir, publicOrigin, env
       if (kind === 'unknown') return unknownComputer(response);
       if (kind === 'none') kind = chooseFromBrowser(request.headers['user-agent']);
       if (kind === 'unknown') return unknownComputer(response);
+      if (kind === 'linux') {
+        // Linux has no installer file to download: the page shows the one line to paste in a terminal on that computer.
+        await checksumsFirst(['linux-x64.tar.gz', 'linux-arm64.tar.gz'].map((name) => PAYLOADS[name].file));
+        if (!hasPayload(['linux-x64.tar.gz', 'linux-arm64.tar.gz'])) return notReady(response);
+        const origin = configuredOrigin(publicOrigin, env) || requestOrigin(request);
+        const query = cleanLink(request.query.link) ? `?link=${encodeURIComponent(cleanLink(request.query.link))}` : '';
+        const line = `curl -fsSL "${origin}/downloads/nlc-node/install.sh${query}" | sh`.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return page(response, 200, 'Install NLC Node on Linux', `<p>On the Linux computer, open a terminal (a remote login works too) and run this line. It needs no password and no administrator rights.</p><pre style="white-space:pre-wrap">${line}</pre><p>Then open NLC Central, go to Installations, and press Allow for this computer.</p>`);
+      }
       await checksumsFirst([ARTIFACTS[kind === 'mac' ? 'mac-arm64' : kind]?.file, ...(kind === 'mac' ? [ARTIFACTS['mac-x64'].file] : [])].filter(Boolean));
       if (kind === 'mac') {
         const arm = have('mac-arm64');

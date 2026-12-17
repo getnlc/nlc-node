@@ -2,12 +2,13 @@
 // Packs the built NLC Node into the "payload" the one-line installers download (no dmg, no setup .exe, so nothing a
 // browser would mark as downloaded). Mac: a tar.gz holding NLC Node.app. Windows: a zip holding the launcher and the host.
 // Each payload gets a .sha256 file next to it ("<hash>  <name>") that the installer checks before it unpacks anything.
-//   node scripts/nlc-node/build-payload.cjs macos-arm64|macos-x64|windows-x64 [--out dist/nlc-node/payload]
+//   node scripts/nlc-node/build-payload.cjs macos-arm64|macos-x64|windows-x64|linux-x64|linux-arm64 [--out dist/nlc-node/payload]
 // Optional: --ffmpeg-dir <folder holding ffmpeg and ffprobe> and --whisper-dir <folder holding whisper-cli and its libraries>
 // add them where the Node looks (ffmpeg/<platform>-<arch>/, whisper/<platform>-<arch>/ beside the host) with their notices.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const zlib = require('node:zlib');
 const { execFileSync } = require('node:child_process');
 
@@ -16,7 +17,10 @@ const { PAYLOAD_NAMES } = require('../../lib/nlc-node/artifact-names.cjs');
 const { planCentralPackage } = require('./central-package.cjs');
 const NOTICE_DIR = path.join(root, 'installer', 'nlc-node');
 // <platform>-<arch> as the Node itself names its program folders (lib/nlc-node/ffmpeg-path.cjs, whisper-path.cjs).
-const NODE_TARGET = Object.freeze({ 'macos-arm64': 'darwin-arm64', 'macos-x64': 'darwin-x64', 'windows-x64': 'win32-x64' });
+const NODE_TARGET = Object.freeze({ 'macos-arm64': 'darwin-arm64', 'macos-x64': 'darwin-x64', 'windows-x64': 'win32-x64', 'linux-x64': 'linux-x64', 'linux-arm64': 'linux-arm64' });
+// Linux (like Windows) keeps everything beside the host program: there is no app bundle with a Resources folder.
+const isLinuxTarget = (target) => /^linux-/.test(String(target));
+const LINUX_FOLDER = 'NLC Node'; // the one folder a Linux payload unpacks to
 
 // ---- a small zip writer (deflate), enough for two or three files ----
 function crc32(buffer) { return zlib.crc32(buffer) >>> 0; }
@@ -67,6 +71,7 @@ function fillFfmpegNotice(template, versionText) {
 // The files that travel beside the host program: { rel: path inside the program folder, from: file, run: needs to be runnable, notice: licence text }.
 function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE_DIR, centralTransportDir, centralRuntimePath }) {
   const isWin = target === 'windows-x64';
+  const flat = isWin || isLinuxTarget(target); // everything beside the host
   const exe = isWin ? '.exe' : '';
   const nodeTarget = NODE_TARGET[target];
   const extras = []; const notices = [];
@@ -110,10 +115,10 @@ function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE
   }
   // The runtime plugs travel in this repo (packages/nlc-central-transport/plugs), so every build carries them, with or without the private Central package.
   const plugSource = path.join(root, 'packages', 'nlc-central-transport', 'plugs');
-  const plugExtras = fs.existsSync(plugSource) ? listFiles(plugSource).filter((name) => name.endsWith('.cjs')).map((name) => ({ rel: 'central-transport/plugs/' + name, from: path.join(plugSource, name), resource: !isWin })) : [];
+  const plugExtras = fs.existsSync(plugSource) ? listFiles(plugSource).filter((name) => name.endsWith('.cjs')).map((name) => ({ rel: 'central-transport/plugs/' + name, from: path.join(plugSource, name), resource: !flat })) : [];
   // The plugs apply the one shared worker-selection rule: the build stages that lib file itself beside them (no rewritten copy).
   const ruleFile = path.join(root, 'lib', 'agentmail-worker-selection.cjs');
-  if (fs.existsSync(ruleFile)) plugExtras.push({ rel: 'central-transport/plugs/agentmail-worker-selection.cjs', from: ruleFile, resource: !isWin });
+  if (fs.existsSync(ruleFile)) plugExtras.push({ rel: 'central-transport/plugs/agentmail-worker-selection.cjs', from: ruleFile, resource: !flat });
   const packageExtras = planCentralPackage({ centralTransportDir, centralRuntimePath, target });
   const packaged = new Set(packageExtras.map((entry) => entry.rel));
   extras.push(...packageExtras, ...plugExtras.filter((entry) => !packaged.has(entry.rel)));
@@ -134,7 +139,7 @@ function stageTools({ target, outDir, resourcesDir = '', ffmpegDir, whisperDir, 
 }
 
 function buildPayload({ target, outputDir, appDir, launcherPath, hostPath, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE_DIR, sign = true, centralTransportDir, centralRuntimePath } = {}) {
-  if (!PAYLOAD_NAMES[target]) throw new Error('NLC Node payloads exist for macos-arm64, macos-x64 or windows-x64.');
+  if (!PAYLOAD_NAMES[target]) throw new Error('NLC Node payloads exist for macos-arm64, macos-x64, windows-x64, linux-x64 or linux-arm64.');
   fs.mkdirSync(outputDir, { recursive: true });
   const file = path.join(outputDir, PAYLOAD_NAMES[target]);
   const extras = planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir, centralTransportDir, centralRuntimePath });
@@ -146,6 +151,24 @@ function buildPayload({ target, outputDir, appDir, launcherPath, hostPath, ffmpe
       ...extras.map((e) => ({ name: e.rel, data: e.data || fs.readFileSync(e.from) })),
     ];
     writeZip(file, entries);
+  } else if (isLinuxTarget(target)) {
+    // A tar.gz holding one folder, "NLC Node": the host program and what travels beside it. Linux has no launcher and no window program:
+    // the host serves its own window on 127.0.0.1.
+    if (!hostPath || !fs.existsSync(hostPath)) throw new Error('Build the Linux host first; NLC Node Host was not found.');
+    const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-linux-'));
+    try {
+      const folder = path.join(staging, LINUX_FOLDER);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.copyFileSync(hostPath, path.join(folder, 'NLC Node Host'));
+      fs.chmodSync(path.join(folder, 'NLC Node Host'), 0o755);
+      for (const e of extras) {
+        const to = path.join(folder, e.rel);
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        if (e.data) fs.writeFileSync(to, e.data); else fs.copyFileSync(e.from, to);
+        fs.chmodSync(to, e.run ? 0o755 : 0o644);
+      }
+      execFileSync('tar', ['--sort=name', '--owner=0', '--group=0', '--numeric-owner', '-czf', file, '-C', staging, LINUX_FOLDER], { env: { ...process.env, COPYFILE_DISABLE: '1' } });
+    } finally { fs.rmSync(staging, { recursive: true, force: true }); }
   } else {
     if (!appDir || !fs.existsSync(path.join(appDir, 'Contents', 'MacOS'))) throw new Error(`Build the ${target} app first; NLC Node.app was not found.`);
     const placed = [];
@@ -184,7 +207,7 @@ if (require.main === module) {
       target, outputDir,
       appDir: path.join(dist, 'NLC Node.app'),
       launcherPath: path.join(dist, 'NLC Node.exe'),
-      hostPath: path.join(dist, 'host', 'NLC Node Host.exe'),
+      hostPath: isLinuxTarget(target) ? path.join(dist, 'NLC Node Host') : path.join(dist, 'host', 'NLC Node Host.exe'),
       ffmpegDir: opt('--ffmpeg-dir', ''),
       whisperDir: opt('--whisper-dir', ''), raeaDir: opt('--raea-dir', ''), centralTransportDir: opt('--central-transport-dir', process.env.NLC_NODE_WITHOUT_CENTRAL_TRANSPORT === '1' ? '' : path.join(root, 'packages', 'nlc-central-transport')), centralRuntimePath: opt('--central-runtime', process.execPath),
     });

@@ -15,7 +15,7 @@ function planCentralPackage({ centralTransportDir, centralRuntimePath, target })
     const full = path.join(root, relative), real = fs.realpathSync(full), rel = path.relative(root, real);
     if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw Error('Central package links must stay inside their package.');
     if (fs.statSync(real).isDirectory()) for (const name of fs.readdirSync(real).sort()) visit(path.join(relative, name));
-    else extras.push({ rel: 'central-transport/' + relative.split(path.sep).join('/'), from: full, resource: target !== 'windows-x64' });
+    else extras.push({ rel: 'central-transport/' + relative.split(path.sep).join('/'), from: full, resource: target !== 'windows-x64' && !/^linux-/.test(String(target)) });
   }
   visit('package.json');
   for (const entry of manifest.files) visit(entry);

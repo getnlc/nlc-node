@@ -17,6 +17,12 @@ function listEntries(file) {
 
 function missingTools(file, entries = listEntries(file)) {
   const name = path.basename(file);
+  // A Linux payload carries no bundled video, captioning or raea tools yet (no pinned Linux build of them exists); it must hold the host
+  // program and the runtime plugs, which is what lets its agents be woken.
+  if (/linux/i.test(name)) {
+    const linuxNeed = [[/(^|\/)NLC Node Host$/, 'NLC Node Host'], [/(^|\/)central-transport\/plugs\/claude-desktop-wake\.cjs$/, 'the runtime plugs']];
+    return linuxNeed.filter(([pattern]) => !entries.some((entry) => pattern.test(entry))).map(([, label]) => label);
+  }
   const win = /win/i.test(name);
   const exe = win ? '.exe' : '';
   const raeaBuilt = win || /arm64/i.test(name);
@@ -41,7 +47,7 @@ if (require.main === module) {
   let bad = 0;
   for (const f of files) {
     const missing = missingTools(f);
-    if (missing.length) { bad += 1; console.error(`NO TOOLS ${path.basename(f)}: missing ${missing.join(', ')}`); } else console.log(`OK ${path.basename(f)} carries ffmpeg, ffprobe, whisper-cli, raea (where one is built) and their notices`);
+    if (missing.length) { bad += 1; console.error(`NO TOOLS ${path.basename(f)}: missing ${missing.join(', ')}`); } else console.log(`OK ${path.basename(f)} carries ${/linux/i.test(path.basename(f)) ? 'the host and the runtime plugs' : 'ffmpeg, ffprobe, whisper-cli, raea (where one is built) and their notices'}`);
   }
   process.exit(bad ? 1 : 0);
 }

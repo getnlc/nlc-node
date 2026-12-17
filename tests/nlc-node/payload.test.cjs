@@ -41,8 +41,8 @@ function readZip(file) {
   return out;
 }
 
-test('the three payload names are fixed', () => {
-  assert.deepEqual(Object.values(PAYLOAD_NAMES).sort(), ['payload-macos-arm64.tar.gz', 'payload-macos-x64.tar.gz', 'payload-win-x64.zip']);
+test('the five payload names are fixed', () => {
+  assert.deepEqual(Object.values(PAYLOAD_NAMES).sort(), ['payload-linux-arm64.tar.gz', 'payload-linux-x64.tar.gz', 'payload-macos-arm64.tar.gz', 'payload-macos-x64.tar.gz', 'payload-win-x64.zip']);
 });
 
 test('Mac payload: a tar.gz holding NLC Node.app, runnable files keep their run permission, sha256 file matches', { skip: process.platform === 'win32' }, () => {
@@ -84,7 +84,8 @@ test('a missing build output is reported in plain words, not a stack trace', () 
   const root = tmp();
   assert.throws(() => buildPayload({ target: 'macos-x64', outputDir: root, appDir: path.join(root, 'nope', 'NLC Node.app') }), /build the macos-x64 app first/i);
   assert.throws(() => buildPayload({ target: 'windows-x64', outputDir: root, launcherPath: path.join(root, 'a.exe'), hostPath: path.join(root, 'b.exe') }), /build the Windows installer parts first/i);
-  assert.throws(() => buildPayload({ target: 'linux-x64', outputDir: root }), /macos-arm64, macos-x64 or windows-x64/);
+  assert.throws(() => buildPayload({ target: 'linux-x64', outputDir: root }), /build the Linux host first/i);
+  assert.throws(() => buildPayload({ target: 'freebsd-x64', outputDir: root }), /linux-x64 or linux-arm64/);
 });
 
 // ---- the video and captioning programs ride inside the payload, where the Node looks for them ----

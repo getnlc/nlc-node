@@ -1,7 +1,7 @@
 name: NLC Node unified build (unsigned)
 
 # One build of NLC Node that carries everything: the tray/menu-bar window, the folder fixes, self-update, and raea.
-# Builds the Mac (Apple chip and Intel) and Windows downloads on standard GitHub-hosted runners, proves a connected Node takes
+# Builds the Mac (Apple chip and Intel), Windows and Linux (x64 and arm64) downloads on standard GitHub-hosted runners, proves a connected Node takes
 # an update notice and updates itself, proves raea is in the payload and runs once the Node has put it in place,
 # and uploads the files that are published (payloads, setup program, dmgs, each with its .sha256).
 # Throwaway update key; the private Central transport is not part of this public build; no secrets.
@@ -175,9 +175,60 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  linux:
+    name: "Linux ${{ matrix.arch }}"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+      - name: Install build dependencies
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --prefix ui --no-audit --no-fund --ignore-scripts
+      - name: Unit tests (Linux supervision, credential fallback, payload, update, link page)
+        run: node --test tests/nlc-node/supervision.test.cjs tests/nlc-node/credential-store.test.cjs tests/nlc-node/payload.test.cjs tests/nlc-node/linux-node.test.cjs tests/nlc-node/link-page.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/plug-load.test.cjs
+      - name: Make a throwaway update key for this test build
+        run: |
+          node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519');console.log('NLC_NODE_UPDATE_PUBLIC_KEY_B64='+k.publicKey.export({format:'der',type:'spki'}).toString('base64'))" >> "${GITHUB_ENV}"
+          echo "NLC_NODE_WITHOUT_CENTRAL_TRANSPORT=1" >> "${GITHUB_ENV}"
+      - name: Build the host program (one file, Node bundled in)
+        run: node scripts/nlc-node/build-sea.cjs --target linux-${{ matrix.arch }} --output-dir dist/nlc-node/linux-${{ matrix.arch }}
+      - name: Pack the payload
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/out"
+          node scripts/nlc-node/build-payload.cjs linux-${{ matrix.arch }} --out "${RUNNER_TEMP}/out"
+          node scripts/nlc-node/check-payload-tools.cjs "${RUNNER_TEMP}/out/payload-linux-${{ matrix.arch }}.tar.gz"
+          ls -l "${RUNNER_TEMP}/out"
+      - name: Prove the unpacked payload starts and answers
+        run: node tests/nlc-node/e2e/linux-smoke.cjs --payload "${RUNNER_TEMP}/out/payload-linux-${{ matrix.arch }}.tar.gz" --transcript "${RUNNER_TEMP}/linux-smoke.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NLC-Node-unified-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NLC-Node-unified-linux-${{ matrix.arch }}-transcripts
+          path: ${{ runner.temp }}/linux-smoke.txt
+          if-no-files-found: warn
+          retention-days: 14
+
   release:
     name: "Publish the files as a release"
-    needs: [macos, windows]
+    needs: [macos, windows, linux]
     if: inputs.publish_tag != ''
     runs-on: ubuntu-latest
     steps:
@@ -188,14 +239,14 @@ jobs:
           path: files
           merge-multiple: true
       - name: Refuse a payload without its video and captioning tools (it can never be published as the current Node)
-        run: node scripts/nlc-node/check-payload-tools.cjs files/payload-macos-arm64.tar.gz files/payload-macos-x64.tar.gz files/payload-win-x64.zip
+        run: node scripts/nlc-node/check-payload-tools.cjs files/payload-macos-arm64.tar.gz files/payload-macos-x64.tar.gz files/payload-win-x64.zip files/payload-linux-x64.tar.gz files/payload-linux-arm64.tar.gz
       - name: Check every file against its .sha256, then create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd files
-          rm -f selfupdate.txt raea.txt
+          rm -f selfupdate.txt raea.txt linux-smoke.txt
           for s in *.sha256; do f="${s%.sha256}"; want=$(awk '{print $1}' "$s"); got=$(sha256sum "$f" | awk '{print $1}'); [ "$want" = "$got" ] || { echo "BAD $f"; exit 1; }; echo "OK $f"; done
           ls -l
           gh release create "${{ inputs.publish_tag }}" --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "NLC Node ${{ inputs.publish_tag }}" --notes "Unsigned NLC Node build: tray window, folder fixes, self-update, raea, video and captioning tools. Commit ${{ github.sha }}." *
