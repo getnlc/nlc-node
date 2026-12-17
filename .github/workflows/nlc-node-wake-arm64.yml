@@ -1,0 +1,28 @@
+name: NLC Node Claude wake on Apple chip
+
+# REPA-2026-12-17-77: proves the Claude desktop wake (stand-in Claude socket, real Unix socket) on an Apple-chip runner,
+# with only NLC Node's own files and no desktop hooks installed.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wake:
+    name: "Wake on ${{ matrix.runner }}"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.3
+      - name: Show the machine
+        run: uname -sm
+      - name: Wake tests
+        run: node --test tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/desktop-agents.test.cjs
