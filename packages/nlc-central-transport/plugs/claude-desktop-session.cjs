@@ -141,6 +141,21 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
   return true;
 }
 
+// The conversation record of a session: <claude>/projects/<folder with every non-letter/digit as "-">/<sessionId>.jsonl. The Node signs for a post when its
+// delivery marker is written there, so an agent that reads its mail through the conversation is counted as delivered, with or without a wake.
+function transcriptOf(record, where = {}) {
+  const projects = path.join(configDirOf(where), 'projects');
+  const direct = typeof record.cwd === 'string' && record.cwd ? path.join(projects, record.cwd.replace(/[^a-zA-Z0-9]/g, '-'), record.sessionId + '.jsonl') : null;
+  try { if (direct && fs.statSync(direct).isFile()) return direct; } catch { /* not there */ }
+  try {
+    for (const folder of fs.readdirSync(projects)) {
+      const file = path.join(projects, folder, record.sessionId + '.jsonl');
+      try { if (fs.statSync(file).isFile()) return file; } catch { /* next */ }
+    }
+  } catch { /* no projects folder */ }
+  return null;
+}
+
 // The desktop agents this computer can wake from its live sessions alone: one row per permanent agent, the session that agent is linked to now
 // (an agent named by two live sessions is ambiguous and offered by neither).
 function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, isAlive = alive } = {}) {
@@ -157,7 +172,7 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
   for (const [agentId, records] of byAgent) {
     if (records.length !== 1) continue;
     const record = records[0];
-    const transcript = typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl') ? record.transcriptPath : null;
+    const transcript = typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl') ? record.transcriptPath : transcriptOf(record, { homeDir, env });
     rows.push({ agentId, sessionId: record.sessionId, ...(Number.isFinite(record.updatedAt) ? { updatedAt: record.updatedAt } : {}), ...(transcript ? { receiptFile: transcript } : {}), ...(typeof record.name === 'string' && record.name.trim() ? { displayName: record.name.trim().slice(0, 200) } : {}) });
   }
   return rows;
@@ -173,4 +188,4 @@ async function wakeAgent({ agentId, message }, where = {}, options = {}) {
   return deliverToSession(sessions[0], message, where, options);
 }
 
-module.exports = { configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, readAnswers, writeAnswers, credentialFiles };
+module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, readAnswers, writeAnswers, credentialFiles };

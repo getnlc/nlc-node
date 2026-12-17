@@ -145,3 +145,14 @@ test('the Doorbell command end to end: the written script, run as its own progra
   const refused = cp.spawnSync(rows[0].command, rows[0].args, { input: JSON.stringify({ agentId: '99999999-9999-4999-8999-999999999999', message: 'x' }), env: { ...process.env, ...rows[0].env, HOME: dir, USERPROFILE: dir }, encoding: 'utf8' });
   assert.equal(refused.status, 1, 'an agent with no live session exits 1: nothing was submitted');
 });
+
+test('the agent is offered with its conversation record, so mail the agent reads through its conversation is signed for as delivered', (t) => {
+  const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
+  const state = answers(dir, { [SESSION]: AGENT });
+  assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state })[0].receiptFile, undefined, 'no conversation file yet');
+  const folder = path.join(dir, '.claude', 'projects', dir.replace(/[^a-zA-Z0-9]/g, '-')); fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, SESSION + '.jsonl'), '');
+  assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state })[0].receiptFile, path.join(folder, SESSION + '.jsonl'));
+  const elsewhere = path.join(dir, '.claude', 'projects', 'some-other-folder'); fs.mkdirSync(elsewhere, { recursive: true }); fs.renameSync(path.join(folder, SESSION + '.jsonl'), path.join(elsewhere, SESSION + '.jsonl'));
+  assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state })[0].receiptFile, path.join(elsewhere, SESSION + '.jsonl'), 'found by its session id when the folder name differs');
+});
