@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "tag": "v0.1.0",
-  "release": "https://github.com/getnlc/skydive/releases/download/v0.1.0",
+  "release": "https://felix-tay.nexlevelclaw.tech/downloads/nlc-skydive/v0.1.0",
   "updateManifestPath": "/downloads/nlc-skydive/current/manifest.json",
   "upstream": {
     "repository": "saadkamal/opensky",

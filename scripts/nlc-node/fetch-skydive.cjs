@@ -12,23 +12,34 @@ const defaultPin = require('../../installer/nlc-node/skydive-version.json');
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
-async function fetchSkydive(target, destDir, { fetchImpl = globalThis.fetch, pin = defaultPin } = {}) {
+async function fetchSkydive(
+  target,
+  destDir,
+  {
+    fetchImpl = globalThis.fetch,
+    pin = defaultPin,
+    baseUrl = process.env.SKYDIVE_RELEASE_BASE || '',
+    token = process.env.SKYDIVE_RELEASE_TOKEN || '',
+  } = {},
+) {
   const name = pin && pin.assets ? pin.assets[target] : '';
   if (!name) return null;
-  if (!pin.release || !/^https:\/\//.test(pin.release)) {
-    throw new Error('skydive release URL must use https.');
+  const release = String(baseUrl || (pin && pin.release) || '').replace(/\/+$/, '');
+  if (!release || !/^https?:\/\//.test(release)) {
+    throw new Error('skydive release URL must use http or https.');
   }
   const safeName = path.basename(String(name));
   if (safeName !== name || safeName.includes('..')) {
     throw new Error(`skydive asset name is invalid: ${name}`);
   }
+  const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
   fs.mkdirSync(destDir, { recursive: true });
-  const sumResponse = await fetchImpl(`${pin.release}/${safeName}.sha256`);
+  const sumResponse = await fetchImpl(`${release}/${safeName}.sha256`, headers ? { headers } : undefined);
   if (!sumResponse.ok) throw new Error(`skydive checksum for ${safeName} not found (${sumResponse.status}).`);
   const want = (await sumResponse.text()).trim().split(/\s+/)[0].toLowerCase();
   if (!HEX64.test(want)) throw new Error('skydive checksum file is not a SHA-256.');
   const file = path.join(destDir, safeName);
-  const response = await fetchImpl(`${pin.release}/${safeName}`);
+  const response = await fetchImpl(`${release}/${safeName}`, headers ? { headers } : undefined);
   if (!response.ok || !response.body) throw new Error(`skydive archive ${safeName} not available (${response.status}).`);
   const hash = crypto.createHash('sha256');
   const body = Readable.fromWeb(response.body);

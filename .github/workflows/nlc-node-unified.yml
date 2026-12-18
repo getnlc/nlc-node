@@ -41,7 +41,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm install --prefix ui --no-audit --no-fund --ignore-scripts
       - name: Unit tests (tray window, folders, raea step)
-        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/grants-follow.test.cjs tests/nlc-node/grants.test.cjs tests/nlc-node/path-guard.test.cjs tests/nlc-node/dispatcher.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/link-page.test.cjs
+        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/grants-follow.test.cjs tests/nlc-node/grants.test.cjs tests/nlc-node/path-guard.test.cjs tests/nlc-node/dispatcher.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/skydive.test.cjs tests/nlc-node/link-page.test.cjs
       - name: Make a throwaway update key for this test build
         run: |
           node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519');console.log('NLC_NODE_UPDATE_PUBLIC_KEY_B64='+k.publicKey.export({format:'der',type:'spki'}).toString('base64'))" >> "${GITHUB_ENV}"
@@ -50,6 +50,10 @@ jobs:
         run: |
           node scripts/nlc-node/fetch-raea.cjs darwin-${{ matrix.arch }} "${RUNNER_TEMP}/raea"
           if [ -f "${RUNNER_TEMP}/raea/raea.json" ]; then echo "NLC_NODE_RAEA_DIR=${RUNNER_TEMP}/raea" >> "${GITHUB_ENV}"; fi
+      - name: Fetch the pinned Skydive sidecar (when published; checked against its SHA-256)
+        run: |
+          node scripts/nlc-node/fetch-skydive.cjs darwin-${{ matrix.arch }} "${RUNNER_TEMP}/skydive"
+          if [ -f "${RUNNER_TEMP}/skydive/skydive.json" ]; then echo "NLC_NODE_SKYDIVE_DIR=${RUNNER_TEMP}/skydive" >> "${GITHUB_ENV}"; fi
       - name: Fetch the video and captioning tools (our own release, checked against the hash pinned in the script)
         run: node scripts/nlc-node/fetch-tools.cjs darwin-${{ matrix.arch }} "${RUNNER_TEMP}/tools"
       - name: Prove visual inspection & media capability tools on bundled ffmpeg
@@ -106,7 +110,7 @@ jobs:
       - name: Unit tests (tray window, raea step; the older folder tests compare 8.3 short temp paths on Windows)
         shell: pwsh
         continue-on-error: true
-        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/link-page.test.cjs
+        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/skydive.test.cjs tests/nlc-node/link-page.test.cjs
       - name: Make a throwaway update key for this test build
         shell: pwsh
         run: |
@@ -118,6 +122,12 @@ jobs:
           node scripts/nlc-node/fetch-raea.cjs win32-x64 "$env:RUNNER_TEMP\raea"
           if ($LASTEXITCODE -ne 0) { throw 'raea fetch failed' }
           "NLC_NODE_RAEA_DIR=$env:RUNNER_TEMP\raea" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Fetch the pinned Skydive sidecar (when published; checked against its SHA-256)
+        shell: pwsh
+        run: |
+          node scripts/nlc-node/fetch-skydive.cjs win32-x64 "$env:RUNNER_TEMP\skydive"
+          if ($LASTEXITCODE -ne 0) { throw 'skydive fetch failed' }
+          if (Test-Path "$env:RUNNER_TEMP\skydive\skydive.json") { "NLC_NODE_SKYDIVE_DIR=$env:RUNNER_TEMP\skydive" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
       - name: Fetch the video and captioning tools (our own release, checked against the hash pinned in the script)
         shell: pwsh
         run: |
@@ -197,7 +207,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm install --prefix ui --no-audit --no-fund --ignore-scripts
       - name: Unit tests (Linux supervision, credential fallback, payload, update, link page)
-        run: node --test tests/nlc-node/supervision.test.cjs tests/nlc-node/credential-store.test.cjs tests/nlc-node/payload.test.cjs tests/nlc-node/linux-node.test.cjs tests/nlc-node/link-page.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/plug-load.test.cjs
+        run: node --test tests/nlc-node/supervision.test.cjs tests/nlc-node/credential-store.test.cjs tests/nlc-node/payload.test.cjs tests/nlc-node/linux-node.test.cjs tests/nlc-node/link-page.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/skydive.test.cjs
       - name: Make a throwaway update key for this test build
         run: |
           node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519');console.log('NLC_NODE_UPDATE_PUBLIC_KEY_B64='+k.publicKey.export({format:'der',type:'spki'}).toString('base64'))" >> "${GITHUB_ENV}"

@@ -290,3 +290,74 @@ test('window exposes Skydive toggle, settings, key save/clear without leaking se
   assert.equal(clearRes.json.ok, true);
   assert.equal((await store.summary()).hasKey, false);
 });
+
+test('end-to-end loopback handshake with real child process sidecar (ready, capture, draw, confirm, stop)', async () => {
+  const { spawn } = require('node:child_process');
+  const stateRoot = tmpDir('sky-e2e-');
+  const fakeScript = path.join(stateRoot, 'fake-sidecar.cjs');
+  fs.writeFileSync(fakeScript, `
+    const http = require('node:http');
+    const token = process.env.NLC_SKYDIVE_TOKEN;
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); return res.end('{}'); }
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (req.url === '/v1/capture') return res.end(JSON.stringify({ ok: true, dataUrl: 'data:image/png;base64,AA==', width: body.maxWidth || 1280, height: 720 }));
+        if (req.url === '/v1/draw') return res.end(JSON.stringify({ ok: true, count: (body.shapes || []).length }));
+        if (req.url === '/v1/act') return res.end(JSON.stringify({ ok: true, action: body.action }));
+        if (req.url === '/v1/confirm') return res.end(JSON.stringify({ ok: true, approvalId: body.approvalId, approved: true, reason: 'allow' }));
+        if (req.url === '/v1/stop') return res.end(JSON.stringify({ ok: true, stopped: true }));
+        res.end('{}');
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      process.stdout.write('NLC_SKYDIVE_READY ' + JSON.stringify({ port: server.address().port, version: '0.1.0', pid: process.pid }) + '\\n');
+    });
+  `);
+
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => fakeScript,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+  }).create({});
+
+  await inst.start();
+  try {
+    // Wait briefly for NLC_SKYDIVE_READY stdout line to be parsed
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        const cap = await inst.tools.skydive_capture({ maxWidth: 800 });
+        assert.equal(cap.width, 800);
+        break;
+      } catch (err) {
+        if (i === 39) throw err;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+
+    const drawRes = await inst.tools.skydive_draw({ shapes: [{ kind: 'arrow', x1: 10, y1: 10, x2: 200, y2: 200 }] });
+    assert.equal(drawRes.count, 1);
+
+    // Risky action triggers PAUSED + auto-calls /v1/confirm on sidecar -> retries with approvalId
+    let approvalId = '';
+    await assert.rejects(
+      () => inst.tools.skydive_act({ action: 'click', x: 50, y: 50, label: 'Delete file' }),
+      (err) => {
+        approvalId = /approvalId: ([a-f0-9]+)/.exec(err.message)[1];
+        return err.code === 'PAUSED';
+      },
+    );
+    await new Promise((r) => setTimeout(r, 50));
+    const actRes = await inst.tools.skydive_act({ action: 'click', x: 50, y: 50, label: 'Delete file', localApprovalToken: approvalId });
+    assert.equal(actRes.ok, true);
+
+    const stopRes = await inst.tools.skydive_stop();
+    assert.equal(stopRes.stopped, true);
+  } finally {
+    await inst.stop();
+  }
+});
