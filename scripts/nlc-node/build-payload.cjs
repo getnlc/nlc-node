@@ -69,7 +69,7 @@ function fillFfmpegNotice(template, versionText) {
 }
 
 // The files that travel beside the host program: { rel: path inside the program folder, from: file, run: needs to be runnable, notice: licence text }.
-function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE_DIR, centralTransportDir, centralRuntimePath }) {
+function planExtras({ target, ffmpegDir, whisperDir, raeaDir, skydiveDir, noticeDir = NOTICE_DIR, centralTransportDir, centralRuntimePath }) {
   const isWin = target === 'windows-x64';
   const flat = isWin || isLinuxTarget(target); // everything beside the host
   const exe = isWin ? '.exe' : '';
@@ -113,6 +113,15 @@ function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE
     extras.push({ rel: 'raea/raea.json', from: path.join(raeaDir, 'raea.json'), resource: true });
     extras.push({ rel: 'raea/' + info.archive, from: path.join(raeaDir, info.archive), resource: true });
   }
+  // Skydive: bundled alongside every NLC Node install when fetched; unpacked into <stateRoot>/skydive/current (lib/nlc-node/skydive-install.cjs).
+  skydiveDir = skydiveDir || process.env.NLC_NODE_SKYDIVE_DIR || '';
+  if (skydiveDir && fs.existsSync(path.join(skydiveDir, 'skydive.json'))) {
+    const info = JSON.parse(fs.readFileSync(path.join(skydiveDir, 'skydive.json'), 'utf8'));
+    extras.push({ rel: 'skydive/skydive.json', from: path.join(skydiveDir, 'skydive.json'), resource: true });
+    extras.push({ rel: 'skydive/' + info.archive, from: path.join(skydiveDir, info.archive), resource: true });
+    const noticePath = path.join(noticeDir, 'NOTICE-skydive.txt');
+    if (fs.existsSync(noticePath)) extras.push({ rel: 'NOTICE-skydive.txt', from: noticePath, notice: true });
+  }
   // The runtime plugs travel in this repo (packages/nlc-central-transport/plugs), so every build carries them, with or without the private Central package.
   const plugSource = path.join(root, 'packages', 'nlc-central-transport', 'plugs');
   const plugExtras = fs.existsSync(plugSource) ? listFiles(plugSource).filter((name) => name.endsWith('.cjs')).map((name) => ({ rel: 'central-transport/plugs/' + name, from: path.join(plugSource, name), resource: !flat })) : [];
@@ -126,10 +135,10 @@ function planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE
 }
 
 // For the Windows setup program: copies the same layout into a folder the installer packs (nothing else is staged).
-function stageTools({ target, outDir, resourcesDir = '', ffmpegDir, whisperDir, raeaDir, noticeDir, centralTransportDir, centralRuntimePath }) {
+function stageTools({ target, outDir, resourcesDir = '', ffmpegDir, whisperDir, raeaDir, skydiveDir, noticeDir, centralTransportDir, centralRuntimePath }) {
   // The folder always exists afterwards, even when a build has nothing to stage (no media tools, no Central transport), so the setup program can pack it.
   fs.mkdirSync(outDir, { recursive: true });
-  for (const e of planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir, centralTransportDir, centralRuntimePath })) {
+  for (const e of planExtras({ target, ffmpegDir, whisperDir, raeaDir, skydiveDir, noticeDir, centralTransportDir, centralRuntimePath })) {
     // Data files (licence texts, the Central transport) go to the app's Resources folder when one is given; only programs sit beside the host.
     const to = path.join((e.notice || e.resource) && resourcesDir ? resourcesDir : outDir, e.rel);
     fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -138,11 +147,11 @@ function stageTools({ target, outDir, resourcesDir = '', ffmpegDir, whisperDir, 
   return outDir;
 }
 
-function buildPayload({ target, outputDir, appDir, launcherPath, hostPath, ffmpegDir, whisperDir, raeaDir, noticeDir = NOTICE_DIR, sign = true, centralTransportDir, centralRuntimePath } = {}) {
+function buildPayload({ target, outputDir, appDir, launcherPath, hostPath, ffmpegDir, whisperDir, raeaDir, skydiveDir, noticeDir = NOTICE_DIR, sign = true, centralTransportDir, centralRuntimePath } = {}) {
   if (!PAYLOAD_NAMES[target]) throw new Error('NLC Node payloads exist for macos-arm64, macos-x64, windows-x64, linux-x64 or linux-arm64.');
   fs.mkdirSync(outputDir, { recursive: true });
   const file = path.join(outputDir, PAYLOAD_NAMES[target]);
-  const extras = planExtras({ target, ffmpegDir, whisperDir, raeaDir, noticeDir, centralTransportDir, centralRuntimePath });
+  const extras = planExtras({ target, ffmpegDir, whisperDir, raeaDir, skydiveDir, noticeDir, centralTransportDir, centralRuntimePath });
   if (target === 'windows-x64') {
     if (!launcherPath || !hostPath || !fs.existsSync(launcherPath) || !fs.existsSync(hostPath)) throw new Error('Build the Windows installer parts first (the launcher and the host); they were not found.');
     const entries = [
@@ -200,7 +209,7 @@ if (require.main === module) {
   const dist = path.join(root, 'dist', 'nlc-node', target || '');
   try {
     if (opt('--stage-tools', '')) {
-      process.stdout.write(`${stageTools({ target, outDir: path.resolve(opt('--stage-tools', '')), resourcesDir: opt('--stage-resources', '') ? path.resolve(opt('--stage-resources', '')) : '', ffmpegDir: opt('--ffmpeg-dir', ''), whisperDir: opt('--whisper-dir', ''), raeaDir: opt('--raea-dir', ''), centralTransportDir: opt('--central-transport-dir', process.env.NLC_NODE_WITHOUT_CENTRAL_TRANSPORT === '1' ? '' : path.join(root, 'packages', 'nlc-central-transport')), centralRuntimePath: opt('--central-runtime', process.execPath) })}\n`);
+      process.stdout.write(`${stageTools({ target, outDir: path.resolve(opt('--stage-tools', '')), resourcesDir: opt('--stage-resources', '') ? path.resolve(opt('--stage-resources', '')) : '', ffmpegDir: opt('--ffmpeg-dir', ''), whisperDir: opt('--whisper-dir', ''), raeaDir: opt('--raea-dir', ''), skydiveDir: opt('--skydive-dir', ''), centralTransportDir: opt('--central-transport-dir', process.env.NLC_NODE_WITHOUT_CENTRAL_TRANSPORT === '1' ? '' : path.join(root, 'packages', 'nlc-central-transport')), centralRuntimePath: opt('--central-runtime', process.execPath) })}\n`);
       return;
     }
     const result = buildPayload({
@@ -209,7 +218,7 @@ if (require.main === module) {
       launcherPath: path.join(dist, 'NLC Node.exe'),
       hostPath: isLinuxTarget(target) ? path.join(dist, 'NLC Node Host') : path.join(dist, 'host', 'NLC Node Host.exe'),
       ffmpegDir: opt('--ffmpeg-dir', ''),
-      whisperDir: opt('--whisper-dir', ''), raeaDir: opt('--raea-dir', ''), centralTransportDir: opt('--central-transport-dir', process.env.NLC_NODE_WITHOUT_CENTRAL_TRANSPORT === '1' ? '' : path.join(root, 'packages', 'nlc-central-transport')), centralRuntimePath: opt('--central-runtime', process.execPath),
+      whisperDir: opt('--whisper-dir', ''), raeaDir: opt('--raea-dir', ''), skydiveDir: opt('--skydive-dir', ''), centralTransportDir: opt('--central-transport-dir', process.env.NLC_NODE_WITHOUT_CENTRAL_TRANSPORT === '1' ? '' : path.join(root, 'packages', 'nlc-central-transport')), centralRuntimePath: opt('--central-runtime', process.execPath),
     });
     process.stdout.write(`${result.file}\n`);
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }

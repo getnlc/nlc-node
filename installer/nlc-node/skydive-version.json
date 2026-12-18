@@ -1,0 +1,13 @@
+{
+  "version": "0.1.0",
+  "tag": "v0.1.0",
+  "release": "https://github.com/getnlc/skydive/releases/download/v0.1.0",
+  "updateManifestPath": "/downloads/nlc-skydive/current/manifest.json",
+  "upstream": {
+    "repository": "saadkamal/opensky",
+    "license": "MIT",
+    "tag": "v0.9.2",
+    "commit": "2edeca4f0b0248a52079bfbd8d8dca235ce1af23"
+  },
+  "assets": {}
+}
