@@ -572,7 +572,7 @@ test('confirm safety gate catches risk tag even when benign intent is set, multi
   }
 });
 
-test('4xx sidecar error propagates as BAD_ARGUMENT with parsed message, while 5xx propagates as OFFLINE', async () => {
+test('4xx sidecar error propagates as BAD_ARGUMENT with parsed message, while HTTP 500 propagates as BUSY (not OFFLINE)', async () => {
   const { spawn } = require('node:child_process');
   const stateRoot = tmpDir('sky-err-');
   const fakeScript = path.join(stateRoot, 'err-sidecar.cjs');
@@ -617,7 +617,7 @@ test('4xx sidecar error propagates as BAD_ARGUMENT with parsed message, while 5x
     );
     await assert.rejects(
       () => inst.tools.skydive_capture({}),
-      (err) => err.code === 'OFFLINE' && /Display server crashed/.test(err.message),
+      (err) => err.code === 'BUSY' && /Display server crashed/.test(err.message),
     );
   } finally {
     await inst.stop();
