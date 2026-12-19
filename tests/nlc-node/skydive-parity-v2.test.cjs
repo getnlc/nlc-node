@@ -905,3 +905,82 @@ test('validateDrawShape accepts numbers with points[] and normalizes to Track A 
   assert.equal(seen[0].payload.display, 1);
   await inst.stop();
 });
+
+test('409 FOCUS_CHANGED / TARGET_CHANGED with paused:true NEVER trigger /v1/confirm and preserve sidecarCode & error message', async () => {
+  const stateRoot = tmpDir('sky-v2-guard-abort-');
+  const logFile = path.join(stateRoot, 'calls.jsonl');
+  const script = writeFakeSidecar(stateRoot, 'guard-abort-sidecar.cjs', `(url, body, res) => {
+    require('node:fs').appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ url, body }) + '\\n');
+    if (url === '/v1/confirm') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, approved: false }));
+    }
+    if (url === '/v1/act' && body.expectedApp === 'notepad') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        ok: false,
+        code: 'FOCUS_CHANGED',
+        paused: true,
+        error: 'Foreground app "chrome.exe" does not match expectedApp "notepad".',
+        expectedApp: 'notepad',
+        actualApp: 'chrome.exe',
+        actualWindow: 'Browser Tab',
+      }));
+    }
+    if (url === '/v1/act' && body.expectedLabel === 'Save') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        ok: false,
+        code: 'TARGET_CHANGED',
+        paused: true,
+        error: 'Target at (100, 100) changed from "Save" to "Cancel".',
+        expectedLabel: 'Save',
+        actualLabel: 'Cancel',
+      }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  }`);
+
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => script,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+    readyTimeoutMs: 5000,
+  }).create({});
+
+  try {
+    await assert.rejects(
+      () => inst.tools.skydive_act({ action: 'press', text: 'ctrl+n', expectedApp: 'notepad' }),
+      (err) => {
+        assert.equal(err.code, 'PAUSED');
+        assert.equal(err.details?.sidecarCode, 'FOCUS_CHANGED');
+        assert.equal(err.details?.sidecarPaused, undefined, 'FOCUS_CHANGED must NOT set sidecarPaused');
+        assert.equal(err.details?.approvalId, undefined, 'FOCUS_CHANGED must NOT mint a Confirm approvalId');
+        assert.match(err.message, /Foreground app "chrome\.exe" does not match expectedApp "notepad"/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () => inst.tools.skydive_act({ action: 'click', x: 100, y: 100, expectedLabel: 'Save' }),
+      (err) => {
+        assert.equal(err.code, 'PAUSED');
+        assert.equal(err.details?.sidecarCode, 'TARGET_CHANGED');
+        assert.equal(err.details?.sidecarPaused, undefined, 'TARGET_CHANGED must NOT set sidecarPaused');
+        assert.equal(err.details?.approvalId, undefined, 'TARGET_CHANGED must NOT mint a Confirm approvalId');
+        assert.match(err.message, /Target at \(100, 100\) changed from "Save" to "Cancel"/);
+        return true;
+      },
+    );
+
+    // Give any stray async triggerConfirmModal call a chance to fire, then assert /v1/confirm was NEVER called
+    await new Promise((r) => setTimeout(r, 120));
+    const logLines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const confirmCalls = logLines.filter((l) => l.url === '/v1/confirm');
+    assert.equal(confirmCalls.length, 0, 'FOCUS_CHANGED and TARGET_CHANGED must NEVER trigger /v1/confirm');
+  } finally {
+    await inst.stop();
+  }
+});
