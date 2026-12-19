@@ -1,6 +1,6 @@
 {
-  "version": "0.1.1",
-  "tag": "v0.1.1",
+  "version": "0.2.0",
+  "tag": "v0.2.0",
   "release": "https://felix-tay.nexlevelclaw.tech/downloads/nlc-skydive/current",
   "updateManifestPath": "/downloads/nlc-skydive/current/manifest.json",
   "upstream": {
@@ -10,8 +10,8 @@
     "commit": "2edeca4f0b0248a52079bfbd8d8dca235ce1af23"
   },
   "assets": {
-    "win32-x64": "skydive-0.1.1-win32-x64.zip",
-    "darwin-arm64": "skydive-0.1.1-darwin-arm64.zip",
-    "darwin-x64": "skydive-0.1.1-darwin-x64.zip"
+    "win32-x64": "skydive-0.2.0-win32-x64.zip",
+    "darwin-arm64": "skydive-0.2.0-darwin-arm64.zip",
+    "darwin-x64": "skydive-0.2.0-darwin-x64.zip"
   }
 }
