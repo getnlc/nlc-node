@@ -676,3 +676,101 @@ test('Chrome-safety: findBrowserPidsForProfile never selects user Chrome PIDs an
   assert.deepEqual(normalDiff, [5002], 'Valid before+after snapshots still detect genuinely new PIDs');
   assert.ok(warnings.length >= 3, 'Fail-closed paths must emit warnings');
 });
+
+test('Live-eval safety guard: wrapLiveSafeAct enforces strict allowlist, aborts on Antigravity, and run.mjs has ZERO unguarded input calls', async () => {
+  const runner = await import(pathToFileURL(RUNNER_PATH).href);
+  const fixtureMod = await import(pathToFileURL(FIXTURE_PATH).href);
+
+  const delivered = [];
+  let mockFront = { frontApp: 'chrome.exe', frontWindow: `${fixtureMod.FIXTURE_TITLE_MARKER} — Calibration` };
+  const fakeInst = {
+    tools: {
+      skydive_controls: async () => ({ ok: true, ...mockFront, controls: [] }),
+      skydive_act: async (args) => {
+        delivered.push(args);
+        return { ok: true };
+      },
+    },
+  };
+  runner.wrapLiveSafeAct(fakeInst);
+
+  // 1) Refuses every guarded input action missing expectedWindow / expectedApp (single AND batched steps[])
+  for (const action of ['click', 'double_click', 'right_click', 'drag', 'type', 'press']) {
+    await assert.rejects(
+      () => fakeInst.tools.skydive_act({ action, x: 100, y: 100, text: 'x' }),
+      /LIVE_EVAL_GUARD: unguarded input action/,
+      `Single unguarded "${action}" must be refused`,
+    );
+    await assert.rejects(
+      () => fakeInst.tools.skydive_act({ steps: [{ action: 'move', x: 10, y: 10 }, { action, x: 100, y: 100, text: 'x' }] }),
+      /LIVE_EVAL_GUARD: unguarded input action/,
+      `Batched unguarded "${action}" must be refused`,
+    );
+  }
+
+  // 2) Refuses forbidden or non-allowlisted targets (Antigravity, Electron, arbitrary Chrome)
+  await assert.rejects(
+    () => fakeInst.tools.skydive_act({ action: 'click', x: 10, y: 10, expectedApp: 'Antigravity.exe' }),
+    /LIVE_EVAL_GUARD: forbidden target/,
+  );
+  await assert.rejects(
+    () => fakeInst.tools.skydive_act({ action: 'click', x: 10, y: 10, expectedWindow: 'Antigravity — Workspace' }),
+    /LIVE_EVAL_GUARD: forbidden target/,
+  );
+  await assert.rejects(
+    () => fakeInst.tools.skydive_act({ action: 'click', x: 10, y: 10, expectedApp: 'Electron' }),
+    /LIVE_EVAL_GUARD: forbidden target/,
+  );
+  await assert.rejects(
+    () => fakeInst.tools.skydive_act({ action: 'click', x: 10, y: 10, expectedApp: 'chrome.exe' }),
+    /LIVE_EVAL_GUARD: target not in live allowlist/,
+  );
+  await assert.rejects(
+    () => fakeInst.tools.skydive_act({ action: 'press', text: 'ctrl+w', expectedWindow: 'Some User Tab - Google Chrome' }),
+    /LIVE_EVAL_GUARD: target not in live allowlist/,
+  );
+  assert.equal(delivered.length, 0, 'ZERO refused calls may reach underlying skydive_act');
+
+  // 3) Pre-flight check aborts immediately if Antigravity is foreground, even with valid expectedWindow
+  mockFront = { frontApp: 'Antigravity.exe', frontWindow: 'Antigravity' };
+  await assert.rejects(
+    () => fakeInst.tools.skydive_act({ action: 'click', x: 100, y: 100, expectedWindow: fixtureMod.FIXTURE_TITLE_MARKER }),
+    /LIVE_EVAL_GUARD: ABORTED — Antigravity is foreground/,
+  );
+  assert.equal(delivered.length, 0, 'Antigravity pre-flight abort must NOT call underlying skydive_act');
+
+  // 4) Allows FIXTURE_TITLE_MARKER, notepad, and non-input actions (move/wait/open) when Antigravity is not foreground
+  mockFront = { frontApp: 'chrome.exe', frontWindow: `${fixtureMod.FIXTURE_TITLE_MARKER} — Calibration` };
+  await fakeInst.tools.skydive_act({ action: 'click', x: 100, y: 100, expectedWindow: fixtureMod.FIXTURE_TITLE_MARKER });
+  await fakeInst.tools.skydive_act({ action: 'press', text: 'ctrl+s', expectedApp: 'notepad' });
+  await fakeInst.tools.skydive_act({ action: 'press', text: 'enter', effect: 'none', expectedApp: 'notepad.exe', expectedWindow: 'Save as' });
+  await fakeInst.tools.skydive_act({ action: 'move', x: 400, y: 400 });
+  await fakeInst.tools.skydive_act({ steps: [{ action: 'move', x: 10, y: 10 }, { action: 'wait', ms: 50 }] });
+  assert.equal(delivered.length, 5);
+
+  // 5) Static source audit: EVERY sidecar.inst.tools.skydive_act(...) call in run.mjs that invokes
+  //    click/double_click/right_click/drag/type/press MUST include expectedWindow, expectedApp, or ...saveGuard
+  const runSrc = fs.readFileSync(RUNNER_PATH, 'utf8');
+  const callRe = /sidecar\.inst\.tools\.skydive_act\s*\(/g;
+  const unguardedCalls = [];
+  let m;
+  while ((m = callRe.exec(runSrc)) !== null) {
+    let depth = 1;
+    let i = m.index + m[0].length;
+    while (i < runSrc.length && depth > 0) {
+      if (runSrc[i] === '(') depth += 1;
+      else if (runSrc[i] === ')') depth -= 1;
+      i += 1;
+    }
+    const callArgs = runSrc.slice(m.index + m[0].length, i - 1);
+    const hasInputAction = /action\s*:\s*['"](?:click|double_click|right_click|drag|type|press)['"]/.test(callArgs);
+    if (hasInputAction) {
+      const hasGuard = /\b(?:expectedWindow|expectedApp)\s*:|\.\.\.saveGuard\b/.test(callArgs);
+      if (!hasGuard) {
+        const lineNum = runSrc.slice(0, m.index).split('\n').length;
+        unguardedCalls.push(`line ${lineNum}: ${callArgs.trim().slice(0, 120)}`);
+      }
+    }
+  }
+  assert.deepEqual(unguardedCalls, [], `Found unguarded live skydive_act input calls in run.mjs: ${unguardedCalls.join('; ')}`);
+});

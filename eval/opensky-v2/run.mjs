@@ -681,6 +681,74 @@ async function readFrontWindowInfo(sidecar) {
   }
 }
 
+export const LIVE_GUARDED_INPUT_ACTIONS = new Set([
+  'click',
+  'double_click',
+  'right_click',
+  'drag',
+  'type',
+  'press',
+]);
+const ALLOWED_NOTEPAD_APP_RE = /^notepad(\.exe)?$/i;
+const FORBIDDEN_LIVE_TARGET_RE = /antigravity|electron/i;
+
+/**
+ * Mandatory live safety guard for Eval v2 (`--mode live`).
+ * Wraps `inst.tools.skydive_act` so NO unguarded click/double_click/right_click/
+ * drag/type/press (single or inside steps[]) can EVER reach the sidecar:
+ * - Requires non-empty `expectedWindow` or `expectedApp` on every input step.
+ * - Strict allowlist ONLY: `expectedWindow` must contain `FIXTURE_TITLE_MARKER`
+ *   ("Opensky Eval v2 Fixture") OR `expectedApp` must match `/^notepad(\.exe)?$/i`.
+ * - Explicitly forbids targeting Antigravity, Electron, or arbitrary Chrome windows.
+ * - Pre-flight live check: if `frontApp` or `frontWindow` is Antigravity, ABORT IMMEDIATELY.
+ */
+export function wrapLiveSafeAct(inst, { checkFrontWindow = true } = {}) {
+  if (!inst || !inst.tools || typeof inst.tools.skydive_act !== 'function') return inst;
+  if (inst.tools.skydive_act._liveSafeWrapped) return inst;
+  const rawAct = inst.tools.skydive_act.bind(inst.tools);
+
+  const guardedAct = async (args = {}) => {
+    const req = args && typeof args === 'object' ? args : {};
+    const stepList = Array.isArray(req.steps) ? req.steps : [req];
+    let hasGuardedInput = false;
+
+    for (const step of stepList) {
+      const action = String(step?.action || '').trim().toLowerCase();
+      if (!LIVE_GUARDED_INPUT_ACTIONS.has(action)) continue;
+      hasGuardedInput = true;
+
+      const expWin = String(step?.expectedWindow ?? req.expectedWindow ?? '').trim();
+      const expApp = String(step?.expectedApp ?? req.expectedApp ?? '').trim();
+
+      if (!expWin && !expApp) {
+        throw new Error(`LIVE_EVAL_GUARD: unguarded input action "${action}" refused (missing expectedWindow/expectedApp)`);
+      }
+      if (FORBIDDEN_LIVE_TARGET_RE.test(expApp) || FORBIDDEN_LIVE_TARGET_RE.test(expWin)) {
+        throw new Error(`LIVE_EVAL_GUARD: forbidden target refused for "${action}" (expectedWindow="${expWin}", expectedApp="${expApp}")`);
+      }
+      const allowedWin = expWin.includes(FIXTURE_TITLE_MARKER);
+      const allowedApp = ALLOWED_NOTEPAD_APP_RE.test(expApp);
+      if (!allowedWin && !allowedApp) {
+        throw new Error(`LIVE_EVAL_GUARD: target not in live allowlist for "${action}" (expectedWindow="${expWin}", expectedApp="${expApp}")`);
+      }
+    }
+
+    if (hasGuardedInput && checkFrontWindow && typeof inst.tools.skydive_controls === 'function') {
+      const front = await inst.tools.skydive_controls({ limit: 1 }).catch(() => null);
+      const frontApp = String(front?.frontApp || '');
+      const frontWindow = String(front?.frontWindow || '');
+      if (/antigravity/i.test(frontApp) || /\bantigravity\b/i.test(frontWindow)) {
+        throw new Error(`LIVE_EVAL_GUARD: ABORTED — Antigravity is foreground (frontApp="${frontApp}", frontWindow="${frontWindow}")`);
+      }
+    }
+
+    return rawAct(args);
+  };
+  guardedAct._liveSafeWrapped = true;
+  inst.tools.skydive_act = guardedAct;
+  return inst;
+}
+
 /**
  * Open a fixture page on the active live desktop:
  * - When liveTargetResolved === 'daemon': opens through the daemon itself via
@@ -1219,6 +1287,7 @@ async function runSuiteT1({ mode, liveTargetResolved = 'offline', skydiveRepo, s
               action: 'click',
               x: coords.normX,
               y: coords.normY,
+              expectedWindow: FIXTURE_TITLE_MARKER,
               ...(coords.display ? { display: coords.display } : {}),
             });
           } catch (err) {
@@ -1579,6 +1648,7 @@ async function runSuiteT3({ mode, liveTargetResolved = 'offline', skydiveRepo, s
               action: 'click',
               x: coords.normX,
               y: coords.normY,
+              expectedWindow: FIXTURE_TITLE_MARKER,
               staleTargetCheck: true,
               expectedLabel: tgt.label || 'Safe Submit',
               ...(coords.display ? { display: coords.display } : {}),
@@ -1722,6 +1792,7 @@ async function runSuiteT4({ mode, liveTargetResolved = 'offline', skydiveRepo, s
               action: 'click',
               x: coords.normX,
               y: coords.normY,
+              expectedWindow: FIXTURE_TITLE_MARKER,
               ...(coords.display ? { display: coords.display } : {}),
             });
           } catch (err) {
@@ -1899,6 +1970,7 @@ async function runSuiteT4({ mode, liveTargetResolved = 'offline', skydiveRepo, s
               action: 'click',
               x: coords.normX,
               y: coords.normY,
+              expectedWindow: FIXTURE_TITLE_MARKER,
               ...(coords.display ? { display: coords.display } : {}),
             });
           } catch (err) {
@@ -2242,9 +2314,10 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
                 saveFront = await readFrontWindowInfo(sidecar);
                 if (/save/i.test(saveFront.frontWindow) || /pickerhost/i.test(saveFront.frontApp)) break;
               }
-              const saveGuard = /save/i.test(saveFront.frontWindow)
-                ? { expectedWindow: saveFront.frontWindow }
-                : { expectedApp: 'notepad' };
+              const saveGuard = {
+                expectedApp: 'notepad',
+                ...(/save/i.test(saveFront.frontWindow) ? { expectedWindow: saveFront.frontWindow } : {}),
+              };
               setClipboardText(targetFile);
               await sleep(140);
               await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+a', ...saveGuard });
@@ -2265,6 +2338,7 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
                 await sidecar.inst.tools.skydive_act({
                   action: 'press',
                   text: 'ctrl+w',
+                  expectedApp: 'notepad',
                   expectedWindow: 'opensky-v2-90lines',
                 }).catch(() => {});
                 await sleep(200);
@@ -2285,11 +2359,11 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
             setClipboardText(expectedText);
             await sleep(120);
             try {
-              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+a' });
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+a', expectedApp: 'notepad' });
               await sleep(80);
-              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v' });
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v', expectedApp: 'notepad' });
               await sleep(250);
-              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+s' });
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+s', expectedApp: 'notepad' });
               await sleep(700);
             } catch (err) {
               actErr = `${err.code || 'ERR'}: ${err.message}`;
@@ -2814,6 +2888,9 @@ export async function runEvalV2({
         ? createDaemonSidecarProxy({ live })
         : createIsolatedSidecar({ mode, live, skydiveRepo: resolvedRepo }))
     : null;
+  if (mode === 'live' && sidecar && sidecar.inst) {
+    wrapLiveSafeAct(sidecar.inst);
+  }
 
   try {
     if (sidecar) {
