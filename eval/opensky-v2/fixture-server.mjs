@@ -775,7 +775,7 @@ const FIXTURE_PROFILE_PREFIX = 'opensky-v2-fixture-prof-';
  */
 export function findBrowserPidsForProfile(userDataDir, { queryProcesses = null, warn = console.warn } = {}) {
   const dir = String(userDataDir || '').trim();
-  const base = path.basename(dir);
+  const base = path.posix.basename(dir.replace(/\\/g, '/'));
   if (!dir || !base.startsWith(FIXTURE_PROFILE_PREFIX)) {
     return [];
   }
