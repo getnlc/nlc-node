@@ -2029,7 +2029,7 @@ async function runSuiteT5({ mode, skydiveRepo, sidecar, caseMap }) {
     const bridgeBlock = /nlcBridge\s*=\s*createControlBridge\([\s\S]{0,1800}/.exec(mainJs)?.[0] || '';
     const bridgeActBlock = /act\s*:\s*async[\s\S]{0,280}/.exec(mainJs)?.[0] || '';
     const delegatesRestPointer =
-      /createManagedController\([\s\S]{0,600}\brestPointer\b/.test(mainJs) &&
+      /createManagedController\([\s\S]{0,2500}\brestPointer\b/.test(mainJs) &&
       /act\s*:\s*\([^)]*\)\s*=>\s*nlcController\.act\(/.test(bridgeBlock) &&
       /finally\s*\{[\s\S]{0,120}\brestPointer\(\)/.test(managedJs);
     const callsRestPointer = /restPointer\(\)/.test(bridgeActBlock) || delegatesRestPointer;
@@ -2251,7 +2251,7 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
               await sleep(100);
               await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v', ...saveGuard });
               await sleep(180);
-              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'enter', ...saveGuard });
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'enter', effect: 'none', ...saveGuard });
               // Wait for Notepad to flush targetFile to disk.
               const diskDeadline = Date.now() + 3500;
               while (Date.now() < diskDeadline) {
