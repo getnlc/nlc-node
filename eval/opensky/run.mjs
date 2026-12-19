@@ -482,27 +482,60 @@ export function analyzeOverlayGeometry(sourceDir) {
   const labelJs = fs.readFileSync(labelJsPath, 'utf8');
   const labelCss = fs.readFileSync(labelCssPath, 'utf8');
   const overlayJs = fs.readFileSync(overlayJsPath, 'utf8');
+  const overlayHtmlPath = path.join(appDir, 'overlay.html');
+  const overlayHtml = fs.existsSync(overlayHtmlPath)
+    ? fs.readFileSync(overlayHtmlPath, 'utf8')
+    : '';
+  const overlayGeomPath = path.join(appDir, 'overlay-geometry.js');
+  let overlayGeom = null;
+  if (fs.existsSync(overlayGeomPath)) {
+    const resolvedGeom = require.resolve(overlayGeomPath);
+    delete require.cache[resolvedGeom];
+    overlayGeom = require(resolvedGeom);
+  }
 
-  // Parse label chevron from label.js + label.css
+  // Parse label chevron from label.js (+ overlay-geometry.js when wired) + label.css
+  const labelUsesSharedOrange3 =
+    Boolean(overlayGeom && typeof overlayGeom.orange3ChevronSvg === 'function') &&
+    /orange3ChevronSvg/.test(labelJs) &&
+    (!overlayHtml || /overlay-geometry\.js/.test(overlayHtml));
+  const labelSvgSource = labelUsesSharedOrange3
+    ? overlayGeom.orange3ChevronSvg({
+        orientation: 'down',
+        sizePx: ORANGE3_TARGET_CSS_PX,
+        idPrefix: 'opensky-label-1',
+      })
+    : labelJs;
   const labelVbMatch =
-    /setAttribute\(\s*["']viewBox["']\s*,\s*["']([^"']+)["']\s*\)/.exec(labelJs) ||
-    /viewBox=["']([^"']+)["']/.exec(labelJs);
+    /setAttribute\(\s*["']viewBox["']\s*,\s*["']([^"']+)["']\s*\)/.exec(labelSvgSource) ||
+    /viewBox=["']([^"']+)["']/.exec(labelSvgSource);
   const labelParMatch =
-    /setAttribute\(\s*["']preserveAspectRatio["']\s*,\s*["']([^"']+)["']\s*\)/.exec(labelJs) ||
-    /preserveAspectRatio=["']([^"']+)["']/.exec(labelJs);
-  const labelPathMatch = /<path[^>]*\bd=["']([^"']+)["']/i.exec(labelJs);
+    /setAttribute\(\s*["']preserveAspectRatio["']\s*,\s*["']([^"']+)["']\s*\)/.exec(labelSvgSource) ||
+    /preserveAspectRatio=["']([^"']+)["']/.exec(labelSvgSource);
+  const labelPathMatch = /<path[^>]*\bd=["']([^"']+)["']/i.exec(labelSvgSource);
   const labelSvgCss = extractCssBlock(labelCss, '\\.label\\s+svg');
 
-  // Parse pointer chevron from overlay.js (movePointer) + label.css
+  // Parse pointer chevron from overlay.js (movePointer, + overlay-geometry.js when wired) + label.css
   const pointerSectionMatch = /function\s+movePointer[\s\S]*?^\}/m.exec(overlayJs);
   const pointerSrc = pointerSectionMatch ? pointerSectionMatch[0] : overlayJs;
+  const pointerUsesSharedOrange3 =
+    Boolean(overlayGeom && typeof overlayGeom.orange3ChevronSvg === 'function') &&
+    /orange3ChevronSvg/.test(pointerSrc) &&
+    (!overlayHtml || /overlay-geometry\.js/.test(overlayHtml));
+  const pointerSvgSource = pointerUsesSharedOrange3
+    ? overlayGeom.orange3ChevronSvg({
+        orientation: 'pointer',
+        sizePx: ORANGE3_TARGET_CSS_PX,
+        idPrefix: 'opensky-pointer',
+      })
+    : pointerSrc;
   const ptrVbMatch =
-    /viewBox=["']([^"']+)["']/.exec(pointerSrc) ||
-    /setAttribute\(\s*["']viewBox["']\s*,\s*["']([^"']+)["']\s*\)/.exec(pointerSrc);
+    /viewBox=["']([^"']+)["']/.exec(pointerSvgSource) ||
+    /setAttribute\(\s*["']viewBox["']\s*,\s*["']([^"']+)["']\s*\)/.exec(pointerSvgSource);
   const ptrParMatch =
-    /preserveAspectRatio=["']([^"']+)["']/.exec(pointerSrc) ||
-    /setAttribute\(\s*["']preserveAspectRatio["']\s*,\s*["']([^"']+)["']\s*\)/.exec(pointerSrc);
-  const ptrPathMatch = /<path[^>]*\bd=["']([^"']+)["']/i.exec(pointerSrc);
+    /preserveAspectRatio=["']([^"']+)["']/.exec(pointerSvgSource) ||
+    /setAttribute\(\s*["']preserveAspectRatio["']\s*,\s*["']([^"']+)["']\s*\)/.exec(pointerSvgSource);
+  const ptrPathMatch = /<path[^>]*\bd=["']([^"']+)["']/i.exec(pointerSvgSource);
   const ptrContainerCss = extractCssBlock(labelCss, '\\.pointer');
   const ptrSvgCss = extractCssBlock(labelCss, '\\.pointer\\s+svg');
 
@@ -551,12 +584,31 @@ export function analyzeOverlayGeometry(sourceDir) {
 
   // Evaluate overlay shapes isotropy on 5120x1440
   const shapeErrors = [];
+  const usesSharedShapeGeometry =
+    Boolean(overlayGeom && typeof overlayGeom.shapeGeometry === 'function') &&
+    /shapeGeometry\s*\(/.test(overlayJs);
+
   // 1) Circle isotropy
+  let sharedCircleIsotropic = false;
+  if (usesSharedShapeGeometry) {
+    const circle32x9 = overlayGeom.shapeGeometry(
+      { kind: 'circle', x: 500, y: 500, r: 30 },
+      5120,
+      1440,
+    );
+    const expectedR = (30 * Math.min(5120, 1440)) / 1000;
+    sharedCircleIsotropic =
+      circle32x9 &&
+      Math.abs(circle32x9.r - expectedR) < 1e-6 &&
+      circle32x9.preserveAspectRatio === 'xMidYMid meet' &&
+      circle32x9.viewBox === '0 0 5120 1440';
+  }
   const hasIsotropicCircleRadius =
+    sharedCircleIsotropic ||
     /Math\.min\(\s*innerWidth\s*,\s*innerHeight\s*\)/.test(overlayJs) ||
-    /drawCircle\([^)]*\)/.test(overlayJs) && !/rx\s*=.*innerWidth[\s\S]{0,120}ry\s*=.*innerHeight/.test(overlayJs);
+    (/drawCircle\([^)]*\)/.test(overlayJs) && !/rx\s*=.*innerWidth[\s\S]{0,120}ry\s*=.*innerHeight/.test(overlayJs));
   const circleEqualDims =
-    /place\(\s*el\s*,\s*cx\s*-\s*radius\s*,\s*cy\s*-\s*radius\s*,\s*radius\s*\*\s*2\s*,\s*radius\s*\*\s*2\s*\)/.test(overlayJs) ||
+    /place\(\s*el\s*,\s*(?:geom\.)?cx\s*-\s*radius\s*,\s*(?:geom\.)?cy\s*-\s*radius\s*,\s*radius\s*\*\s*2\s*,\s*radius\s*\*\s*2\s*\)/.test(overlayJs) ||
     /width\s*:\s*.*radius\s*\*\s*2[\s\S]{0,80}height\s*:\s*.*radius\s*\*\s*2/.test(overlayJs);
   const circleStretched =
     /rx\s*=.*innerWidth/.test(overlayJs) && /ry\s*=.*innerHeight/.test(overlayJs);
@@ -575,7 +627,24 @@ export function analyzeOverlayGeometry(sourceDir) {
     /viewBox.*innerWidth.*innerHeight/.test(arrowSrc);
   const arrowUsesParNone = /preserveAspectRatio["']?\s*[,=]\s*["']none["']/i.test(arrowSrc);
   const arrowUsesNormalized1000 = /viewBox["']?\s*[,=]\s*["']0\s+0\s+1000\s+1000["']/i.test(arrowSrc);
-  if (!arrowUsesPixelViewBox || arrowUsesParNone || arrowUsesNormalized1000) {
+  let sharedArrowIsotropic = true;
+  if (usesSharedShapeGeometry) {
+    const arrow32x9 = overlayGeom.shapeGeometry(
+      { kind: 'arrow', x1: 100, y1: 500, x2: 900, y2: 500 },
+      5120,
+      1440,
+    );
+    const midX = (arrow32x9.ax1 + arrow32x9.ax2) / 2;
+    const midY = (arrow32x9.ay1 + arrow32x9.ay2) / 2;
+    const headLen = Math.hypot(arrow32x9.x2 - midX, arrow32x9.y2 - midY);
+    const wingSpan = Math.hypot(arrow32x9.ax2 - arrow32x9.ax1, arrow32x9.ay2 - arrow32x9.ay1);
+    sharedArrowIsotropic =
+      arrow32x9.viewBox === '0 0 5120 1440' &&
+      arrow32x9.preserveAspectRatio === 'xMidYMid meet' &&
+      Math.abs(headLen - 16) < 1e-4 &&
+      Math.abs(wingSpan - 15) < 1e-4;
+  }
+  if (!arrowUsesPixelViewBox || arrowUsesParNone || arrowUsesNormalized1000 || !sharedArrowIsotropic) {
     shapeErrors.push(
       'arrow SVG does not render in isotropic 1:1 CSS pixel viewBox on 5120x1440 (risks 3.56x arrowhead stretch)',
     );
@@ -808,19 +877,82 @@ export function checkSidecarOpenSource(skydiveRepo) {
   const mainJs = fs.readFileSync(mainJsPath, 'utf8');
   const openFnMatch = /async\s+function\s+openProgram[\s\S]*?^\}/m.exec(mainJs);
   const openFn = openFnMatch ? openFnMatch[0] : '';
+  const commandsJsPath = path.join(appDir, 'commands.js');
+  const bridgeJsPath = path.join(appDir, 'nlc-bridge.js');
   const issues = [];
 
-  // Bug pattern in unfixed sidecar: `const target = programs[name][mac ? 0 : 1];` throws TypeError (HTTP 500)
-  const unguardedLookup = /const\s+target\s*=\s*programs\[name\]\[/.test(openFn);
+  // When sidecar routes /v1/act -> act() -> validate(steps) (commands.js) -> openProgram(),
+  // execute the real commands.validate() + verify nlc-bridge HTTP 400 mapping and openProgram() dispatch.
+  let commandsValidatedExe = false;
+  let commandsValidatedHttps = false;
+  let commandsRejectedBad400 = false;
+  const mainValidatesBeforeOpen =
+    /\bvalidate\s*\(\s*steps\s*\)/.test(mainJs) && /\bvalidate\s*\(\s*\[\s*s(?:tep)?\s*\]\s*\)/.test(mainJs);
+  const openHandlesHttps =
+    /https\?:\\\/\\\//i.test(openFn) && /shell\.openExternal\s*\(\s*name\s*\)/.test(openFn);
+  const openHandlesExeSpawn = /\.endsWith\(\s*["']\.exe["']\s*\)/.test(openFn);
+  const bridgeMaps400 =
+    fs.existsSync(bridgeJsPath) &&
+    /Number\(\s*err\s*&&\s*err\.statusCode\s*\)/.test(fs.readFileSync(bridgeJsPath, 'utf8'));
+
+  if (mainValidatesBeforeOpen && fs.existsSync(commandsJsPath)) {
+    try {
+      const resolvedCmds = require.resolve(commandsJsPath);
+      delete require.cache[resolvedCmds];
+      const cmds = require(resolvedCmds);
+      if (typeof cmds.validate === 'function' && cmds.programs) {
+        const exeOut = cmds.validate([{ action: 'open', text: 'notepad.exe' }]);
+        const calcOut = cmds.validate([{ action: 'open', text: 'calc.exe' }]);
+        const notepadKey = exeOut?.[0]?.text;
+        const calcKey = calcOut?.[0]?.text;
+        commandsValidatedExe =
+          Boolean(notepadKey && cmds.programs[notepadKey]?.[1] === 'notepad.exe') &&
+          Boolean(calcKey && cmds.programs[calcKey]?.[1] === 'calc.exe') &&
+          openHandlesExeSpawn;
+
+        const httpsOut = cmds.validate([{ action: 'open', text: 'https://example.com' }]);
+        commandsValidatedHttps =
+          httpsOut?.[0]?.text === 'https://example.com/' && openHandlesHttps;
+
+        const badTargets = [
+          'javascript:alert(1)',
+          'file:///C:/Windows/win.ini',
+          'totally-unknown-app-xyz.exe',
+        ];
+        commandsRejectedBad400 =
+          bridgeMaps400 &&
+          badTargets.every((bad) => {
+            try {
+              cmds.validate([{ action: 'open', text: bad }]);
+              return false;
+            } catch (err) {
+              return Number(err && err.statusCode) === 400;
+            }
+          });
+      }
+    } catch {
+      /* fall back to static main.js inspection */
+    }
+  }
+
+  // Bug pattern in unfixed sidecar: unvalidated `const target = programs[name][mac ? 0 : 1];` throws TypeError (HTTP 500)
+  const rawUnguardedLookup = /const\s+target\s*=\s*programs\[name\]\[/.test(openFn);
+  const guardedByValidate =
+    mainValidatesBeforeOpen && commandsValidatedExe && commandsValidatedHttps && commandsRejectedBad400;
+  const unguardedLookup = rawUnguardedLookup && !guardedByValidate;
+
   const supportsExeDirect =
-    !unguardedLookup &&
-    (/\.exe\b/i.test(openFn) || /resolveOpenTarget|openExe|allowedExe|sanitizeOpen/i.test(mainJs));
+    commandsValidatedExe ||
+    (!unguardedLookup &&
+      (/\.exe\b/i.test(openFn) || /resolveOpenTarget|openExe|allowedExe|sanitizeOpen/i.test(mainJs)));
   const supportsHttpsUrl =
-    !unguardedLookup &&
-    (/https?:/i.test(openFn) || /new URL\(/i.test(openFn) || /shell\.openExternal/.test(openFn) && /https/i.test(openFn));
+    commandsValidatedHttps ||
+    (!unguardedLookup &&
+      (/https?:/i.test(openFn) || /new URL\(/i.test(openFn) || (/shell\.openExternal/.test(openFn) && /https/i.test(openFn))));
   const rejectsBadWith400 =
-    !unguardedLookup &&
-    (/statusCode\s*=\s*400|status\s*=\s*400|badRequest|400/.test(openFn) || /javascript:/i.test(openFn));
+    commandsRejectedBad400 ||
+    (!unguardedLookup &&
+      (/statusCode\s*=\s*400|status\s*=\s*400|badRequest|400/.test(openFn) || /javascript:/i.test(openFn)));
 
   if (unguardedLookup) {
     issues.push('sidecar openProgram() directly indexes programs[name][...] without guard (crashes with TypeError/HTTP 500 on notepad.exe, https URLs, and invalid targets)');
