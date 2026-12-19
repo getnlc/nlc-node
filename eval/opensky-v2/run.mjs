@@ -28,6 +28,7 @@ import {
   CANONICAL_DISTRACTOR_TEXT,
   FIXTURE_TITLE_MARKER,
   UNICODE_CANONICAL,
+  diffNewProcessPids,
   inspectWin32WindowsForPids,
   killOnlyPids,
   launchFixtureWindow,
@@ -582,7 +583,8 @@ export function createDaemonSidecarProxy({ live, evalCallPath = '/v1/skydive/eva
 
   function resolveLiveSkydivePid() {
     if (cachedPid > 0) return cachedPid;
-    const pids = snapshotProcessPids(['Skydive']).get('skydive');
+    const snap = snapshotProcessPids(['Skydive']);
+    const pids = snap ? snap.get('skydive') : null;
     if (pids && pids.size > 0) return [...pids][0];
     return 0;
   }
@@ -2163,7 +2165,7 @@ async function runSuiteT5({ mode, skydiveRepo, sidecar, caseMap }) {
 }
 
 async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixture, caseMap }) {
-  const preExistingNotepadPids = snapshotProcessPids(['notepad']).get('notepad') || new Set();
+  const preExistingNotepadSnap = snapshotProcessPids(['notepad']);
   const displayInfo = getPrimaryDisplayInfo();
 
   // Launch Distractor Editor pane + disk distractor file BEFORE running any T6 workflow
@@ -2206,7 +2208,7 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
           if (liveTargetResolved === 'daemon') {
             // Ensure targetFile does not exist beforehand so Save As never prompts for overwrite.
             try { if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile); } catch {}
-            const beforeNp = snapshotProcessPids(['notepad']).get('notepad') || new Set();
+            const beforeNpSnap = snapshotProcessPids(['notepad']);
             try {
               // Launch Notepad directly on WinSta0\Default through the daemon!
               await sidecar.inst.tools.skydive_act({ action: 'open', text: 'notepad.exe' });
@@ -2218,9 +2220,10 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
                 if (/notepad/i.test(frontInfo.frontApp) || /notepad/i.test(frontInfo.frontWindow)) break;
                 await sleep(150);
               }
-              const afterOpen = snapshotProcessPids(['notepad']).get('notepad') || new Set();
-              for (const pid of afterOpen) {
-                if (!preExistingNotepadPids.has(pid) && !beforeNp.has(pid)) evalNotepadPids.add(pid);
+              const afterOpenSnap = snapshotProcessPids(['notepad']);
+              const addedSincePre = new Set(diffNewProcessPids(preExistingNotepadSnap, afterOpenSnap, 'notepad'));
+              for (const pid of diffNewProcessPids(beforeNpSnap, afterOpenSnap, 'notepad')) {
+                if (addedSincePre.has(pid)) evalNotepadPids.add(pid);
               }
               // Open a fresh clean tab (Ctrl+N) so we NEVER touch any pre-existing Notepad tab!
               await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+n', expectedApp: 'notepad' });
@@ -2274,9 +2277,9 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
             const npProc = spawn('notepad.exe', [targetFile], { detached: false, stdio: 'ignore' });
             if (npProc.pid) evalNotepadPids.add(npProc.pid);
             await sleep(1100);
-            const afterOpen = snapshotProcessPids(['notepad']).get('notepad') || new Set();
-            for (const pid of afterOpen) {
-              if (!preExistingNotepadPids.has(pid)) evalNotepadPids.add(pid);
+            const afterOpenSnap = snapshotProcessPids(['notepad']);
+            for (const pid of diffNewProcessPids(preExistingNotepadSnap, afterOpenSnap, 'notepad')) {
+              evalNotepadPids.add(pid);
             }
             // Put exact 90-line + Unicode payload on clipboard and paste + save via Opensky!
             setClipboardText(expectedText);
@@ -2311,9 +2314,9 @@ async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixtu
         } finally {
           killOnlyPids([...evalNotepadPids]);
           await sleep(250);
-          // Double-check no newly spawned Notepad PIDs linger
-          const postKill = snapshotProcessPids(['notepad']).get('notepad') || new Set();
-          const leftovers = [...postKill].filter((p) => !preExistingNotepadPids.has(p));
+          // Double-check no newly spawned Notepad PIDs linger (fail-closed if snapshot fails)
+          const postKillSnap = snapshotProcessPids(['notepad']);
+          const leftovers = diffNewProcessPids(preExistingNotepadSnap, postKillSnap, 'notepad');
           if (leftovers.length) killOnlyPids(leftovers);
         }
       } else {
@@ -2798,7 +2801,7 @@ export async function runEvalV2({
     }
   }
 
-  const preExistingNotepad = snapshotProcessPids(['notepad']).get('notepad') || new Set();
+  const preExistingNotepadSnap = snapshotProcessPids(['notepad']);
   const caseMap = new Map();
   const suiteSummary = {};
 
@@ -2870,8 +2873,8 @@ export async function runEvalV2({
     if (fixture) await fixture.close();
   }
 
-  const postNotepad = snapshotProcessPids(['notepad']).get('notepad') || new Set();
-  const leftoverEvalNotepads = [...postNotepad].filter((p) => !preExistingNotepad.has(p));
+  const postNotepadSnap = snapshotProcessPids(['notepad']);
+  const leftoverEvalNotepads = diffNewProcessPids(preExistingNotepadSnap, postNotepadSnap, 'notepad');
   if (leftoverEvalNotepads.length > 0) killOnlyPids(leftoverEvalNotepads);
 
   const totalPassed = Object.values(suiteSummary).reduce((s, x) => s + x.passed, 0);

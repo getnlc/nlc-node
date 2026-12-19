@@ -611,3 +611,68 @@ test('Daemon mode T2 uses includeControls:false for capture latency and tests re
     fs.rmSync(tmpState, { recursive: true, force: true });
   }
 });
+
+test('Chrome-safety: findBrowserPidsForProfile never selects user Chrome PIDs and failed snapshot kills ZERO PIDs', async () => {
+  const fixtureMod = await import(pathToFileURL(FIXTURE_PATH).href);
+  const fixtureSrc = fs.readFileSync(FIXTURE_PATH, 'utf8');
+
+  // Regression guard: launchFixtureWindow must NEVER diff all chrome/msedge PIDs
+  assert.equal(
+    /snapshotProcessPids\s*\(\s*\[\s*['"](?:msedge|chrome)['"]/.test(fixtureSrc),
+    false,
+    'launchFixtureWindow must NOT call snapshotProcessPids([msedge, chrome])',
+  );
+
+  // (a) User chrome.exe / msedge.exe processes without our exact opensky-v2-fixture-prof-* profile are NEVER eligible
+  const ourProfileDir = 'C:\\Users\\User\\AppData\\Local\\Temp\\opensky-v2-fixture-prof-abc123';
+  const otherFixtureDir = 'C:\\Users\\User\\AppData\\Local\\Temp\\opensky-v2-fixture-prof-other999';
+  const fakeProcesses = [
+    { pid: 1001, name: 'chrome.exe', commandLine: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --profile-directory=Default' },
+    { pid: 1002, name: 'chrome.exe', commandLine: '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="C:\\Users\\User\\AppData\\Local\\Google\\Chrome\\User Data"' },
+    { pid: 1003, name: 'msedge.exe', commandLine: '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --type=renderer' },
+    { pid: 1004, name: 'chrome.exe', commandLine: `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --app=http://127.0.0.1:9999/x --user-data-dir=${otherFixtureDir}` },
+    { pid: 2001, name: 'msedge.exe', commandLine: `"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --app=http://127.0.0.1:9999/x --user-data-dir=${ourProfileDir} --no-first-run` },
+    { pid: 2002, name: 'msedge.exe', commandLine: `"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --type=gpu-process --user-data-dir="${ourProfileDir}"` },
+  ];
+
+  const matched = fixtureMod.findBrowserPidsForProfile(ourProfileDir, {
+    queryProcesses: () => fakeProcesses,
+  });
+  assert.deepEqual(matched.sort((a, b) => a - b), [2001, 2002]);
+  assert.ok(!matched.includes(1001), 'User default Chrome PID must NEVER be selected');
+  assert.ok(!matched.includes(1002), 'User profile Chrome PID must NEVER be selected');
+  assert.ok(!matched.includes(1003), 'User Edge renderer PID must NEVER be selected');
+  assert.ok(!matched.includes(1004), 'Different fixture profile PID must NEVER be selected');
+
+  // Refuses non-fixture directories even if passed accidentally
+  const refusedUserDir = fixtureMod.findBrowserPidsForProfile('C:\\Users\\User\\AppData\\Local\\Google\\Chrome\\User Data', {
+    queryProcesses: () => fakeProcesses,
+  });
+  assert.deepEqual(refusedUserDir, []);
+
+  // (b) Failed/timed-out snapshotProcessPids returns null and diffNewProcessPids fails closed (ZERO PIDs)
+  const warnings = [];
+  const failedSnap = fixtureMod.snapshotProcessPids(['notepad'], {
+    execImpl: () => { throw new Error('ETIMEDOUT'); },
+    warn: (msg) => warnings.push(msg),
+  });
+  assert.equal(failedSnap, null, 'snapshotProcessPids must return null on timeout/error, never an empty Map/Set');
+
+  const okAfterSnap = new Map([['notepad', new Set([5001, 5002])]]);
+  const diffWhenBeforeNull = fixtureMod.diffNewProcessPids(failedSnap, okAfterSnap, 'notepad', {
+    warn: (msg) => warnings.push(msg),
+  });
+  assert.deepEqual(diffWhenBeforeNull, [], 'Null before snapshot MUST kill ZERO PIDs');
+
+  const diffWhenAfterNull = fixtureMod.diffNewProcessPids(okAfterSnap, null, 'notepad', {
+    warn: (msg) => warnings.push(msg),
+  });
+  assert.deepEqual(diffWhenAfterNull, [], 'Null after snapshot MUST kill ZERO PIDs');
+
+  const okBeforeSnap = new Map([['notepad', new Set([5001])]]);
+  const normalDiff = fixtureMod.diffNewProcessPids(okBeforeSnap, okAfterSnap, 'notepad', {
+    warn: (msg) => warnings.push(msg),
+  });
+  assert.deepEqual(normalDiff, [5002], 'Valid before+after snapshots still detect genuinely new PIDs');
+  assert.ok(warnings.length >= 3, 'Fail-closed paths must emit warnings');
+});

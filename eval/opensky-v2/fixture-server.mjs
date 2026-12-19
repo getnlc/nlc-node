@@ -700,23 +700,29 @@ export async function startFixtureServer({ host = '127.0.0.1', port = 0 } = {}) 
 /*  Safe Process & Window Isolation Helpers (NEVER touch user windows)        */
 /* -------------------------------------------------------------------------- */
 
-export function snapshotProcessPids(names = ['notepad', 'msedge', 'Skydive']) {
-  if (process.platform !== 'win32') return new Map();
+export function snapshotProcessPids(names = ['notepad', 'msedge', 'Skydive'], { execImpl = execFileSync, warn = console.warn } = {}) {
+  if (process.platform !== 'win32' && execImpl === execFileSync) {
+    const map = new Map();
+    for (const name of names) map.set(name.toLowerCase(), new Set());
+    return map;
+  }
   const map = new Map();
   for (const name of names) map.set(name.toLowerCase(), new Set());
   try {
-    const filter = names.map((n) => `'${n.replace(/'/g, '')}'`).join(',');
-    const out = execFileSync(
+    const filter = names.map((n) => `'${n.toLowerCase().replace(/'/g, '')}'`).join(',');
+    const psCmd = `$ProgressPreference='SilentlyContinue'; $want=@(${filter}); Get-Process -ErrorAction Stop | Where-Object { $want -contains $_.ProcessName.ToLower() } | ForEach-Object { "$($_.ProcessName.ToLower())|$($_.Id)" }`;
+    const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
+    const out = execImpl(
       'powershell.exe',
       [
         '-NoProfile',
         '-NonInteractive',
-        '-Command',
-        `Get-Process -Name ${filter} -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessName.ToLower())|$($_.Id)" }`,
+        '-EncodedCommand',
+        encoded,
       ],
       { encoding: 'utf8', timeout: 8000, windowsHide: true },
     );
-    for (const line of out.split(/\r?\n/)) {
+    for (const line of String(out || '').split(/\r?\n/)) {
       const [procName, pidStr] = line.trim().split('|');
       const pid = Number(pidStr);
       if (procName && Number.isInteger(pid) && pid > 0) {
@@ -724,10 +730,123 @@ export function snapshotProcessPids(names = ['notepad', 'msedge', 'Skydive']) {
         map.get(procName).add(pid);
       }
     }
-  } catch {
-    /* ignore */
+    return map;
+  } catch (err) {
+    if (typeof warn === 'function') {
+      warn(`[opensky-v2] snapshotProcessPids failed (${err?.message || err}); failing closed (returning null)`);
+    }
+    return null;
   }
-  return map;
+}
+
+/**
+ * Fail-closed PID diff: if either snapshot is null (e.g., PowerShell timed out),
+ * log a warning and return [] (ZERO PIDs) so we NEVER kill pre-existing user processes.
+ */
+export function diffNewProcessPids(beforeSnap, afterSnap, name, { warn = console.warn } = {}) {
+  const key = String(name || '').toLowerCase();
+  if (!(beforeSnap instanceof Map) || !(afterSnap instanceof Map)) {
+    if (typeof warn === 'function') {
+      warn(`[opensky-v2] diffNewProcessPids(${key}): snapshot missing (before=${beforeSnap ? 'ok' : 'null'}, after=${afterSnap ? 'ok' : 'null'}); refusing to kill any PIDs`);
+    }
+    return [];
+  }
+  const before = beforeSnap.get(key);
+  const after = afterSnap.get(key);
+  if (!(before instanceof Set) || !(after instanceof Set)) {
+    if (typeof warn === 'function') {
+      warn(`[opensky-v2] diffNewProcessPids(${key}): process key missing in snapshot; refusing to kill any PIDs`);
+    }
+    return [];
+  }
+  const added = [];
+  for (const pid of after) {
+    if (Number.isInteger(pid) && pid > 0 && !before.has(pid)) added.push(pid);
+  }
+  return added;
+}
+
+const FIXTURE_PROFILE_PREFIX = 'opensky-v2-fixture-prof-';
+
+/**
+ * Return ONLY msedge.exe / chrome.exe PIDs whose Win32_Process CommandLine explicitly
+ * contains `--user-data-dir=` pointing to our exact unique `opensky-v2-fixture-prof-*`
+ * temp directory. NEVER matches user browser processes; fails closed (`[]`) on error.
+ */
+export function findBrowserPidsForProfile(userDataDir, { queryProcesses = null, warn = console.warn } = {}) {
+  const dir = String(userDataDir || '').trim();
+  const base = path.basename(dir);
+  if (!dir || !base.startsWith(FIXTURE_PROFILE_PREFIX)) {
+    return [];
+  }
+  let rows = [];
+  if (typeof queryProcesses === 'function') {
+    try {
+      rows = queryProcesses() || [];
+    } catch (err) {
+      if (typeof warn === 'function') {
+        warn(`[opensky-v2] findBrowserPidsForProfile query failed (${err?.message || err}); returning []`);
+      }
+      return [];
+    }
+  } else {
+    if (process.platform !== 'win32') return [];
+    try {
+      const psCmd = `$ProgressPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction Stop | ForEach-Object { "$($_.ProcessId)|$($_.Name)|$($_.CommandLine)" }`;
+      const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
+      const out = execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-EncodedCommand',
+          encoded,
+        ],
+        { encoding: 'utf8', timeout: 8000, windowsHide: true },
+      );
+      for (const line of String(out || '').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const firstSep = trimmed.indexOf('|');
+        const secondSep = firstSep >= 0 ? trimmed.indexOf('|', firstSep + 1) : -1;
+        if (firstSep < 0 || secondSep < 0) continue;
+        const pid = Number(trimmed.slice(0, firstSep));
+        const name = trimmed.slice(firstSep + 1, secondSep);
+        const commandLine = trimmed.slice(secondSep + 1);
+        if (Number.isInteger(pid) && pid > 0) {
+          rows.push({ pid, name, commandLine });
+        }
+      }
+    } catch (err) {
+      if (typeof warn === 'function') {
+        warn(`[opensky-v2] findBrowserPidsForProfile failed (${err?.message || err}); failing closed (0 PIDs)`);
+      }
+      return [];
+    }
+  }
+
+  const normDir = dir.toLowerCase().replace(/[\\/]+$/, '');
+  const needleUnquoted = `--user-data-dir=${normDir}`;
+  const needleQuoted = `--user-data-dir="${normDir}"`;
+  const matched = new Set();
+  for (const row of rows) {
+    const pid = Number(row?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const procName = String(row?.name || '').toLowerCase();
+    if (procName && procName !== 'chrome.exe' && procName !== 'msedge.exe') continue;
+    const cmd = String(row?.commandLine || '').toLowerCase();
+    if (!cmd.includes(FIXTURE_PROFILE_PREFIX)) continue;
+    const idxUnq = cmd.indexOf(needleUnquoted);
+    const idxQ = cmd.indexOf(needleQuoted);
+    const hasExactUnquoted = idxUnq >= 0 && (() => {
+      const after = cmd[idxUnq + needleUnquoted.length];
+      return after === undefined || after === ' ' || after === '"' || after === '\\' || after === '/';
+    })();
+    if (idxQ >= 0 || hasExactUnquoted) {
+      matched.add(pid);
+    }
+  }
+  return [...matched];
 }
 
 export function killOnlyPids(pids) {
@@ -760,8 +879,7 @@ export function findBrowserBinary() {
 export function launchFixtureWindow(url, { x = 180, y = 140, width = 560, height = 380 } = {}) {
   const browser = findBrowserBinary();
   if (!browser) return null;
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-fixture-prof-'));
-  const beforeEdge = snapshotProcessPids(['msedge', 'chrome']);
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), FIXTURE_PROFILE_PREFIX));
   const child = spawn(
     browser,
     [
@@ -777,21 +895,20 @@ export function launchFixtureWindow(url, { x = 180, y = 140, width = 560, height
     ],
     { detached: false, stdio: 'ignore' },
   );
-  const trackedPids = new Set();
-  if (child.pid) trackedPids.add(child.pid);
+  const spawnedPid = Number.isInteger(child.pid) && child.pid > 0 ? child.pid : 0;
 
   return {
-    pid: child.pid || 0,
+    pid: spawnedPid,
     userDataDir,
     child,
     close() {
-      const afterEdge = snapshotProcessPids(['msedge', 'chrome']);
-      for (const name of ['msedge', 'chrome']) {
-        const before = beforeEdge.get(name) || new Set();
-        const after = afterEdge.get(name) || new Set();
-        for (const pid of after) {
-          if (!before.has(pid)) trackedPids.add(pid);
-        }
+      const trackedPids = new Set();
+      if (spawnedPid > 0) trackedPids.add(spawnedPid);
+      // ONLY terminate browser processes whose CommandLine explicitly references
+      // our unique temp profile (`--user-data-dir=<userDataDir>`). NEVER diff
+      // all chrome.exe / msedge.exe PIDs!
+      for (const pid of findBrowserPidsForProfile(userDataDir)) {
+        trackedPids.add(pid);
       }
       killOnlyPids([...trackedPids]);
       try {
