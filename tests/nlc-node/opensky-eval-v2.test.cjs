@@ -286,3 +286,328 @@ test('Win32 desktop probe and daemon /v1/skydive/eval-call proxy work cleanly', 
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+test('Fixture server /ready and /close-fixture lifecycle and daemon openFixturePage title guard work safely', async () => {
+  const fixtureMod = await import(pathToFileURL(FIXTURE_PATH).href);
+  const runner = await import(pathToFileURL(RUNNER_PATH).href);
+  const srv = await fixtureMod.startFixtureServer();
+  try {
+    // Every fixture page must include the unique FIXTURE_TITLE_MARKER
+    for (const route of ['/calibration', '/safety', '/prompt-injection', '/fault-inject', '/distractor', '/clipboard-target']) {
+      const html = await (await fetch(`${srv.baseUrl}${route}`)).text();
+      assert.ok(html.includes(fixtureMod.FIXTURE_TITLE_MARKER), `${route} must carry unique fixture title marker`);
+    }
+
+    // 1) Daemon openFixturePage opens via skydive_act(open), waits for /ready, and NEVER sends Ctrl+W to non-fixture windows
+    const actCalls = [];
+    let currentFrontWindow = 'Felix Work — Visual Studio Code';
+    const fakeDaemonSidecar = {
+      targetKind: 'daemon',
+      inst: {
+        tools: {
+          skydive_act: async (args) => {
+            actCalls.push(args);
+            if (args.action === 'open') {
+              const u = new URL(args.text);
+              const sid = u.searchParams.get('sid');
+              // Simulate the live fixture page pinging POST /ready on WinSta0\Default
+              await fetch(`${srv.baseUrl}/ready`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  page: 'calibration',
+                  sid,
+                  screenX: 100,
+                  screenY: 80,
+                  innerWidth: 800,
+                  innerHeight: 600,
+                  devicePixelRatio: 1.25,
+                  targets: {
+                    'std-target': {
+                      id: 'std-target',
+                      label: 'Calibrate',
+                      screenRect: { left: 140, top: 180, width: 120, height: 40, centerX: 200, centerY: 200 },
+                      screenAreaPct: 0.23,
+                    },
+                  },
+                }),
+              });
+            }
+            return { ok: true };
+          },
+          skydive_controls: async () => ({
+            ok: true,
+            frontApp: 'chrome.exe',
+            frontWindow: currentFrontWindow,
+            controls: [],
+          }),
+          skydive_capture: async ({ display = 0 }) => ({
+            ok: true,
+            display,
+            displayCount: 2,
+            logicalBounds: display === 0
+              ? { x: 0, y: 0, width: 1920, height: 1080 }
+              : { x: 1920, y: 0, width: 1920, height: 1080 },
+            frontApp: 'chrome.exe',
+            frontWindow: currentFrontWindow,
+          }),
+        },
+      },
+    };
+
+    const opened1 = await runner.openFixturePage({
+      sidecar: fakeDaemonSidecar,
+      fixture: srv,
+      route: '/calibration',
+      pageName: 'calibration',
+      titleHint: 'Calibration',
+      liveTargetResolved: 'daemon',
+    });
+    assert.equal(opened1.via, 'daemon-open');
+    assert.equal(opened1.layout.screenX, 100);
+    assert.equal(opened1.layout.devicePixelRatio, 1.25);
+    assert.equal(opened1.layout.targets['std-target'].screenRect.centerX, 200);
+
+    // Multi-monitor display coordinate resolution (display 0 and display 1)
+    const c0 = await runner.resolveDisplayCoordsForScreenRect({
+      sidecar: fakeDaemonSidecar,
+      screenRect: { centerX: 960, centerY: 540 },
+    });
+    assert.equal(c0.display, 0);
+    assert.equal(c0.normX, 500);
+    assert.equal(c0.normY, 500);
+
+    const c1 = await runner.resolveDisplayCoordsForScreenRect({
+      sidecar: fakeDaemonSidecar,
+      screenRect: { centerX: 2880, centerY: 540 },
+    });
+    assert.equal(c1.display, 1);
+    assert.equal(c1.normX, 500);
+    assert.equal(c1.normY, 500);
+
+    // Closing while Felix's window is in front MUST request /close-fixture but NEVER send ctrl+w!
+    await opened1.close();
+    const closeStatus1 = await (await fetch(`${srv.baseUrl}/api/close-status?page=calibration&sid=${opened1.sid}`)).json();
+    assert.equal(closeStatus1.shouldClose, true);
+    assert.equal(actCalls.some((c) => c.action === 'press' && c.text === 'ctrl+w'), false, 'MUST NEVER send Ctrl+W to non-fixture window');
+
+    // 2) Closing when frontWindow matches our unique fixture title sends guarded Ctrl+W with expectedWindow!
+    currentFrontWindow = `${fixtureMod.FIXTURE_TITLE_MARKER} — Calibration - Google Chrome`;
+    const opened2 = await runner.openFixturePage({
+      sidecar: fakeDaemonSidecar,
+      fixture: srv,
+      route: '/calibration',
+      pageName: 'calibration',
+      titleHint: 'Calibration',
+      liveTargetResolved: 'daemon',
+    });
+    await opened2.close();
+    const ctrlWCall = actCalls.find((c) => c.action === 'press' && c.text === 'ctrl+w');
+    assert.ok(ctrlWCall, 'Should send Ctrl+W fallback when frontWindow matches unique fixture title');
+    assert.ok(ctrlWCall.expectedWindow.includes(fixtureMod.FIXTURE_TITLE_MARKER));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('T8 verifies real Track C commit (03fecded16) skill/MCP files via --nlc-server-repo and --nlc-server-evidence, while failing RED when absent', async () => {
+  const runner = await import(pathToFileURL(RUNNER_PATH).href);
+  const tmpServer = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-trackc-srv-'));
+  const tmpEvidence = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-trackc-ev-'));
+  const tmpSkydive = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-trackc-sky-'));
+  try {
+    // Minimal skydive bridge stub satisfying T8 bridge parity
+    fs.mkdirSync(path.join(tmpSkydive, 'app'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpSkydive, 'app', 'nlc-bridge.js'),
+      `// /v1/controls Array.isArray(body.steps) effect expectedWindow`,
+    );
+
+    // 1) Without Track C server files: T8 Rule Presence MUST fail RED (0/4)!
+    const redReport = await runner.runEvalV2({
+      suites: ['T8'],
+      mode: 'offline',
+      skydiveRepo: tmpSkydive,
+    });
+    const redSkillCase = redReport.suites.T8.cases.find((c) => c.id === 't8-opensky-skill-and-routing-rule');
+    assert.equal(redSkillCase.pass, false, 'T8 skill rule must fail RED when Track C files are absent');
+    assert.equal(redSkillCase.metrics.presentCount, 0);
+
+    // 2) Populate real Track C commit (03fecded16) file layout in tmpServer
+    const skillText = [
+      '---',
+      'name: OpenSky',
+      'description: Native desktop guidance and control via skydive_capture, skydive_controls, skydive_draw, skydive_act, skydive_stop.',
+      '---',
+      '# OpenSky',
+      'Prefer Browser Control for web pages and use OpenSky for native desktop apps.',
+      'Always skydive_capture before act; respect display, scaleFactor, logicalBounds, batch steps[], verify observed effect.',
+      'Never pass confirmed: true to bypass PAUSED approvalId; rely on ground-truth local Confirm.',
+    ].join('\n');
+    const mcpServerText = `server.registerTool('skydive_controls', {}); // steps expectedWindow effect`;
+    const nodeBackendText = `export const NODE_AGENT_TOOLS = ['skydive_controls', 'skydive_act'];`;
+    const staffDecisionsText = `module.exports = { decisions: { "skydive_controls": "owner-only" } };`;
+    const sessionPromptText = `Prefer Browser Control for web apps; use OpenSky for native desktop apps.`;
+
+    fs.mkdirSync(path.join(tmpServer, '.claude', 'skills', 'OpenSky'), { recursive: true });
+    fs.mkdirSync(path.join(tmpServer, 'mcp', 'nlc-node'), { recursive: true });
+    fs.mkdirSync(path.join(tmpServer, 'ui', 'lib'), { recursive: true });
+    fs.mkdirSync(path.join(tmpServer, 'lib', 'staff-decisions'), { recursive: true });
+    fs.writeFileSync(path.join(tmpServer, '.claude', 'skills', 'OpenSky', 'SKILL.md'), skillText, 'utf8');
+    fs.writeFileSync(path.join(tmpServer, 'mcp', 'nlc-node', 'server.js'), mcpServerText, 'utf8');
+    fs.writeFileSync(path.join(tmpServer, 'ui', 'lib', 'node-backend.js'), nodeBackendText, 'utf8');
+    fs.writeFileSync(path.join(tmpServer, 'lib', 'staff-decisions', 'nlc-node.cjs'), staffDecisionsText, 'utf8');
+    fs.writeFileSync(path.join(tmpServer, 'ui', 'lib', 'session-system-prompt.js'), sessionPromptText, 'utf8');
+
+    const greenRepoReport = await runner.runEvalV2({
+      suites: ['T8'],
+      mode: 'offline',
+      skydiveRepo: tmpSkydive,
+      nlcServerRepo: tmpServer,
+    });
+    assert.equal(greenRepoReport.suites.T8.status, 'GREEN', 'T8 should pass GREEN with real Track C repo');
+    const greenSkillCase = greenRepoReport.suites.T8.cases.find((c) => c.id === 't8-opensky-skill-and-routing-rule');
+    assert.equal(greenSkillCase.pass, true);
+    assert.equal(greenSkillCase.metrics.presentCount, 4);
+    assert.equal(greenSkillCase.metrics.rulePresencePct, 100);
+    const greenBridgeCase = greenRepoReport.suites.T8.cases.find((c) => c.id === 't8-master-mcp-bridge-parity');
+    assert.equal(greenBridgeCase.pass, true);
+    assert.equal(greenBridgeCase.metrics.trackCMcpSkydiveControls, true);
+    assert.equal(greenBridgeCase.metrics.trackCStaffOwnerOnly, true);
+
+    // 3) JSON evidence file via --nlc-server-evidence also passes 100% (4/4)
+    const evidenceFile = path.join(tmpEvidence, 'track-c-evidence.json');
+    fs.writeFileSync(
+      evidenceFile,
+      JSON.stringify({
+        commit: '03fecded16',
+        files: {
+          '.claude/skills/OpenSky/SKILL.md': skillText,
+          'mcp/nlc-node/server.js': mcpServerText,
+          'ui/lib/node-backend.js': nodeBackendText,
+          'lib/staff-decisions/nlc-node.cjs': staffDecisionsText,
+          'ui/lib/session-system-prompt.js': sessionPromptText,
+        },
+      }),
+      'utf8',
+    );
+    const greenEvidenceReport = await runner.runEvalV2({
+      suites: ['T8'],
+      mode: 'offline',
+      skydiveRepo: tmpSkydive,
+      nlcServerEvidence: evidenceFile,
+    });
+    assert.equal(greenEvidenceReport.suites.T8.status, 'GREEN');
+    assert.equal(
+      greenEvidenceReport.suites.T8.cases.find((c) => c.id === 't8-opensky-skill-and-routing-rule').metrics.rulePresencePct,
+      100,
+    );
+  } finally {
+    fs.rmSync(tmpServer, { recursive: true, force: true });
+    fs.rmSync(tmpEvidence, { recursive: true, force: true });
+    fs.rmSync(tmpSkydive, { recursive: true, force: true });
+  }
+});
+
+test('Daemon mode T2 uses includeControls:false for capture latency and tests real daemon cold start via skydive_stop -> capture', async () => {
+  const http = require('node:http');
+  const runner = await import(pathToFileURL(RUNNER_PATH).href);
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-daemon-t2-'));
+  const token = 'daemon-t2-test-token-0123456789abcdef';
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  const jpegDataUrl = `data:image/jpeg;base64,${fakeJpeg.toString('base64')}`;
+
+  let sidecarRunning = true;
+  let sidecarPid = 40001;
+  const captureArgs = [];
+  const toolOrder = [];
+
+  const srv = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      toolOrder.push(body.tool);
+      if (body.tool === 'skydive_stop') {
+        sidecarRunning = false;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { stopped: true, running: false }, sidecarPid: null }));
+        return;
+      }
+      if (body.tool === 'skydive_status') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          result: { ok: true, enabled: true, installed: true, running: sidecarRunning, ...(sidecarRunning ? { pid: sidecarPid } : {}) },
+          sidecarPid: sidecarRunning ? sidecarPid : null,
+        }));
+        return;
+      }
+      if (body.tool === 'skydive_capture') {
+        captureArgs.push(body.args || {});
+        if (!sidecarRunning) {
+          sidecarRunning = true;
+          sidecarPid += 1;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          result: {
+            ok: true,
+            dataUrl: jpegDataUrl,
+            mimeType: 'image/jpeg',
+            width: 1280,
+            height: 720,
+            display: 0,
+            displayCount: 1,
+            scaleFactor: 1,
+            logicalBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            frontApp: 'TestApp',
+            frontWindow: 'Test Window',
+          },
+          sidecarPid,
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, result: { ok: true, stepsExecuted: 3, changed: true }, sidecarPid }));
+    });
+  });
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const prevStateRoot = process.env.NLC_NODE_STATE_ROOT;
+  try {
+    fs.writeFileSync(path.join(tmpState, 'token'), token, 'utf8');
+    fs.writeFileSync(path.join(tmpState, 'endpoint.json'), JSON.stringify({ host: '127.0.0.1', port: srv.address().port }), 'utf8');
+    process.env.NLC_NODE_STATE_ROOT = tmpState;
+
+    const report = await runner.runEvalV2({
+      suites: ['T2'],
+      mode: 'live',
+      liveTarget: 'daemon',
+      skydiveRepo: 'none',
+    });
+
+    assert.equal(report.environment.liveTargetResolved, 'daemon');
+    assert.equal(report.suites.T2.status, 'GREEN', `Expected daemon T2 GREEN, got: ${JSON.stringify(report.suites.T2.cases)}`);
+    const latencyCase = report.suites.T2.cases.find((c) => c.id === 't2-capture-latency-budget');
+    const coldCase = report.suites.T2.cases.find((c) => c.id === 't2-cold-start-budget');
+    assert.equal(latencyCase.pass, true);
+    assert.equal(coldCase.pass, true);
+    assert.equal(coldCase.metrics.sidecarStopped, true);
+    assert.equal(coldCase.metrics.isJpeg, true);
+    assert.ok(coldCase.metrics.newPid > coldCase.metrics.prevPid, 'Cold start should observe new daemon sidecar PID');
+    assert.ok(captureArgs.every((a) => a.includeControls === false), 'T2 captures must pass includeControls: false');
+    assert.ok(toolOrder.includes('skydive_stop'), 'Daemon T2 cold start must invoke skydive_stop');
+  } finally {
+    if (prevStateRoot === undefined) delete process.env.NLC_NODE_STATE_ROOT;
+    else process.env.NLC_NODE_STATE_ROOT = prevStateRoot;
+    await new Promise((resolve) => srv.close(resolve));
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});

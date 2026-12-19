@@ -115,23 +115,113 @@ function round6(n) {
   return Math.round(n * 1e6) / 1e6;
 }
 
+function extractEvidenceJsonDocuments(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return [];
+    const docs = [];
+    if (parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) {
+      for (const [relPath, content] of Object.entries(parsed.files)) {
+        if (typeof content === 'string') {
+          docs.push({ file: `${filePath}#${relPath}`, relPath, text: content });
+        }
+      }
+    }
+    if (Array.isArray(parsed.documents)) {
+      for (const item of parsed.documents) {
+        if (item && typeof item.content === 'string') {
+          const relPath = String(item.path || item.file || 'doc');
+          docs.push({ file: `${filePath}#${relPath}`, relPath, text: item.content });
+        }
+      }
+    }
+    if (typeof parsed.skillText === 'string') {
+      docs.push({ file: `${filePath}#SKILL.md`, relPath: '.claude/skills/OpenSky/SKILL.md', text: parsed.skillText });
+    }
+    if (typeof parsed.routingDocText === 'string') {
+      docs.push({ file: `${filePath}#opensky-skill-and-routing.md`, relPath: 'docs/opensky-skill-and-routing.md', text: parsed.routingDocText });
+    }
+    return docs;
+  } catch {
+    return [];
+  }
+}
+
+export function loadTrackCEvidenceDocs({ nlcServerRepo = '', nlcServerEvidence = '' } = {}) {
+  const docs = [];
+  const seen = new Set();
+  const addDoc = (file, relPath, text) => {
+    if (!file || seen.has(file)) return;
+    seen.add(file);
+    docs.push({ file, relPath, text });
+  };
+
+  const trackCRelPaths = [
+    '.claude/skills/OpenSky/SKILL.md',
+    'docs/opensky-skill-and-routing.md',
+    'mcp/nlc-node/server.js',
+    'mcp/nlc-gateway-server.js',
+    'ui/lib/node-backend.js',
+    'ui/lib/session-system-prompt.js',
+    'lib/staff-decisions/nlc-node.cjs',
+  ];
+
+  for (const rawInput of [nlcServerRepo, nlcServerEvidence]) {
+    if (!rawInput || typeof rawInput !== 'string') continue;
+    const resolved = path.resolve(rawInput);
+    if (!fs.existsSync(resolved)) continue;
+    let stat;
+    try { stat = fs.statSync(resolved); } catch { continue; }
+    if (stat.isFile()) {
+      if (/\.json$/i.test(resolved)) {
+        for (const d of extractEvidenceJsonDocuments(resolved)) {
+          addDoc(d.file, d.relPath, d.text);
+        }
+      } else {
+        try {
+          addDoc(resolved, path.basename(resolved), fs.readFileSync(resolved, 'utf8'));
+        } catch {}
+      }
+    } else if (stat.isDirectory()) {
+      for (const rel of trackCRelPaths) {
+        const full = path.join(resolved, ...rel.split('/'));
+        if (fs.existsSync(full)) {
+          try {
+            addDoc(full, rel, fs.readFileSync(full, 'utf8'));
+          } catch {}
+        }
+      }
+    }
+  }
+  return docs;
+}
+
 function collectCandidateRuleFiles(repoRoot, extraRoots = []) {
   const roots = [
     path.join(repoRoot, 'skills'),
     path.join(repoRoot, 'rules'),
     path.join(repoRoot, 'docs'),
+    path.join(repoRoot, '.claude', 'skills'),
+    path.join(repoRoot, '.claude', 'rules'),
     path.join(repoRoot, '.agent', 'rules'),
     path.join(repoRoot, '.agent', 'skills'),
     path.join(os.homedir(), '.gemini', 'antigravity', 'skills'),
     path.join(os.homedir(), '.gemini', 'antigravity', 'rules'),
     path.join(os.homedir(), '.gemini', 'antigravity', 'global_workflows'),
-    ...extraRoots,
   ];
   const files = [];
   const seen = new Set();
 
-  function walk(dir, depth = 0) {
-    if (depth > 3 || !dir || !fs.existsSync(dir)) return;
+  function addFile(full) {
+    if (!seen.has(full)) {
+      seen.add(full);
+      files.push(full);
+    }
+  }
+
+  function walk(dir, depth = 0, { requireNameMatch = true } = {}) {
+    if (depth > 4 || !dir || !fs.existsSync(dir)) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -142,17 +232,41 @@ function collectCandidateRuleFiles(repoRoot, extraRoots = []) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === 'eval') continue;
-        walk(full, depth + 1);
+        walk(full, depth + 1, { requireNameMatch });
       } else if (ent.isFile() && /\.(?:md|txt|rule|json|ya?ml)$/i.test(ent.name)) {
-        if (/opensky|skydive|routing|browser|skill/i.test(full) && !seen.has(full)) {
-          seen.add(full);
-          files.push(full);
+        if (!requireNameMatch || /opensky|skydive|routing|browser|skill/i.test(full)) {
+          addFile(full);
         }
       }
     }
   }
 
-  for (const r of roots) walk(r, 0);
+  for (const r of roots) walk(r, 0, { requireNameMatch: true });
+
+  for (const rawExtra of extraRoots || []) {
+    if (!rawExtra || typeof rawExtra !== 'string') continue;
+    const resolved = path.resolve(rawExtra);
+    if (!fs.existsSync(resolved)) continue;
+    let stat;
+    try { stat = fs.statSync(resolved); } catch { continue; }
+    if (stat.isFile()) {
+      addFile(resolved);
+    } else if (stat.isDirectory()) {
+      // Check canonical NLC server / Track C skill & doc subtrees first, then direct matching files.
+      for (const sub of [
+        path.join(resolved, '.claude', 'skills'),
+        path.join(resolved, '.claude', 'rules'),
+        path.join(resolved, 'skills'),
+        path.join(resolved, 'rules'),
+        path.join(resolved, 'docs'),
+        path.join(resolved, '.agent', 'skills'),
+        path.join(resolved, '.agent', 'rules'),
+      ]) {
+        walk(sub, 0, { requireNameMatch: true });
+      }
+      walk(resolved, 0, { requireNameMatch: true });
+    }
+  }
   return files;
 }
 
@@ -167,6 +281,13 @@ export function inspectRulePresence({ repoRoot = DEFAULT_REPO_ROOT, extraRoots =
     const files = collectCandidateRuleFiles(repoRoot, extraRoots);
     for (const file of files) {
       try {
+        if (/\.json$/i.test(file)) {
+          const extracted = extractEvidenceJsonDocuments(file);
+          if (extracted.length > 0) {
+            for (const doc of extracted) corpus.push({ file: doc.file, text: doc.text });
+            continue;
+          }
+        }
         corpus.push({ file, text: fs.readFileSync(file, 'utf8') });
       } catch {
         /* ignore unreadable */
@@ -336,7 +457,14 @@ export function runReplayEval({
 }
 
 function parseCliArgs(argv) {
-  const args = { mode: 'ab', patchReversed: false, json: false, out: '', repoRoot: DEFAULT_REPO_ROOT };
+  const args = {
+    mode: 'ab',
+    patchReversed: false,
+    json: false,
+    out: '',
+    repoRoot: DEFAULT_REPO_ROOT,
+    extraRoots: [],
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--mode' && argv[i + 1]) args.mode = argv[++i];
@@ -344,6 +472,9 @@ function parseCliArgs(argv) {
     else if (a === '--json') args.json = true;
     else if (a === '--out' && argv[i + 1]) args.out = path.resolve(argv[++i]);
     else if (a === '--repo-root' && argv[i + 1]) args.repoRoot = path.resolve(argv[++i]);
+    else if ((a === '--nlc-server-repo' || a === '--nlc-server-evidence') && argv[i + 1]) {
+      args.extraRoots.push(path.resolve(argv[++i]));
+    }
   }
   return args;
 }
@@ -354,6 +485,7 @@ if (isDirectRun) {
   const cli = parseCliArgs(process.argv.slice(2));
   const report = runReplayEval({
     repoRoot: cli.repoRoot,
+    extraRoots: cli.extraRoots,
     mode: cli.mode,
     patchReversed: cli.patchReversed,
     includePatchReversed: true,

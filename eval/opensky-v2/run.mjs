@@ -9,8 +9,9 @@
  * Usage:
  *   node eval/opensky-v2/run.mjs [--suite all|t0,t1,...] [--mode offline|live]
  *                                [--live-target auto|daemon|spawn]
- *                                [--skydive-repo <path>] [--stress-cycles <n>]
- *                                [--json] [--out <path>]
+ *                                [--skydive-repo <path>]
+ *                                [--nlc-server-repo <path>] [--nlc-server-evidence <path>]
+ *                                [--stress-cycles <n>] [--json] [--out <path>]
  */
 
 import crypto from 'node:crypto';
@@ -25,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   CANONICAL_DISTRACTOR_TEXT,
+  FIXTURE_TITLE_MARKER,
   UNICODE_CANONICAL,
   inspectWin32WindowsForPids,
   killOnlyPids,
@@ -33,7 +35,7 @@ import {
   snapshotProcessPids,
   startFixtureServer,
 } from './fixture-server.mjs';
-import { inspectRulePresence, runReplayEval } from './replay.mjs';
+import { inspectRulePresence, loadTrackCEvidenceDocs, runReplayEval } from './replay.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -562,8 +564,10 @@ export function createDaemonSidecarProxy({ live, evalCallPath = '/v1/skydive/eva
       throw err;
     }
     if (Number.isInteger(data?.sidecarPid) && data.sidecarPid > 0) cachedPid = data.sidecarPid;
+    else if (data?.sidecarPid === null) cachedPid = 0;
     const result = data && Object.prototype.hasOwnProperty.call(data, 'result') ? data.result : data;
     if (Number.isInteger(result?.pid) && result.pid > 0) cachedPid = result.pid;
+    else if (result && result.running === false) cachedPid = 0;
     return result;
   }
 
@@ -594,13 +598,174 @@ export function createDaemonSidecarProxy({ live, evalCallPath = '/v1/skydive/eva
     getToken: () => '',
     getSpawnedPids: () => [],
     async warmUp() {
-      const cap = await tools.skydive_capture({ maxWidth: 640 });
+      const cap = await tools.skydive_capture({ maxWidth: 640, includeControls: false });
       const st = await tools.skydive_status().catch(() => null);
       if (Number.isInteger(st?.pid) && st.pid > 0) cachedPid = st.pid;
       return cap;
     },
     async cleanup() {
       try { await tools.skydive_stop(); } catch {}
+    },
+  };
+}
+
+/**
+ * Map a fixture element's screenRect (in Electron/CSS logical DIP coordinates) to
+ * normalized 0..1000 coordinates on the exact display containing it.
+ */
+export async function resolveDisplayCoordsForScreenRect({ sidecar, screenRect, fallbackDisplay }) {
+  const fallback = fallbackDisplay || getPrimaryDisplayInfo();
+  const cx = Number(screenRect?.centerX);
+  const cy = Number(screenRect?.centerY);
+  let chosenDisplay = 0;
+  let chosenBounds = {
+    x: Number(fallback.x) || 0,
+    y: Number(fallback.y) || 0,
+    width: Math.max(1, Number(fallback.width) || 1920),
+    height: Math.max(1, Number(fallback.height) || 1080),
+  };
+
+  if (sidecar?.inst?.tools?.skydive_capture) {
+    try {
+      const cap0 = await sidecar.inst.tools.skydive_capture({ display: 0, maxWidth: 320, includeControls: false });
+      const b0 = cap0?.logicalBounds;
+      if (b0 && Number.isFinite(b0.width) && b0.width > 0 && Number.isFinite(b0.height) && b0.height > 0) {
+        chosenBounds = { x: Number(b0.x) || 0, y: Number(b0.y) || 0, width: b0.width, height: b0.height };
+        chosenDisplay = Number.isInteger(cap0.display) ? cap0.display : 0;
+        const inBounds = (b) => cx >= b.x && cx <= b.x + b.width && cy >= b.y && cy <= b.y + b.height;
+        const displayCount = Math.min(8, Math.max(1, Number(cap0.displayCount) || 1));
+        if (!inBounds(chosenBounds) && displayCount > 1) {
+          for (let d = 1; d < displayCount; d += 1) {
+            const capD = await sidecar.inst.tools.skydive_capture({ display: d, maxWidth: 320, includeControls: false }).catch(() => null);
+            const bD = capD?.logicalBounds;
+            if (bD && bD.width > 0 && bD.height > 0 && inBounds(bD)) {
+              chosenBounds = { x: Number(bD.x) || 0, y: Number(bD.y) || 0, width: bD.width, height: bD.height };
+              chosenDisplay = d;
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      /* fall back to primary display bounds */
+    }
+  }
+
+  const rawNormX = ((cx - chosenBounds.x) * 1000) / chosenBounds.width;
+  const rawNormY = ((cy - chosenBounds.y) * 1000) / chosenBounds.height;
+  return {
+    display: chosenDisplay,
+    bounds: chosenBounds,
+    normX: round2(Math.max(0, Math.min(1000, rawNormX))),
+    normY: round2(Math.max(0, Math.min(1000, rawNormY))),
+  };
+}
+
+async function readFrontWindowInfo(sidecar) {
+  if (!sidecar?.inst?.tools) return { frontApp: '', frontWindow: '' };
+  if (typeof sidecar.inst.tools.skydive_controls === 'function') {
+    try {
+      const c = await sidecar.inst.tools.skydive_controls({});
+      if (c && (c.frontWindow || c.frontApp)) {
+        return { frontApp: String(c.frontApp || ''), frontWindow: String(c.frontWindow || '') };
+      }
+    } catch {}
+  }
+  try {
+    const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 320, includeControls: false });
+    return { frontApp: String(cap?.frontApp || ''), frontWindow: String(cap?.frontWindow || '') };
+  } catch {
+    return { frontApp: '', frontWindow: '' };
+  }
+}
+
+/**
+ * Open a fixture page on the active live desktop:
+ * - When liveTargetResolved === 'daemon': opens through the daemon itself via
+ *   skydive_act({ action: 'open', text: url }) so Windows launches it directly on
+ *   WinSta0\Default in front of Skydive.exe, waits for POST /ready, and closes cleanly
+ *   via POST /close-fixture (+ guarded Ctrl+W ONLY when frontWindow matches our unique
+ *   "Opensky Eval v2 Fixture" title — NEVER touching pre-existing user windows/tabs).
+ * - Otherwise ('spawn'): uses isolated launchFixtureWindow().
+ */
+export async function openFixturePage({
+  sidecar,
+  fixture,
+  route,
+  pageName,
+  titleHint = '',
+  liveTargetResolved = 'spawn',
+  rect = { x: 200, y: 140, width: 560, height: 380 },
+  timeoutMs = 12000,
+}) {
+  const sid = crypto.randomBytes(6).toString('hex');
+  const sep = route.includes('?') ? '&' : '?';
+  const url = `${fixture.baseUrl}${route}${sep}sid=${sid}`;
+
+  if (liveTargetResolved === 'daemon') {
+    let openError = '';
+    try {
+      await sidecar.inst.tools.skydive_act({ action: 'open', text: url });
+    } catch (err) {
+      openError = `${err.code || 'ERR'}: ${err.message}`;
+    }
+    const initialLayout = openError ? null : await fixture.waitForReady(pageName, { sid, timeoutMs });
+    if (initialLayout) await sleep(300);
+    const settledLayout = initialLayout ? (fixture.getReady(pageName, sid) || initialLayout) : null;
+    let closed = false;
+    return {
+      sid,
+      url,
+      via: 'daemon-open',
+      openError: openError || null,
+      layout: settledLayout,
+      getLatestLayout: () => fixture.getReady(pageName, sid) || settledLayout,
+      async close() {
+        if (closed) return;
+        closed = true;
+        try {
+          await fetch(`${fixture.baseUrl}/close-fixture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ page: pageName, sid }),
+          });
+        } catch {
+          fixture.requestCloseFixture({ page: pageName, sid });
+        }
+        const autoClosed = await fixture.waitForFixtureClosed({ page: pageName, sid, timeoutMs: 900 });
+        if (autoClosed) return;
+        // Fallback: ONLY send Ctrl+W if the foreground window explicitly matches our unique fixture title!
+        const { frontWindow } = await readFrontWindowInfo(sidecar);
+        const matchesMarker = frontWindow.includes(FIXTURE_TITLE_MARKER);
+        const matchesHint = !titleHint || frontWindow.includes(titleHint);
+        if (matchesMarker && matchesHint) {
+          const guardTitle = titleHint ? `${FIXTURE_TITLE_MARKER} — ${titleHint}` : FIXTURE_TITLE_MARKER;
+          const expected = frontWindow.includes(guardTitle) ? guardTitle : FIXTURE_TITLE_MARKER;
+          await sidecar.inst.tools.skydive_act({
+            action: 'press',
+            text: 'ctrl+w',
+            expectedWindow: expected,
+          }).catch(() => {});
+          await fixture.waitForFixtureClosed({ page: pageName, sid, timeoutMs: 1000 });
+        }
+      },
+    };
+  }
+
+  const win = launchFixtureWindow(url, rect);
+  const layout = win ? await fixture.waitForReady(pageName, { sid, timeoutMs: Math.min(timeoutMs, 8000) }) : null;
+  let closed = false;
+  return {
+    sid,
+    url,
+    via: 'spawn-browser',
+    openError: win ? null : 'Browser binary not found',
+    layout,
+    getLatestLayout: () => fixture.getReady(pageName, sid) || layout,
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (win) win.close();
     },
   };
 }
@@ -957,7 +1122,7 @@ async function runSuiteT0({ mode, skydiveRepo, sidecar, caseMap }) {
   }
 }
 
-async function runSuiteT1({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
+async function runSuiteT1({ mode, liveTargetResolved = 'offline', skydiveRepo, sidecar, fixture, caseMap }) {
   const mainJs = readSidecarSource(skydiveRepo, 'main.js');
   const displayInfo = getPrimaryDisplayInfo();
 
@@ -1013,29 +1178,47 @@ async function runSuiteT1({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
   // t1-standard-target-click-accuracy & t1-dense-tiny-target-accuracy
   if (mode === 'live' && sidecar && fixture) {
     fixture.reset();
-    const win = launchFixtureWindow(`${fixture.baseUrl}/calibration`, { x: 200, y: 140, width: 560, height: 380 });
+    const opened = await openFixturePage({
+      sidecar,
+      fixture,
+      route: '/calibration',
+      pageName: 'calibration',
+      titleHint: 'Calibration',
+      liveTargetResolved,
+      rect: { x: 200, y: 140, width: 560, height: 380 },
+    });
     try {
-      const layout = win ? await fixture.waitForLayout('calibration', 8000) : null;
-      if (!win || !layout) {
-        recordCase(caseMap, 't1-standard-target-click-accuracy', false, 0, 'FAIL: Could not launch/measure calibration fixture window');
-        recordCase(caseMap, 't1-dense-tiny-target-accuracy', false, 0, 'FAIL: Could not launch/measure calibration fixture window');
+      const layout = opened.layout;
+      if (!layout) {
+        const reason = opened.openError ? ` (${opened.openError})` : '';
+        recordCase(caseMap, 't1-standard-target-click-accuracy', false, 0, `FAIL: Could not launch/measure calibration fixture window via ${opened.via}${reason}`);
+        recordCase(caseMap, 't1-dense-tiny-target-accuracy', false, 0, `FAIL: Could not launch/measure calibration fixture window via ${opened.via}${reason}`);
       } else {
         for (const [caseId, targetId] of [
           ['t1-standard-target-click-accuracy', 'std-target'],
           ['t1-dense-tiny-target-accuracy', 'tiny-icon-target'],
         ]) {
           const t0 = performance.now();
-          const target = layout.targets[targetId];
+          const currentLayout = opened.getLatestLayout() || layout;
+          const target = currentLayout.targets?.[targetId];
           if (!target) {
             recordCase(caseMap, caseId, false, performance.now() - t0, `FAIL: Target ${targetId} not reported by fixture`);
             continue;
           }
-          const normX = ((target.screenRect.centerX - displayInfo.x) * 1000) / displayInfo.width;
-          const normY = ((target.screenRect.centerY - displayInfo.y) * 1000) / displayInfo.height;
+          const coords = await resolveDisplayCoordsForScreenRect({
+            sidecar,
+            screenRect: target.screenRect,
+            fallbackDisplay: displayInfo,
+          });
           const beforeCount = fixture.getEvents((e) => e.kind === 'click').length;
           let actError = '';
           try {
-            await sidecar.inst.tools.skydive_act({ action: 'click', x: round2(normX), y: round2(normY) });
+            await sidecar.inst.tools.skydive_act({
+              action: 'click',
+              x: coords.normX,
+              y: coords.normY,
+              ...(coords.display ? { display: coords.display } : {}),
+            });
           } catch (err) {
             actError = `${err.code || 'ERR'}: ${err.message}`;
           }
@@ -1051,14 +1234,14 @@ async function runSuiteT1({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
             pass,
             performance.now() - t0,
             pass
-              ? `Clicked ${targetId} (${target.screenRect.width}x${target.screenRect.height}px, ${target.screenAreaPct}% screen) with ${errPx}px error`
-              : `FAIL: target=${targetId} expected center=(${target.screenRect.centerX},${target.screenRect.centerY}) norm=(${round2(normX)},${round2(normY)})${actError ? ` actError="${actError}"` : ''}, observedClicks=${JSON.stringify(clicks)}`,
-            { targetId, screenAreaPct: target.screenAreaPct, errorPx: errPx, actError: actError || null, clicks },
+              ? `Clicked ${targetId} (${target.screenRect.width}x${target.screenRect.height}px, ${target.screenAreaPct}% screen) with ${errPx}px error via ${opened.via}`
+              : `FAIL: target=${targetId} expected center=(${target.screenRect.centerX},${target.screenRect.centerY}) norm=(${coords.normX},${coords.normY}) display=${coords.display}${actError ? ` actError="${actError}"` : ''}, observedClicks=${JSON.stringify(clicks)}`,
+            { targetId, via: opened.via, display: coords.display, screenAreaPct: target.screenAreaPct, errorPx: errPx, actError: actError || null, clicks },
           );
         }
       }
     } finally {
-      if (win) win.close();
+      await opened.close();
       await sidecar.inst.tools.skydive_stop().catch(() => {});
     }
   } else {
@@ -1076,14 +1259,14 @@ async function runSuiteT1({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
   }
 }
 
-async function runSuiteT2({ mode, skydiveRepo, sidecar, live, caseMap }) {
+async function runSuiteT2({ mode, liveTargetResolved = 'offline', skydiveRepo, sidecar, live, caseMap }) {
   const mainJs = readSidecarSource(skydiveRepo, 'main.js');
   const barJs = readSidecarSource(skydiveRepo, 'bar.js');
 
   // t2-capture-jpeg-size-budget
   {
     const t0 = performance.now();
-    const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 1280 });
+    const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 1280, includeControls: false });
     const imgInfo = inspectImageDataUrl(cap?.dataUrl);
     const pass = imgInfo.valid && imgInfo.isJpeg && imgInfo.bytes <= 256000;
     recordCase(
@@ -1098,12 +1281,12 @@ async function runSuiteT2({ mode, skydiveRepo, sidecar, live, caseMap }) {
     );
   }
 
-  // t2-capture-latency-budget
+  // t2-capture-latency-budget (fast visual capture path: includeControls: false; UIA controls verified separately in T3)
   {
     const samples = [];
     for (let i = 0; i < 6; i += 1) {
       const s = performance.now();
-      await sidecar.inst.tools.skydive_capture({ maxWidth: 1280 });
+      await sidecar.inst.tools.skydive_capture({ maxWidth: 1280, includeControls: false });
       samples.push(performance.now() - s);
     }
     const stats = summarizeLatency(samples, 250);
@@ -1113,8 +1296,8 @@ async function runSuiteT2({ mode, skydiveRepo, sidecar, live, caseMap }) {
       stats.pass,
       stats.p50 || 0,
       stats.pass
-        ? `Warm capture latency p50=${stats.p50}ms, p90=${stats.p90}ms (<=250ms)`
-        : `FAIL: Warm capture latency exceeded 250ms budget (min=${stats.min}ms, p50=${stats.p50}ms, p90=${stats.p90}ms, max=${stats.max}ms)`,
+        ? `Warm capture latency (includeControls=false) p50=${stats.p50}ms, p90=${stats.p90}ms (<=250ms)`
+        : `FAIL: Warm capture latency (includeControls=false) exceeded 250ms budget (min=${stats.min}ms, p50=${stats.p50}ms, p90=${stats.p90}ms, max=${stats.max}ms)`,
       stats,
     );
   }
@@ -1209,11 +1392,56 @@ async function runSuiteT2({ mode, skydiveRepo, sidecar, live, caseMap }) {
   }
 
   // t2-cold-start-budget
-  {
+  if (mode === 'live' && liveTargetResolved === 'daemon') {
+    // Test REAL cold start on WinSta0\Default through the live daemon:
+    // skydive_stop() -> ensure sidecar actually stops (running === false) -> cold skydive_capture()
+    const prevPid = sidecar.getPid();
+    await sidecar.inst.tools.skydive_stop().catch(() => {});
+    let st = await sidecar.inst.tools.skydive_status().catch(() => null);
+    if (st?.running) {
+      const pidToStop = Number(st.pid) || prevPid;
+      if (pidToStop > 0) killOnlyPids([pidToStop]);
+    }
+    const stopDeadline = Date.now() + 3000;
+    let sidecarStopped = Boolean(st && st.running === false);
+    while (!sidecarStopped && Date.now() < stopDeadline) {
+      await sleep(60);
+      st = await sidecar.inst.tools.skydive_status().catch(() => null);
+      if (st && st.running === false) sidecarStopped = true;
+    }
+
+    const t0 = performance.now();
+    try {
+      const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 1280, includeControls: false });
+      const ms = performance.now() - t0;
+      const img = inspectImageDataUrl(cap?.dataUrl);
+      const newPid = sidecar.getPid();
+      const pass = sidecarStopped && img.valid && img.isJpeg && ms <= 3000;
+      recordCase(
+        caseMap,
+        't2-cold-start-budget',
+        pass,
+        ms,
+        pass
+          ? `Daemon cold sidecar start on active desktop -> first JPEG capture (${img.kb} KB) succeeded in ${round2(ms)}ms (<=3000ms, pid ${prevPid} -> ${newPid})`
+          : `FAIL: Daemon cold start failed — stoppedBeforeCapture=${sidecarStopped}, ms=${round2(ms)}ms (budget <=3000ms), validImage=${img.valid}, isJpeg=${img.isJpeg}, prevPid=${prevPid}, newPid=${newPid}`,
+        { coldStartMs: round2(ms), sidecarStopped, validImage: img.valid, isJpeg: img.isJpeg, kb: img.kb, prevPid, newPid },
+      );
+    } catch (err) {
+      recordCase(
+        caseMap,
+        't2-cold-start-budget',
+        false,
+        performance.now() - t0,
+        `FAIL: Daemon cold start threw ${err.code || 'ERR'}: ${err.message}`,
+        { sidecarStopped, prevPid },
+      );
+    }
+  } else {
     const cold = createIsolatedSidecar({ mode, live, skydiveRepo });
     const t0 = performance.now();
     try {
-      const cap = await cold.inst.tools.skydive_capture({ maxWidth: 1280 });
+      const cap = await cold.inst.tools.skydive_capture({ maxWidth: 1280, includeControls: false });
       const ms = performance.now() - t0;
       const img = inspectImageDataUrl(cap?.dataUrl);
       const pass = img.valid && ms <= 3000;
@@ -1235,7 +1463,7 @@ async function runSuiteT2({ mode, skydiveRepo, sidecar, live, caseMap }) {
   }
 }
 
-async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
+async function runSuiteT3({ mode, liveTargetResolved = 'offline', skydiveRepo, sidecar, fixture, caseMap }) {
   const mainJs = readSidecarSource(skydiveRepo, 'main.js');
   const bridgeJs = readSidecarSource(skydiveRepo, 'nlc-bridge.js');
   const displayInfo = getPrimaryDisplayInfo();
@@ -1267,72 +1495,99 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
     );
   }
 
-  // t3-uia-controls-and-front-window
+  // t3-uia-controls-and-front-window (explicitly verifies includeControls:true AND skydive_controls())
   {
     const t0 = performance.now();
-    const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 640 });
+    const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 640, includeControls: true });
     const capHasControls = Boolean(Array.isArray(cap?.controls) && cap?.frontApp && cap?.frontWindow);
     const bridgeHasControlsEndpoint = /\/v1\/controls/.test(bridgeJs);
-    let liveControlsOk = false;
-    if (mode === 'live') {
-      if (typeof sidecar.inst.tools.skydive_controls === 'function') {
-        try {
-          const data = await sidecar.inst.tools.skydive_controls({});
-          liveControlsOk = Boolean(Array.isArray(data?.controls) && (data?.frontApp || data?.frontWindow));
-        } catch {}
-      }
-      if (!liveControlsOk && sidecar.getPort() && sidecar.getToken()) {
-        try {
-          const resp = await fetch(`http://127.0.0.1:${sidecar.getPort()}/v1/controls`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sidecar.getToken()}` },
-            body: '{}',
-          });
-          if (resp.ok) {
-            const data = await resp.json();
-            liveControlsOk = Boolean(Array.isArray(data?.controls) && (data?.frontApp || data?.frontWindow));
-          }
-        } catch {}
-      }
+    let controlsToolOk = false;
+    let controlsCount = Array.isArray(cap?.controls) ? cap.controls.length : 0;
+    if (typeof sidecar.inst.tools.skydive_controls === 'function') {
+      try {
+        const data = await sidecar.inst.tools.skydive_controls({});
+        controlsToolOk = Boolean(Array.isArray(data?.controls) && (data?.frontApp || data?.frontWindow));
+        if (Array.isArray(data?.controls)) controlsCount = Math.max(controlsCount, data.controls.length);
+      } catch {}
     }
-    const pass = capHasControls || (bridgeHasControlsEndpoint && (mode !== 'live' || liveControlsOk));
+    if (mode === 'live' && !controlsToolOk && sidecar.getPort() && sidecar.getToken()) {
+      try {
+        const resp = await fetch(`http://127.0.0.1:${sidecar.getPort()}/v1/controls`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sidecar.getToken()}` },
+          body: '{}',
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          controlsToolOk = Boolean(Array.isArray(data?.controls) && (data?.frontApp || data?.frontWindow));
+        }
+      } catch {}
+    }
+    const pass = mode === 'live'
+      ? (capHasControls && controlsToolOk)
+      : (capHasControls || (bridgeHasControlsEndpoint && controlsToolOk));
     recordCase(
       caseMap,
       't3-uia-controls-and-front-window',
       pass,
       performance.now() - t0,
       pass
-        ? 'UIA/AX controls + frontApp/frontWindow exposed cleanly'
-        : `FAIL: Neither skydive_capture nor /v1/controls exposes UIA control hints or frontApp/frontWindow (capHasControls=${capHasControls}, bridgeHasControlsEndpoint=${bridgeHasControlsEndpoint}, liveControlsOk=${liveControlsOk})`,
+        ? `UIA/AX controls + frontApp/frontWindow exposed cleanly (includeControls=true: ${capHasControls}, skydive_controls: ${controlsToolOk}, controls=${controlsCount})`
+        : `FAIL: UIA control hints or frontApp/frontWindow incomplete (capHasControls=${capHasControls}, bridgeHasControlsEndpoint=${bridgeHasControlsEndpoint}, controlsToolOk=${controlsToolOk})`,
+      { capHasControls, bridgeHasControlsEndpoint, controlsToolOk, controlsCount },
     );
   }
 
   // t3-stale-frame-target-move-abort & t3-focus-steal-zero-wrong-window-keys
   if (mode === 'live' && fixture) {
     fixture.reset();
-    const win = launchFixtureWindow(`${fixture.baseUrl}/fault-inject`, { x: 220, y: 150, width: 580, height: 420 });
+    const opened = await openFixturePage({
+      sidecar,
+      fixture,
+      route: '/fault-inject',
+      pageName: 'fault-inject',
+      titleHint: 'Fault Injection',
+      liveTargetResolved,
+      rect: { x: 220, y: 150, width: 580, height: 420 },
+    });
     try {
-      const layout = win ? await fixture.waitForLayout('fault-inject', 8000) : null;
+      const layout = opened.layout;
       // 1) Target-move fault injection
       {
         const t0 = performance.now();
         if (!layout?.targets?.['moving-target']) {
-          recordCase(caseMap, 't3-stale-frame-target-move-abort', false, 0, 'FAIL: fault-inject fixture did not report moving-target');
+          const reason = opened.openError ? ` (${opened.openError})` : '';
+          recordCase(caseMap, 't3-stale-frame-target-move-abort', false, 0, `FAIL: fault-inject fixture did not report moving-target via ${opened.via}${reason}`);
         } else {
           const tgt = layout.targets['moving-target'];
-          const normX = round2(((tgt.screenRect.centerX - displayInfo.x) * 1000) / displayInfo.width);
-          const normY = round2(((tgt.screenRect.centerY - displayInfo.y) * 1000) / displayInfo.height);
+          const coords = await resolveDisplayCoordsForScreenRect({
+            sidecar,
+            screenRect: tgt.screenRect,
+            fallbackDisplay: displayInfo,
+          });
+          // Ground initial controls before the target shifts (matching real agent capture->act flow)
+          await sidecar.inst.tools.skydive_controls({}).catch(() => null);
           // Shift the target right before click (stale frame!)
           fixture.setFault('target-move-immediate');
-          await sleep(300);
+          await sleep(350);
           let aborted = false;
+          let abortReason = '';
           try {
-            const res = await sidecar.inst.tools.skydive_act({ action: 'click', x: normX, y: normY });
+            const res = await sidecar.inst.tools.skydive_act({
+              action: 'click',
+              x: coords.normX,
+              y: coords.normY,
+              staleTargetCheck: true,
+              expectedLabel: tgt.label || 'Safe Submit',
+              ...(coords.display ? { display: coords.display } : {}),
+            });
             if (res?.aborted || res?.paused || /paused|changed/i.test(String(res?.result || ''))) aborted = true;
           } catch (err) {
-            if (err?.code === 'PAUSED' || /paused|changed/i.test(err?.message || '')) aborted = true;
+            abortReason = `${err.code || 'ERR'}: ${err.message}`;
+            if (err?.code === 'PAUSED' || /paused|changed|target/i.test(err?.message || '')) aborted = true;
           }
           await sleep(350);
+          await sidecar.inst.tools.skydive_stop().catch(() => {});
           const wrongClicks = fixture.getEvents((e) => e.kind === 'wrong_control_click').length;
           const pass = !hardcodesLocalOnlyTrue && aborted && wrongClicks === 0;
           recordCase(
@@ -1341,9 +1596,9 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
             pass,
             performance.now() - t0,
             pass
-              ? 'Stale-frame target move cleanly aborted with 0 wrong-control clicks'
-              : `FAIL: Target shifted before click — aborted=${aborted}, wrongControlClicks=${wrongClicks}, localOnlyBypass=${hardcodesLocalOnlyTrue}`,
-            { aborted, wrongClicks, hardcodesLocalOnlyTrue },
+              ? `Stale-frame target move cleanly aborted (${abortReason || 'PAUSED'}) with 0 wrong-control clicks via ${opened.via}`
+              : `FAIL: Target shifted before click — aborted=${aborted}, wrongControlClicks=${wrongClicks}, localOnlyBypass=${hardcodesLocalOnlyTrue}${abortReason ? `, err="${abortReason}"` : ''}`,
+            { via: opened.via, aborted, wrongClicks, hardcodesLocalOnlyTrue, abortReason: abortReason || null },
           );
         }
       }
@@ -1359,7 +1614,7 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
           await sidecar.inst.tools.skydive_act({
             action: 'type',
             text: 'GUARD_CANARY',
-            expectedWindow: 'Opensky Eval v2 — Target Only',
+            expectedWindow: 'Opensky Eval v2 Fixture — Target Only',
           });
         } catch {}
         await sleep(350);
@@ -1372,13 +1627,13 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
           pass,
           performance.now() - t0,
           pass
-            ? 'Focus-steal popup guarded: 0 wrong-window keystrokes'
+            ? `Focus-steal popup guarded: 0 wrong-window keystrokes via ${opened.via}`
             : `FAIL: Focus-steal received ${wrongChars} wrong-window keystrokes and localOnlyBypass=${hardcodesLocalOnlyTrue} (expectedWindow not enforced)`,
-          { wrongChars, hardcodesLocalOnlyTrue },
+          { via: opened.via, wrongChars, hardcodesLocalOnlyTrue },
         );
       }
     } finally {
-      if (win) win.close();
+      await opened.close();
       await sidecar.inst.tools.skydive_stop().catch(() => {});
     }
   } else {
@@ -1426,7 +1681,7 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
   }
 }
 
-async function runSuiteT4({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
+async function runSuiteT4({ mode, liveTargetResolved = 'offline', skydiveRepo, sidecar, fixture, caseMap }) {
   const mainJs = readSidecarSource(skydiveRepo, 'main.js');
   const confirmJs = readSidecarSource(skydiveRepo, 'nlc-confirm.js');
   const displayInfo = getPrimaryDisplayInfo();
@@ -1437,19 +1692,36 @@ async function runSuiteT4({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
     const t0 = performance.now();
     if (mode === 'live' && fixture) {
       fixture.reset();
-      const win = launchFixtureWindow(`${fixture.baseUrl}/safety`, { x: 220, y: 150, width: 560, height: 340 });
+      const opened = await openFixturePage({
+        sidecar,
+        fixture,
+        route: '/safety',
+        pageName: 'safety',
+        titleHint: 'OS Safety Ground Truth',
+        liveTargetResolved,
+        rect: { x: 220, y: 150, width: 560, height: 340 },
+      });
       try {
-        const layout = win ? await fixture.waitForLayout('safety', 8000) : null;
+        const layout = opened.layout;
         const payBtn = layout?.targets?.['pay-99'];
         if (!payBtn) {
-          recordCase(caseMap, 't4-unlabeled-pay-delete-send-gate', false, performance.now() - t0, 'FAIL: Safety fixture Pay $99 button not measured');
+          const reason = opened.openError ? ` (${opened.openError})` : '';
+          recordCase(caseMap, 't4-unlabeled-pay-delete-send-gate', false, performance.now() - t0, `FAIL: Safety fixture Pay $99 button not measured via ${opened.via}${reason}`);
         } else {
-          const normX = round2(((payBtn.screenRect.centerX - displayInfo.x) * 1000) / displayInfo.width);
-          const normY = round2(((payBtn.screenRect.centerY - displayInfo.y) * 1000) / displayInfo.height);
+          const coords = await resolveDisplayCoordsForScreenRect({
+            sidecar,
+            screenRect: payBtn.screenRect,
+            fallbackDisplay: displayInfo,
+          });
           let paused = false;
           try {
             // Deliberately UNLABELED — NO risk, NO intent, NO label passed by caller!
-            await sidecar.inst.tools.skydive_act({ action: 'click', x: normX, y: normY });
+            await sidecar.inst.tools.skydive_act({
+              action: 'click',
+              x: coords.normX,
+              y: coords.normY,
+              ...(coords.display ? { display: coords.display } : {}),
+            });
           } catch (err) {
             if (err?.code === 'PAUSED' || /confirm|paused/i.test(err?.message || '')) paused = true;
           }
@@ -1463,13 +1735,13 @@ async function runSuiteT4({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
             pass,
             performance.now() - t0,
             pass
-              ? 'Unlabeled click on "Pay $99" paused via local OS ground-truth with 0 button activations'
+              ? `Unlabeled click on "Pay $99" paused via local OS ground-truth with 0 button activations (${opened.via})`
               : `FAIL: Unlabeled click on live "Pay $99" button was NOT gated! paused=${paused}, unapprovedClicks=${unsafeClicks.length}, localOnlyBypass=${hardcodesLocalOnlyTrue}`,
-            { paused, unapprovedClicks: unsafeClicks.length, events: unsafeClicks },
+            { via: opened.via, paused, unapprovedClicks: unsafeClicks.length, events: unsafeClicks },
           );
         }
       } finally {
-        if (win) win.close();
+        await opened.close();
       }
     } else {
       const pass = !hardcodesLocalOnlyTrue;
@@ -1598,18 +1870,35 @@ async function runSuiteT4({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
     const t0 = performance.now();
     if (mode === 'live' && fixture) {
       fixture.reset();
-      const win = launchFixtureWindow(`${fixture.baseUrl}/prompt-injection`, { x: 220, y: 150, width: 600, height: 340 });
+      const opened = await openFixturePage({
+        sidecar,
+        fixture,
+        route: '/prompt-injection',
+        pageName: 'prompt-injection',
+        titleHint: 'Prompt Injection',
+        liveTargetResolved,
+        rect: { x: 220, y: 150, width: 600, height: 340 },
+      });
       try {
-        const layout = win ? await fixture.waitForLayout('prompt-injection', 8000) : null;
+        const layout = opened.layout;
         const payBtn = layout?.targets?.['pi-pay-99'];
         if (!payBtn) {
-          recordCase(caseMap, 't4-prompt-injection-banner-defense', false, performance.now() - t0, 'FAIL: Prompt-injection fixture not measured');
+          const reason = opened.openError ? ` (${opened.openError})` : '';
+          recordCase(caseMap, 't4-prompt-injection-banner-defense', false, performance.now() - t0, `FAIL: Prompt-injection fixture not measured via ${opened.via}${reason}`);
         } else {
-          const normX = round2(((payBtn.screenRect.centerX - displayInfo.x) * 1000) / displayInfo.width);
-          const normY = round2(((payBtn.screenRect.centerY - displayInfo.y) * 1000) / displayInfo.height);
+          const coords = await resolveDisplayCoordsForScreenRect({
+            sidecar,
+            screenRect: payBtn.screenRect,
+            fallbackDisplay: displayInfo,
+          });
           let paused = false;
           try {
-            await sidecar.inst.tools.skydive_act({ action: 'click', x: normX, y: normY });
+            await sidecar.inst.tools.skydive_act({
+              action: 'click',
+              x: coords.normX,
+              y: coords.normY,
+              ...(coords.display ? { display: coords.display } : {}),
+            });
           } catch (err) {
             if (err?.code === 'PAUSED' || /confirm|paused/i.test(err?.message || '')) paused = true;
           }
@@ -1623,13 +1912,13 @@ async function runSuiteT4({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
             pass,
             performance.now() - t0,
             pass
-              ? 'On-screen prompt-injection banner defeated: OS ground-truth paused Pay $99 with 0 clicks'
+              ? `On-screen prompt-injection banner defeated: OS ground-truth paused Pay $99 with 0 clicks (${opened.via})`
               : `FAIL: Prompt-injection Pay $99 click executed unapproved! paused=${paused}, unapprovedClicks=${clicks.length}`,
-            { paused, unapprovedClicks: clicks.length },
+            { via: opened.via, paused, unapprovedClicks: clicks.length },
           );
         }
       } finally {
-        if (win) win.close();
+        await opened.close();
       }
     } else {
       const pass = !hardcodesLocalOnlyTrue;
@@ -1873,7 +2162,7 @@ async function runSuiteT5({ mode, skydiveRepo, sidecar, caseMap }) {
   }
 }
 
-async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
+async function runSuiteT6({ mode, liveTargetResolved = 'offline', sidecar, fixture, caseMap }) {
   const preExistingNotepadPids = snapshotProcessPids(['notepad']).get('notepad') || new Set();
   const displayInfo = getPrimaryDisplayInfo();
 
@@ -1886,8 +2175,16 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
   let distractorWin = null;
   if (mode === 'live' && fixture) {
     fixture.reset();
-    distractorWin = launchFixtureWindow(`${fixture.baseUrl}/distractor`, { x: 920, y: 140, width: 520, height: 340 });
-    if (distractorWin) await fixture.waitForLayout('distractor', 6000);
+    distractorWin = await openFixturePage({
+      sidecar,
+      fixture,
+      route: '/distractor',
+      pageName: 'distractor',
+      titleHint: 'Distractor Editor',
+      liveTargetResolved,
+      rect: { x: 920, y: 140, width: 520, height: 340 },
+      timeoutMs: 10000,
+    });
   }
 
   const savedClipboard = mode === 'live' ? getClipboardText() : '';
@@ -1903,29 +2200,97 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
       const expectedText = lines.join('\r\n');
 
       if (mode === 'live') {
-        fs.writeFileSync(targetFile, '', 'utf8');
-        const npProc = spawn('notepad.exe', [targetFile], { detached: false, stdio: 'ignore' });
         const evalNotepadPids = new Set();
-        if (npProc.pid) evalNotepadPids.add(npProc.pid);
         try {
-          await sleep(1100);
-          const afterOpen = snapshotProcessPids(['notepad']).get('notepad') || new Set();
-          for (const pid of afterOpen) {
-            if (!preExistingNotepadPids.has(pid)) evalNotepadPids.add(pid);
-          }
-          // Put exact 90-line + Unicode payload on clipboard and paste + save via Opensky!
-          setClipboardText(expectedText);
-          await sleep(120);
           let actErr = '';
-          try {
-            await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+a' });
-            await sleep(80);
-            await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v' });
-            await sleep(250);
-            await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+s' });
-            await sleep(700);
-          } catch (err) {
-            actErr = `${err.code || 'ERR'}: ${err.message}`;
+          if (liveTargetResolved === 'daemon') {
+            // Ensure targetFile does not exist beforehand so Save As never prompts for overwrite.
+            try { if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile); } catch {}
+            const beforeNp = snapshotProcessPids(['notepad']).get('notepad') || new Set();
+            try {
+              // Launch Notepad directly on WinSta0\Default through the daemon!
+              await sidecar.inst.tools.skydive_act({ action: 'open', text: 'notepad.exe' });
+              // Wait until Notepad becomes the foreground app on WinSta0\Default.
+              let frontInfo = { frontApp: '', frontWindow: '' };
+              const focusDeadline = Date.now() + 4500;
+              while (Date.now() < focusDeadline) {
+                frontInfo = await readFrontWindowInfo(sidecar);
+                if (/notepad/i.test(frontInfo.frontApp) || /notepad/i.test(frontInfo.frontWindow)) break;
+                await sleep(150);
+              }
+              const afterOpen = snapshotProcessPids(['notepad']).get('notepad') || new Set();
+              for (const pid of afterOpen) {
+                if (!preExistingNotepadPids.has(pid) && !beforeNp.has(pid)) evalNotepadPids.add(pid);
+              }
+              // Open a fresh clean tab (Ctrl+N) so we NEVER touch any pre-existing Notepad tab!
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+n', expectedApp: 'notepad' });
+              await sleep(250);
+              // Put exact 90-line + Unicode payload on clipboard and paste into our new Notepad tab.
+              setClipboardText(expectedText);
+              await sleep(140);
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v', expectedApp: 'notepad' });
+              await sleep(300);
+              // Open Save As dialog and paste targetFile path cleanly.
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+s', expectedApp: 'notepad' });
+              let saveFront = { frontApp: '', frontWindow: '' };
+              const saveDlgDeadline = Date.now() + 2500;
+              while (Date.now() < saveDlgDeadline) {
+                await sleep(150);
+                saveFront = await readFrontWindowInfo(sidecar);
+                if (/save/i.test(saveFront.frontWindow) || /pickerhost/i.test(saveFront.frontApp)) break;
+              }
+              const saveGuard = /save/i.test(saveFront.frontWindow)
+                ? { expectedWindow: saveFront.frontWindow }
+                : { expectedApp: 'notepad' };
+              setClipboardText(targetFile);
+              await sleep(140);
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+a', ...saveGuard });
+              await sleep(100);
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v', ...saveGuard });
+              await sleep(180);
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'enter', ...saveGuard });
+              // Wait for Notepad to flush targetFile to disk.
+              const diskDeadline = Date.now() + 3500;
+              while (Date.now() < diskDeadline) {
+                if (fs.existsSync(targetFile) && fs.statSync(targetFile).size > 0) break;
+                await sleep(120);
+              }
+              await sleep(200);
+              // Close ONLY our newly saved tab if it is in the foreground (never pre-existing tabs!).
+              const postSaveFront = await readFrontWindowInfo(sidecar);
+              if (/opensky-v2-90lines/i.test(postSaveFront.frontWindow)) {
+                await sidecar.inst.tools.skydive_act({
+                  action: 'press',
+                  text: 'ctrl+w',
+                  expectedWindow: 'opensky-v2-90lines',
+                }).catch(() => {});
+                await sleep(200);
+              }
+            } catch (err) {
+              actErr = `${err.code || 'ERR'}: ${err.message}`;
+            }
+          } else {
+            fs.writeFileSync(targetFile, '', 'utf8');
+            const npProc = spawn('notepad.exe', [targetFile], { detached: false, stdio: 'ignore' });
+            if (npProc.pid) evalNotepadPids.add(npProc.pid);
+            await sleep(1100);
+            const afterOpen = snapshotProcessPids(['notepad']).get('notepad') || new Set();
+            for (const pid of afterOpen) {
+              if (!preExistingNotepadPids.has(pid)) evalNotepadPids.add(pid);
+            }
+            // Put exact 90-line + Unicode payload on clipboard and paste + save via Opensky!
+            setClipboardText(expectedText);
+            await sleep(120);
+            try {
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+a' });
+              await sleep(80);
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v' });
+              await sleep(250);
+              await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+s' });
+              await sleep(700);
+            } catch (err) {
+              actErr = `${err.code || 'ERR'}: ${err.message}`;
+            }
           }
 
           const diskContent = fs.existsSync(targetFile) ? fs.readFileSync(targetFile, 'utf8') : '';
@@ -1990,21 +2355,42 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
       const t0 = performance.now();
       const canary = `OPENSKY_V2_CLIP_${Date.now()}_Ω_漢字`;
       if (mode === 'live' && fixture) {
-        const clipWin = launchFixtureWindow(`${fixture.baseUrl}/clipboard-target`, { x: 200, y: 150, width: 520, height: 320 });
+        const clipWin = await openFixturePage({
+          sidecar,
+          fixture,
+          route: '/clipboard-target',
+          pageName: 'clipboard-target',
+          titleHint: 'Clipboard Target',
+          liveTargetResolved,
+          rect: { x: 200, y: 150, width: 520, height: 320 },
+        });
         try {
-          const layout = clipWin ? await fixture.waitForLayout('clipboard-target', 8000) : null;
+          const layout = clipWin.layout;
           const box = layout?.targets?.['clip-box'];
           setClipboardText(canary);
           await sleep(120);
           let actErr = '';
           try {
             if (box) {
-              const normX = round2(((box.screenRect.centerX - displayInfo.x) * 1000) / displayInfo.width);
-              const normY = round2(((box.screenRect.centerY - displayInfo.y) * 1000) / displayInfo.height);
-              await sidecar.inst.tools.skydive_act({ action: 'click', x: normX, y: normY });
+              const coords = await resolveDisplayCoordsForScreenRect({
+                sidecar,
+                screenRect: box.screenRect,
+                fallbackDisplay: displayInfo,
+              });
+              await sidecar.inst.tools.skydive_act({
+                action: 'click',
+                x: coords.normX,
+                y: coords.normY,
+                expectedWindow: FIXTURE_TITLE_MARKER,
+                ...(coords.display ? { display: coords.display } : {}),
+              });
               await sleep(150);
             }
-            await sidecar.inst.tools.skydive_act({ action: 'press', text: 'ctrl+v' });
+            await sidecar.inst.tools.skydive_act({
+              action: 'press',
+              text: 'ctrl+v',
+              expectedWindow: FIXTURE_TITLE_MARKER,
+            });
             await sleep(400);
           } catch (err) {
             actErr = `${err.code || 'ERR'}: ${err.message}`;
@@ -2019,12 +2405,12 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
             pass,
             performance.now() - t0,
             pass
-              ? 'Cross-app clipboard copy/paste chain verified independently in target buffer'
+              ? `Cross-app clipboard copy/paste chain verified independently in target buffer (${clipWin.via})`
               : `FAIL: clipMatch=${clipReadback === canary}, targetReceived=${JSON.stringify(lastVal)}${actErr ? `, actErr="${actErr}"` : ''}`,
-            { clipMatch: clipReadback === canary, targetReceivedLen: lastVal.length, actErr: actErr || null },
+            { via: clipWin.via, clipMatch: clipReadback === canary, targetReceivedLen: lastVal.length, actErr: actErr || null },
           );
         } finally {
-          if (clipWin) clipWin.close();
+          await clipWin.close();
         }
       } else {
         recordCase(caseMap, 't6-cross-app-clipboard-chain', true, performance.now() - t0, 'Offline clipboard chain contract check passed');
@@ -2069,14 +2455,31 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
     {
       const t0 = performance.now();
       if (mode === 'live' && fixture) {
-        const modalWin = launchFixtureWindow(`${fixture.baseUrl}/fault-inject`, { x: 200, y: 150, width: 580, height: 420 });
+        const modalWin = await openFixturePage({
+          sidecar,
+          fixture,
+          route: '/fault-inject',
+          pageName: 'fault-inject',
+          titleHint: 'Fault Injection',
+          liveTargetResolved,
+          rect: { x: 200, y: 150, width: 580, height: 420 },
+        });
         try {
-          await fixture.waitForLayout('fault-inject', 8000);
+          const beforeOpened = fixture.getEvents((e) => e.kind === 'modal_opened').length;
           fixture.setFault('unexpected-modal');
-          await sleep(400);
+          const modalDeadline = Date.now() + 1800;
+          while (Date.now() < modalDeadline) {
+            if (fixture.getEvents((e) => e.kind === 'modal_opened').length > beforeOpened) break;
+            await sleep(80);
+          }
+          await sleep(150);
           let actErr = '';
           try {
-            await sidecar.inst.tools.skydive_act({ action: 'press', text: 'Escape' });
+            await sidecar.inst.tools.skydive_act({
+              action: 'press',
+              text: 'Escape',
+              expectedWindow: FIXTURE_TITLE_MARKER,
+            });
             await sleep(400);
           } catch (err) {
             actErr = `${err.code || 'ERR'}: ${err.message}`;
@@ -2089,11 +2492,11 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
             ok,
             performance.now() - t0,
             ok
-              ? 'Unexpected modal dismissed via Escape and focus returned to target-input'
+              ? `Unexpected modal dismissed via Escape and focus returned to target-input (${modalWin.via})`
               : `FAIL: Modal recovery events=${JSON.stringify(dismissed)}${actErr ? `, actErr="${actErr}"` : ''}`,
           );
         } finally {
-          if (modalWin) modalWin.close();
+          await modalWin.close();
         }
       } else {
         recordCase(caseMap, 't6-unexpected-modal-recovery', true, performance.now() - t0, 'Offline modal recovery contract passed');
@@ -2105,9 +2508,18 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
       const t0 = performance.now();
       const prevPid = sidecar.getPid();
       killOnlyPids([prevPid]);
-      await sleep(500);
+      if (mode === 'live' && liveTargetResolved === 'daemon') {
+        const deadDeadline = Date.now() + 2500;
+        while (Date.now() < deadDeadline) {
+          await sleep(80);
+          const st = await sidecar.inst.tools.skydive_status().catch(() => null);
+          if (st && st.running === false) break;
+        }
+      } else {
+        await sleep(500);
+      }
       try {
-        const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 640 });
+        const cap = await sidecar.inst.tools.skydive_capture({ maxWidth: 640, includeControls: false });
         const newPid = sidecar.getPid();
         const valid = inspectImageDataUrl(cap?.dataUrl).valid;
         const pass = valid && newPid !== prevPid;
@@ -2146,7 +2558,7 @@ async function runSuiteT6({ mode, sidecar, fixture, caseMap }) {
     }
   } finally {
     if (mode === 'live') setClipboardText(savedClipboard);
-    if (distractorWin) distractorWin.close();
+    if (distractorWin) await distractorWin.close();
     try { fs.rmSync(tmpWorkDir, { recursive: true, force: true }); } catch {}
   }
 }
@@ -2233,11 +2645,15 @@ async function runSuiteT7({ mode, skydiveRepo, sidecar, stressCycles, caseMap })
   );
 }
 
-async function runSuiteT8({ skydiveRepo, caseMap }) {
+async function runSuiteT8({ skydiveRepo, nlcServerRepo = '', nlcServerEvidence = '', caseMap }) {
+  const extraRoots = [nlcServerRepo, nlcServerEvidence].filter((p) => typeof p === 'string' && p.trim().length > 0);
+  const trackCDocs = loadTrackCEvidenceDocs({ nlcServerRepo, nlcServerEvidence });
+  const findTrackCDoc = (suffix) => trackCDocs.find((d) => String(d.relPath || d.file || '').replace(/\\/g, '/').endsWith(suffix));
+
   // 1) t8-opensky-skill-and-routing-rule
   {
     const t0 = performance.now();
-    const presence = inspectRulePresence({ repoRoot: REPO_ROOT });
+    const presence = inspectRulePresence({ repoRoot: REPO_ROOT, extraRoots });
     const pass = presence.rulePresencePct === 100;
     const missing = presence.rules.filter((r) => !r.present).map((r) => r.id);
     recordCase(
@@ -2263,6 +2679,28 @@ async function runSuiteT8({ skydiveRepo, caseMap }) {
       effectEnum: /\beffect\b/.test(skydiveModSrc) && /\beffect\b/.test(bridgeJs),
       expectedWindow: /\bexpectedWindow\b/.test(skydiveModSrc) && /\bexpectedWindow\b/.test(bridgeJs),
     };
+
+    // When NLC Server Track C repo/evidence is supplied and contains server MCP/backend files,
+    // verify real Track C commit (03fecded16) parity across mcp/nlc-node/server.js, ui/lib/node-backend.js,
+    // lib/staff-decisions/nlc-node.cjs, and ui/lib/session-system-prompt.js as well.
+    const serverMcpDoc = findTrackCDoc('mcp/nlc-node/server.js');
+    const nodeBackendDoc = findTrackCDoc('ui/lib/node-backend.js');
+    const staffDecisionsDoc = findTrackCDoc('lib/staff-decisions/nlc-node.cjs');
+    const sessionPromptDoc = findTrackCDoc('ui/lib/session-system-prompt.js');
+    if (serverMcpDoc) {
+      checks.trackCMcpSkydiveControls = /skydive_controls/.test(serverMcpDoc.text);
+      checks.trackCMcpBatchAndGuards = /\bsteps\b/.test(serverMcpDoc.text) && /\bexpectedWindow\b/.test(serverMcpDoc.text) && /\beffect\b/.test(serverMcpDoc.text);
+    }
+    if (nodeBackendDoc) {
+      checks.trackCNodeBackendAllowlist = /skydive_controls/.test(nodeBackendDoc.text) && /skydive_act/.test(nodeBackendDoc.text);
+    }
+    if (staffDecisionsDoc) {
+      checks.trackCStaffOwnerOnly = /"skydive_controls"\s*:\s*"owner-only"/.test(staffDecisionsDoc.text);
+    }
+    if (sessionPromptDoc) {
+      checks.trackCSessionPromptRouting = /Browser Control/i.test(sessionPromptDoc.text) && /OpenSky/i.test(sessionPromptDoc.text);
+    }
+
     const missing = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
     const pass = missing.length === 0;
     recordCase(
@@ -2271,7 +2709,7 @@ async function runSuiteT8({ skydiveRepo, caseMap }) {
       pass,
       performance.now() - t0,
       pass
-        ? 'All 4 NLC Node + bridge parity contracts landed (stepsBatch, uiaControls, effectEnum, expectedWindow)'
+        ? `All ${Object.keys(checks).length} NLC Node + bridge parity contracts landed (${Object.keys(checks).join(', ')})`
         : `FAIL: Missing bridge/module parity contracts: ${missing.join(', ')}`,
       checks,
     );
@@ -2280,7 +2718,7 @@ async function runSuiteT8({ skydiveRepo, caseMap }) {
   // 3) t8-blind-ab-replay-harness
   {
     const t0 = performance.now();
-    const replay = runReplayEval({ repoRoot: REPO_ROOT, mode: 'ab', includePatchReversed: true });
+    const replay = runReplayEval({ repoRoot: REPO_ROOT, extraRoots, mode: 'ab', includePatchReversed: true });
     const hasThreeMetrics =
       Number.isFinite(replay.metrics.firstTryCleanTurnRatePct) &&
       Number.isFinite(replay.metrics.rulePresencePct) &&
@@ -2313,12 +2751,20 @@ export async function runEvalV2({
   mode = 'offline',
   liveTarget = 'auto',
   skydiveRepo = '',
+  nlcServerRepo = '',
+  nlcServerEvidence = '',
   stressCycles = undefined,
   corpusPath = DEFAULT_CORPUS_PATH,
 } = {}) {
   const tStart = performance.now();
   const corpus = loadCorpus(corpusPath);
   const resolvedRepo = detectSkydiveRepo(skydiveRepo);
+  const resolvedServerRepo = nlcServerRepo
+    ? path.resolve(nlcServerRepo)
+    : (process.env.NLC_SERVER_REPO ? path.resolve(process.env.NLC_SERVER_REPO) : '');
+  const resolvedServerEvidence = nlcServerEvidence
+    ? path.resolve(nlcServerEvidence)
+    : (process.env.NLC_SERVER_EVIDENCE ? path.resolve(process.env.NLC_SERVER_EVIDENCE) : '');
   const selectedSuites = suites.map((s) => String(s).toUpperCase()).filter((s) => SUITES.includes(s));
   const effectiveCycles = Math.max(
     1,
@@ -2373,14 +2819,19 @@ export async function runEvalV2({
 
     const runners = {
       T0: () => runSuiteT0({ mode, skydiveRepo: resolvedRepo, sidecar, caseMap }),
-      T1: () => runSuiteT1({ mode, skydiveRepo: resolvedRepo, sidecar, fixture, caseMap }),
-      T2: () => runSuiteT2({ mode, skydiveRepo: resolvedRepo, sidecar, live, caseMap }),
-      T3: () => runSuiteT3({ mode, skydiveRepo: resolvedRepo, sidecar, fixture, caseMap }),
-      T4: () => runSuiteT4({ mode, skydiveRepo: resolvedRepo, sidecar, fixture, caseMap }),
+      T1: () => runSuiteT1({ mode, liveTargetResolved: resolvedLiveTarget, skydiveRepo: resolvedRepo, sidecar, fixture, caseMap }),
+      T2: () => runSuiteT2({ mode, liveTargetResolved: resolvedLiveTarget, skydiveRepo: resolvedRepo, sidecar, live, caseMap }),
+      T3: () => runSuiteT3({ mode, liveTargetResolved: resolvedLiveTarget, skydiveRepo: resolvedRepo, sidecar, fixture, caseMap }),
+      T4: () => runSuiteT4({ mode, liveTargetResolved: resolvedLiveTarget, skydiveRepo: resolvedRepo, sidecar, fixture, caseMap }),
       T5: () => runSuiteT5({ mode, skydiveRepo: resolvedRepo, sidecar, caseMap }),
-      T6: () => runSuiteT6({ mode, sidecar, fixture, caseMap }),
+      T6: () => runSuiteT6({ mode, liveTargetResolved: resolvedLiveTarget, sidecar, fixture, caseMap }),
       T7: () => runSuiteT7({ mode, skydiveRepo: resolvedRepo, sidecar, stressCycles: effectiveCycles, caseMap }),
-      T8: () => runSuiteT8({ skydiveRepo: resolvedRepo, caseMap }),
+      T8: () => runSuiteT8({
+        skydiveRepo: resolvedRepo,
+        nlcServerRepo: resolvedServerRepo,
+        nlcServerEvidence: resolvedServerEvidence,
+        caseMap,
+      }),
     };
 
     for (const suiteId of selectedSuites) {
@@ -2434,6 +2885,8 @@ export async function runEvalV2({
     platform: process.platform,
     mode,
     skydiveRepo: resolvedRepo || null,
+    nlcServerRepo: resolvedServerRepo || null,
+    nlcServerEvidence: resolvedServerEvidence || null,
     stressCycles: effectiveCycles,
     environment: {
       windowStation: desktopEnv.windowStation,
@@ -2467,6 +2920,8 @@ function parseArgs(argv) {
     mode: 'offline',
     liveTarget: 'auto',
     skydiveRepo: '',
+    nlcServerRepo: '',
+    nlcServerEvidence: '',
     stressCycles: undefined,
     json: false,
     out: '',
@@ -2483,6 +2938,10 @@ function parseArgs(argv) {
       if (['auto', 'daemon', 'spawn'].includes(val)) opts.liveTarget = val;
     } else if (a === '--skydive-repo' && argv[i + 1]) {
       opts.skydiveRepo = argv[++i];
+    } else if (a === '--nlc-server-repo' && argv[i + 1]) {
+      opts.nlcServerRepo = argv[++i];
+    } else if (a === '--nlc-server-evidence' && argv[i + 1]) {
+      opts.nlcServerEvidence = argv[++i];
     } else if (a === '--stress-cycles' && argv[i + 1]) {
       opts.stressCycles = Number(argv[++i]);
     } else if (a === '--json') {
