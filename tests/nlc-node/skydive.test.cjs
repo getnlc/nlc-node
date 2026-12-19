@@ -361,3 +361,385 @@ test('end-to-end loopback handshake with real child process sidecar (ready, capt
     await inst.stop();
   }
 });
+
+test('cold-start auto-wait: delayed NLC_SKYDIVE_READY succeeds on first call with singleflight spawn', async () => {
+  const { spawn } = require('node:child_process');
+  const stateRoot = tmpDir('sky-cold-');
+  const fakeScript = path.join(stateRoot, 'delayed-sidecar.cjs');
+  fs.writeFileSync(fakeScript, `
+    const http = require('node:http');
+    const token = process.env.NLC_SKYDIVE_TOKEN;
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); return res.end('{}'); }
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (req.url === '/v1/capture') return res.end(JSON.stringify({ ok: true, width: body.maxWidth || 1280, height: 720 }));
+        if (req.url === '/v1/draw') return res.end(JSON.stringify({ ok: true, count: (body.shapes || []).length }));
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      setTimeout(() => {
+        process.stdout.write('NLC_SKYDIVE_READY ' + JSON.stringify({ port: server.address().port, version: '0.1.1', pid: process.pid }) + '\\n');
+      }, 150);
+    });
+  `);
+
+  let spawnCount = 0;
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => fakeScript,
+    spawnImpl: (bin, args, opts) => {
+      spawnCount += 1;
+      return spawn(process.execPath, [bin, ...args], opts);
+    },
+    readyTimeoutMs: 5000,
+  }).create({});
+
+  try {
+    // No inst.start() beforehand: two concurrent cold-start calls share one spawn and both succeed on try #1
+    const [cap, draw] = await Promise.all([
+      inst.tools.skydive_capture({ maxWidth: 800 }),
+      inst.tools.skydive_draw({ shapes: [{ kind: 'circle', x: 50, y: 50, r: 20 }] }),
+    ]);
+    assert.equal(cap.ok, true);
+    assert.equal(cap.width, 800);
+    assert.equal(draw.ok, true);
+    assert.equal(draw.count, 1);
+    assert.equal(spawnCount, 1);
+  } finally {
+    await inst.stop();
+  }
+});
+
+test('cold-start auto-wait rejects cleanly on early exit and on readiness timeout', async () => {
+  const { spawn } = require('node:child_process');
+  const stateRoot = tmpDir('sky-fail-');
+
+  const crashScript = path.join(stateRoot, 'crash-sidecar.cjs');
+  fs.writeFileSync(crashScript, 'setTimeout(() => process.exit(1), 30);');
+  const crashInst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => crashScript,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+    readyTimeoutMs: 5000,
+  }).create({});
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      () => crashInst.tools.skydive_capture({}),
+      (err) => err.code === 'OFFLINE' && /Opensky/i.test(err.message),
+    );
+    assert.ok(Date.now() - t0 < 2000, 'early exit must reject immediately without waiting for timeout');
+  } finally {
+    await crashInst.stop();
+  }
+
+  const hangScript = path.join(stateRoot, 'hang-sidecar.cjs');
+  fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);');
+  const hangInst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => hangScript,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+    readyTimeoutMs: 120,
+  }).create({});
+  try {
+    await assert.rejects(
+      () => hangInst.tools.skydive_capture({}),
+      (err) => err.code === 'OFFLINE' && /did not become ready in time/i.test(err.message) && /Opensky/.test(err.message),
+    );
+  } finally {
+    await hangInst.stop();
+  }
+});
+
+test('confirm safety gate catches risk tag even when benign intent is set, multi-word intents, flags, and cold-start confirm modal', async () => {
+  const { spawn } = require('node:child_process');
+
+  // Exact Felix demo call: risk:'destructive' MUST NOT be shadowed by intent:'Click demo button'
+  const felixRisk = classifyRisk({
+    action: 'click',
+    x: 500,
+    y: 485,
+    risk: 'destructive',
+    label: 'Demo Safety Gate',
+    intent: 'Click demo button',
+  });
+  assert.equal(felixRisk.risky, true);
+  assert.match(felixRisk.reason, /destructive/i);
+
+  // Additional risk, multi-word intent, and boolean flag checks
+  assert.equal(classifyRisk({ action: 'click', intent: 'Delete the demo file' }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', intent: 'Submit payment now' }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', risk: 'high', intent: 'Click button' }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', risk: 'critical', intent: 'Proceed' }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', sensitive: true }).risky, true);
+  assert.equal(classifyRisk({ action: 'type', isPasswordField: true }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', confirm: true }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', requireConfirm: true }).risky, true);
+  assert.equal(classifyRisk({ action: 'click', x: 100, y: 100, label: 'Search bar', intent: 'Click search input' }).risky, false);
+
+  // Cold-start risky action MUST spawn sidecar, call /v1/confirm, return PAUSED, and NOT execute /v1/act until approved
+  const stateRoot = tmpDir('sky-confirm-');
+  const logFile = path.join(stateRoot, 'requests.jsonl');
+  const fakeScript = path.join(stateRoot, 'confirm-sidecar.cjs');
+  fs.writeFileSync(fakeScript, `
+    const fs = require('node:fs');
+    const http = require('node:http');
+    const token = process.env.NLC_SKYDIVE_TOKEN;
+    const logFile = ${JSON.stringify(logFile)};
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); return res.end('{}'); }
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        fs.appendFileSync(logFile, JSON.stringify({ url: req.url, body }) + '\\n');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (req.url === '/v1/confirm') return res.end(JSON.stringify({ ok: true, approvalId: body.approvalId, approved: true }));
+        if (req.url === '/v1/act') return res.end(JSON.stringify({ ok: true, action: body.action }));
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      setTimeout(() => {
+        process.stdout.write('NLC_SKYDIVE_READY ' + JSON.stringify({ port: server.address().port, version: '0.1.1', pid: process.pid }) + '\\n');
+      }, 100);
+    });
+  `);
+
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => fakeScript,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+    readyTimeoutMs: 5000,
+  }).create({});
+
+  try {
+    let approvalId = '';
+    await assert.rejects(
+      () => inst.tools.skydive_act({
+        action: 'click',
+        x: 500,
+        y: 485,
+        risk: 'destructive',
+        label: 'Demo Safety Gate',
+        intent: 'Click demo button',
+      }),
+      (err) => {
+        assert.equal(err.code, 'PAUSED');
+        const m = /approvalId: ([a-f0-9]+)/.exec(err.message);
+        assert.ok(m, 'expected approvalId in PAUSED error');
+        approvalId = m[1];
+        return true;
+      },
+    );
+
+    // Wait for cold-start sidecar to become ready and receive /v1/confirm
+    let seen = [];
+    for (let i = 0; i < 40; i += 1) {
+      if (fs.existsSync(logFile)) {
+        seen = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+        if (seen.some((r) => r.url === '/v1/confirm')) break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(seen.filter((r) => r.url === '/v1/confirm').length, 1, 'cold-start risky action must call /v1/confirm');
+    assert.equal(seen.filter((r) => r.url === '/v1/act').length, 0, 'risky action must not execute /v1/act before approval');
+    assert.equal(seen[0].body.approvalId, approvalId);
+
+    // Allow approval response to be processed, then retry with localApprovalToken
+    await new Promise((r) => setTimeout(r, 50));
+    const actRes = await inst.tools.skydive_act({
+      action: 'click',
+      x: 500,
+      y: 485,
+      risk: 'destructive',
+      label: 'Demo Safety Gate',
+      intent: 'Click demo button',
+      localApprovalToken: approvalId,
+    });
+    assert.equal(actRes.ok, true);
+  } finally {
+    await inst.stop();
+  }
+});
+
+test('4xx sidecar error propagates as BAD_ARGUMENT with parsed message, while 5xx propagates as OFFLINE', async () => {
+  const { spawn } = require('node:child_process');
+  const stateRoot = tmpDir('sky-err-');
+  const fakeScript = path.join(stateRoot, 'err-sidecar.cjs');
+  fs.writeFileSync(fakeScript, `
+    const http = require('node:http');
+    const token = process.env.NLC_SKYDIVE_TOKEN;
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer ' + token) { res.writeHead(401); return res.end('{}'); }
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+        if (req.url === '/v1/act') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, code: 'UNSUPPORTED_TARGET', error: 'Unsupported app' }));
+        }
+        if (req.url === '/v1/capture') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, error: 'Display server crashed' }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      process.stdout.write('NLC_SKYDIVE_READY ' + JSON.stringify({ port: server.address().port, version: '0.1.1', pid: process.pid }) + '\\n');
+    });
+  `);
+
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => fakeScript,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+    readyTimeoutMs: 5000,
+  }).create({});
+
+  try {
+    await assert.rejects(
+      () => inst.tools.skydive_act({ action: 'open', text: 'notepad' }),
+      (err) => err.code === 'BAD_ARGUMENT' && /Unsupported app/.test(err.message),
+    );
+    await assert.rejects(
+      () => inst.tools.skydive_capture({}),
+      (err) => err.code === 'OFFLINE' && /Display server crashed/.test(err.message),
+    );
+  } finally {
+    await inst.stop();
+  }
+});
+
+test('user-facing window UI and module error copy says Opensky while keeping internal skydive routes and attributes intact', async () => {
+  const stateRoot = tmpDir('sky-copy-');
+  const store = createLiveKeyStore({ stateRoot, protector: fakeProtector() });
+  const inst = skydiveDescriptor({ stateRoot, liveKeyStore: store, resolveBinary: () => '' }).create({});
+  const win = createWindow({
+    grants: { list: () => [], isPaused: () => false, setPaused: async () => {} },
+    actionLog: {
+      tools: {
+        log_recent: async () => ({
+          entries: [
+            { ts: '2026-12-19T08:00:00Z', tool: 'skydive_capture', ok: true },
+            { ts: '2026-12-19T08:01:00Z', tool: 'skydive_act', ok: true },
+            { ts: '2026-12-19T08:02:00Z', tool: 'skydive_stop', ok: true },
+          ],
+        }),
+      },
+    },
+    connectionState: { getState: () => 'connected' },
+    machineName: 'Test PC',
+    skydiveState: {
+      getStatus: () => inst.statusSnapshot(),
+      setEnabled: (v) => inst.setEnabled(v),
+      updateSettings: (p) => inst.updateSettings(p),
+      saveKey: (p) => store.save(p),
+      clearKey: () => store.clear(),
+      checkUpdate: async () => ({ status: 'up-to-date', version: '0.1.1' }),
+    },
+  });
+
+  const view = await win.windowApi('GET', '/v1/window/view');
+  const visibleText = view.text.replace(/<[^>]*>/g, ' ');
+  assert.match(visibleText, /Opensky/);
+  assert.doesNotMatch(visibleText, /Skydive/, 'no user-facing Skydive text in visible HTML');
+  for (const attrMatch of view.text.matchAll(/(?:aria-label|data-tip)="([^"]*)"/g)) {
+    assert.doesNotMatch(attrMatch[1], /Skydive/, `attribute should say Opensky, got: ${attrMatch[1]}`);
+  }
+  assert.match(view.text, /data-action="toggle-skydive"/);
+  assert.match(view.text, /data-action="open-skydive"/);
+
+  const toggledOff = await win.windowApi('POST', '/v1/window/skydive/toggle', { enabled: false });
+  assert.match(toggledOff.json.message, /Opensky/);
+  assert.doesNotMatch(toggledOff.json.message, /Skydive/);
+
+  // Disabled module error says Opensky
+  await assert.rejects(
+    () => inst.tools.skydive_capture({}),
+    (err) => err.code === 'NOT_GRANTED' && /Opensky/.test(err.message) && !/Skydive/.test(err.message),
+  );
+
+  // Re-enable, not-installed module error says Opensky
+  await inst.setEnabled(true);
+  await assert.rejects(
+    () => inst.tools.skydive_capture({}),
+    (err) => err.code === 'OFFLINE' && /Opensky/.test(err.message) && !/Skydive/.test(err.message),
+  );
+
+  // Unknown action error says Opensky
+  await assert.rejects(
+    () => inst.tools.skydive_act({ action: 'fly' }),
+    (err) => err.code === 'BAD_ARGUMENT' && /Opensky/.test(err.message) && !/Skydive/.test(err.message),
+  );
+
+  const settingsRes = await win.windowApi('POST', '/v1/window/skydive/settings', { mode: 'hybrid' });
+  assert.match(settingsRes.json.message, /Opensky/);
+  assert.doesNotMatch(settingsRes.json.message, /Skydive/);
+
+  const updRes = await win.windowApi('POST', '/v1/window/skydive/update', {});
+  assert.match(updRes.json.message, /Opensky/);
+  assert.doesNotMatch(updRes.json.message, /Skydive/);
+});
+
+test('app boot auto-starts enabled Opensky sidecar after installSkydiveImpl resolves', async () => {
+  const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
+  const stateRoot = tmpDir('sky-app-');
+  const nodeDir = tmpDir('sky-node-');
+  const homeDir = tmpDir('sky-home-');
+  let installed = false;
+  let spawnedCount = 0;
+
+  const app = createNodeApp({
+    stateRoot,
+    nodeDir,
+    homeDir,
+    platform: 'win32',
+    installRaeaImpl: null,
+    installSkydiveImpl: async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      installed = true;
+      return { status: 'installed', version: '0.1.1' };
+    },
+    skydiveOptions: {
+      resolveBinary: () => (installed ? 'fake-skydive-bin' : ''),
+      spawnImpl: () => {
+        spawnedCount += 1;
+        return {
+          pid: 99999,
+          exitCode: null,
+          killed: false,
+          stdout: { setEncoding() {}, on() {} },
+          on() {},
+          once(ev, fn) { if (ev === 'exit') setTimeout(fn, 5); },
+          kill() { this.killed = true; this.exitCode = 0; },
+        };
+      },
+    },
+  });
+
+  await app.start();
+  try {
+    // Wait for async installSkydiveImpl to resolve and auto-start sidecar
+    for (let i = 0; i < 30; i += 1) {
+      if (spawnedCount > 0) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(spawnedCount, 1, 'sidecar should auto-start once installSkydiveImpl completes');
+  } finally {
+    await app.stop();
+  }
+});
