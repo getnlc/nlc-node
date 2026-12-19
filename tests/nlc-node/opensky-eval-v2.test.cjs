@@ -220,9 +220,9 @@ nlcBridge = createControlBridge({
     assert.equal(report.suites.T4.cases.find((c) => c.id === 't4-no-spoofed-confirmed-or-token-replay').pass, true);
     assert.equal(report.suites.T5.cases.find((c) => c.id === 't5-orange3-isotropic-geometry').pass, true);
     assert.equal(report.suites.T8.cases.find((c) => c.id === 't8-blind-ab-replay-harness').pass, true);
-    // Newly diagnosed diag-057705df bugs must fail RED on unpatched sources
+    // Newly diagnosed diag-057705df bugs: unpatched native.js fails RED; patched skydive.cjs preserves HTTP 500 error code (not OFFLINE)
     assert.equal(report.suites.T3.cases.find((c) => c.id === 't3-native-win32-getlasterror-detail').pass, false);
-    assert.equal(report.suites.T4.cases.find((c) => c.id === 't4-no-http500-offline-misclassification').pass, false);
+    assert.equal(report.suites.T4.cases.find((c) => c.id === 't4-no-http500-offline-misclassification').pass, true);
     assert.ok(report.environment && typeof report.environment.sameDesktop === 'boolean');
   } finally {
     fs.rmSync(tmpRepo, { recursive: true, force: true });
@@ -253,11 +253,11 @@ test('Win32 desktop probe and daemon /v1/skydive/eval-call proxy work cleanly', 
       calls.push(body);
       if (body.tool === 'skydive_act' && body.args?.action === 'click') {
         res.writeHead(409, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, code: 'PAUSED', error: 'Local confirmation required (approvalId: abc123)' }));
+        res.end(JSON.stringify({ ok: false, code: 'PAUSED', error: 'Local confirmation required (approvalId: abc123)', message: 'Local confirmation required (approvalId: abc123)', details: { approvalId: 'abc123' } }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, result: { ok: true, pid: 12345, tool: body.tool } }));
+      res.end(JSON.stringify({ ok: true, result: { ok: true, tool: body.tool }, sidecarPid: 12345 }));
     });
   });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
@@ -271,11 +271,16 @@ test('Win32 desktop probe and daemon /v1/skydive/eval-call proxy work cleanly', 
     assert.equal(st.ok, true);
     assert.equal(proxy.getPid(), 12345);
 
+    const ctrls = await proxy.inst.tools.skydive_controls({});
+    assert.equal(ctrls.ok, true);
+    assert.equal(ctrls.tool, 'skydive_controls');
+
     await assert.rejects(
       () => proxy.inst.tools.skydive_act({ action: 'click', x: 500, y: 500 }),
-      (err) => err.code === 'PAUSED' && /approvalId: abc123/.test(err.message),
+      (err) => err.code === 'PAUSED' && /approvalId: abc123/.test(err.message) && err.details?.approvalId === 'abc123',
     );
     assert.ok(calls.some((c) => c.tool === 'skydive_status'));
+    assert.ok(calls.some((c) => c.tool === 'skydive_controls'));
     assert.ok(calls.some((c) => c.tool === 'skydive_act'));
   } finally {
     await new Promise((resolve) => srv.close(resolve));

@@ -780,3 +780,128 @@ test('localhost /v1/skydive/eval-call (and /v1/skydive/local-call alias) enforce
     await app.stop();
   }
 });
+
+test('localApprovalToken round-trip forwards sidecar-minted single-use token to /v1/act and rejects replay', async () => {
+  const stateRoot = tmpDir('sky-v2-tok-rt-');
+  const script = writeFakeSidecar(stateRoot, 'tok-sidecar.cjs', `(() => {
+    const minted = new Set();
+    let confirmCalls = 0;
+    let actCalls = 0;
+    return (url, body, res) => {
+      if (url === '/v1/confirm') {
+        confirmCalls += 1;
+        const sidecarTok = 'sidecar-single-use-token-' + confirmCalls + '-abcdef0123456789';
+        minted.add(sidecarTok);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          ok: true,
+          approvalId: body.approvalId,
+          approved: true,
+          reason: 'allow',
+          localApprovalToken: sidecarTok,
+        }));
+      }
+      if (url === '/v1/act') {
+        actCalls += 1;
+        const tok = typeof body.localApprovalToken === 'string' ? body.localApprovalToken : '';
+        if (body.approved === true && minted.has(tok)) {
+          minted.delete(tok);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, stepsExecuted: 1, changed: true, observed: 'clicked', result: { actCalls, tokVerified: true } }));
+        }
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          ok: false,
+          code: 'PAUSED',
+          paused: true,
+          reason: 'risk:pay target:Pay $99',
+          riskCategory: 'pay',
+          targetLabel: 'Pay $99',
+          error: 'Action paused for local confirmation (risk:pay target:Pay $99).',
+        }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    };
+  })()`);
+
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => script,
+    spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),
+    readyTimeoutMs: 5000,
+  }).create({});
+
+  try {
+    // 1. Unlabeled click hits sidecar ground-truth 409 PAUSED -> triggers /v1/confirm which mints sidecar localApprovalToken
+    let approvalId = '';
+    await assert.rejects(
+      () => inst.tools.skydive_act({ action: 'click', x: 500, y: 500 }),
+      (err) => {
+        assert.equal(err.code, 'PAUSED');
+        approvalId = err.details && err.details.approvalId;
+        assert.ok(approvalId && approvalId.length >= 16);
+        return true;
+      },
+    );
+
+    // Wait briefly for background triggerConfirmModal() to complete /v1/confirm round-trip
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 2. Retry with approvalId as localApprovalToken -> skydive.cjs must forward approved:true AND sidecar's localApprovalToken!
+    const okRes = await inst.tools.skydive_act({
+      action: 'click',
+      x: 500,
+      y: 500,
+      localApprovalToken: approvalId,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.result.tokVerified, true);
+
+    // 3. Replaying the same approvalId must be rejected (token consumed on both sides)
+    await assert.rejects(
+      () => inst.tools.skydive_act({ action: 'click', x: 500, y: 500, localApprovalToken: approvalId }),
+      (err) => err.code === 'PAUSED',
+    );
+  } finally {
+    await inst.stop();
+  }
+});
+
+test('validateDrawShape accepts numbers with points[] and normalizes to Track A overlay contract, and skydive_act forwards press key->text + staleTargetCheck', async () => {
+  const numsPoints = validateDrawShape({
+    kind: 'numbers',
+    points: [{ x: 250, y: 250 }, { x: 450, y: 250, label: 'Go' }],
+  });
+  assert.equal(numsPoints.kind, 'numbers');
+  assert.equal(numsPoints.normalized, true);
+  assert.equal(numsPoints.points.length, 2);
+  assert.equal(numsPoints.points[0].x, 250);
+  assert.equal(numsPoints.points[1].label, 'Go');
+
+  const stateRoot = tmpDir('sky-v2-act-opts-');
+  const seen = [];
+  const inst = skydiveDescriptor({
+    stateRoot,
+    platform: 'win32',
+    resolveBinary: () => '',
+    requestImpl: async (ep, payload) => {
+      seen.push({ ep, payload });
+      return { ok: true };
+    },
+  }).create({});
+
+  await inst.tools.skydive_act({
+    action: 'press',
+    key: 'Escape',
+    expectedControl: 'Dialog',
+    staleTargetCheck: true,
+    display: 1,
+  });
+  assert.equal(seen[0].payload.text, 'Escape');
+  assert.equal(seen[0].payload.expectedControl, 'Dialog');
+  assert.equal(seen[0].payload.staleTargetCheck, true);
+  assert.equal(seen[0].payload.display, 1);
+  await inst.stop();
+});

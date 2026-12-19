@@ -59,6 +59,10 @@ export const ORANGE3_TARGET_CSS_PX = 24;
 const VALID_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 const VALID_PNG_DATA_URL = `data:image/png;base64,${VALID_PNG_BASE64}`;
+// Valid minimal 1x1 JPEG (FF D8 FF E0 ... FF D9)
+const VALID_JPEG_BASE64 =
+  '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
+const VALID_JPEG_DATA_URL = `data:image/jpeg;base64,${VALID_JPEG_BASE64}`;
 
 function round2(n) {
   return Math.round(n * 100) / 100;
@@ -550,12 +554,14 @@ export function createDaemonSidecarProxy({ live, evalCallPath = '/v1/skydive/eva
     const text = await res.text();
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch {}
-    if (!res.ok || (data && data.ok === false && data.error)) {
+    if (!res.ok || (data && data.ok === false)) {
       const err = new Error(data?.error || data?.message || `Daemon eval-call failed (${res.status})`);
       err.code = data?.code || (res.status >= 400 && res.status < 500 ? 'BAD_ARGUMENT' : 'DAEMON_ERROR');
       err.status = res.status;
+      if (data && data.details && typeof data.details === 'object') err.details = data.details;
       throw err;
     }
+    if (Number.isInteger(data?.sidecarPid) && data.sidecarPid > 0) cachedPid = data.sidecarPid;
     const result = data && Object.prototype.hasOwnProperty.call(data, 'result') ? data.result : data;
     if (Number.isInteger(result?.pid) && result.pid > 0) cachedPid = result.pid;
     return result;
@@ -564,6 +570,7 @@ export function createDaemonSidecarProxy({ live, evalCallPath = '/v1/skydive/eva
   const tools = {
     skydive_status: (args = {}) => invokeTool('skydive_status', args),
     skydive_capture: (args = {}) => invokeTool('skydive_capture', args),
+    skydive_controls: (args = {}) => invokeTool('skydive_controls', args),
     skydive_draw: (args = {}) => invokeTool('skydive_draw', args),
     skydive_act: (args = {}) => invokeTool('skydive_act', args),
     skydive_stop: (args = {}) => invokeTool('skydive_stop', args),
@@ -672,12 +679,45 @@ function setClipboardText(text) {
   }
 }
 
-function writeOfflineFakeSidecar(dir, { readyDelayMs = 40 } = {}) {
+function inspectOfflineRepoCapabilities(skydiveRepo) {
+  const mainJs = readSidecarSource(skydiveRepo, 'main.js');
+  const managedJs = readSidecarSource(skydiveRepo, 'nlc-managed.js');
+  const bridgeJs = readSidecarSource(skydiveRepo, 'nlc-bridge.js');
+  const bridgeBlock = /nlcBridge\s*=\s*createControlBridge\([\s\S]{0,1800}/.exec(mainJs)?.[0] || '';
+  const hardcodesLocalOnlyTrue = /act\s*:\s*async\s*\([^)]*\)\s*=>\s*act\(\s*\[[^\]]+\]\s*,\s*true\s*\)/.test(mainJs);
+  const delegatesCapture = /capture\s*:\s*\([^)]*\)\s*=>\s*nlcController\.capture\(/.test(bridgeBlock);
+  const delegatesAct = /act\s*:\s*\([^)]*\)\s*=>\s*nlcController\.act\(/.test(bridgeBlock);
+  const captureAcceptsDisplay =
+    /capture\s*:\s*async\s*\(\s*\{[^}]*\bdisplay\b/.test(bridgeBlock) ||
+    (delegatesCapture && /async\s+function\s+capture\s*\(\s*\{[^}]*\bdisplay\b/.test(managedJs));
+  const captureHasDpiMeta =
+    (delegatesCapture && /\bscaleFactor\b/.test(managedJs) && /\blogicalBounds\b/.test(managedJs) && /\bdisplay\s*:\s*displayIndex\b/.test(managedJs)) ||
+    (/\bscaleFactor\b/.test(bridgeBlock) && /\blogicalBounds\b/.test(bridgeBlock));
+  const captureUsesJpeg =
+    (delegatesCapture && /toJPEG\(/.test(managedJs) && /image\/jpeg/.test(managedJs) && /DEFAULT_MAX_BYTES|maxBytes/.test(managedJs)) ||
+    (/toJPEG\(/.test(bridgeBlock) && /image\/jpeg/.test(bridgeBlock));
+  const actHasFeedback =
+    !hardcodesLocalOnlyTrue &&
+    ((delegatesAct && /\bchanged\b/.test(managedJs) && /\bobserved\b/.test(managedJs) && /\bstepsExecuted\b/.test(managedJs)) ||
+      (/\bchanged\b/.test(bridgeBlock) && /\bobserved/.test(bridgeBlock)));
+  const hasControlsEndpoint = /\/v1\/controls/.test(bridgeJs);
+  return {
+    captureAcceptsDisplay,
+    captureHasDpiMeta,
+    captureUsesJpeg,
+    actHasFeedback,
+    hasControlsEndpoint,
+  };
+}
+
+function writeOfflineFakeSidecar(dir, { readyDelayMs = 40, capabilities = {} } = {}) {
   const scriptPath = path.join(dir, 'fake-sidecar-v2.cjs');
   const script = `'use strict';
 const http = require('node:http');
 const token = process.env.NLC_SKYDIVE_TOKEN || '';
 const PNG = ${JSON.stringify(VALID_PNG_DATA_URL)};
+const JPEG = ${JSON.stringify(VALID_JPEG_DATA_URL)};
+const CAPS = ${JSON.stringify(capabilities)};
 const failsafe = setTimeout(() => process.exit(0), 60000);
 if (failsafe.unref) failsafe.unref();
 process.on('SIGTERM', () => process.exit(0));
@@ -693,10 +733,48 @@ const srv = http.createServer((req, res) => {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-    if (req.url === '/v1/health') return send(res, 200, { ok: true, version: '0.1.1', pid: process.pid });
-    if (req.url === '/v1/capture') return send(res, 200, { ok: true, dataUrl: PNG, width: body.maxWidth || 1280, height: 720 });
+    if (req.url === '/v1/health') return send(res, 200, { ok: true, version: CAPS.captureUsesJpeg ? '0.2.0' : '0.1.1', pid: process.pid });
+    if (req.url === '/v1/capture') {
+      const dataUrl = CAPS.captureUsesJpeg ? JPEG : PNG;
+      const base = { ok: true, dataUrl, width: body.maxWidth || 1280, height: 720 };
+      if (CAPS.captureUsesJpeg) base.mimeType = 'image/jpeg';
+      if (CAPS.captureHasDpiMeta) {
+        base.display = body.display === undefined ? 0 : Math.max(0, Math.floor(Number(body.display) || 0));
+        base.displayCount = 1;
+        base.scaleFactor = 1;
+        base.logicalBounds = { x: 0, y: 0, width: 1920, height: 1080 };
+        base.frontApp = 'TestApp';
+        base.frontWindow = 'Test Window';
+        base.controls = [];
+      }
+      return send(res, 200, base);
+    }
+    if (req.url === '/v1/controls' && CAPS.hasControlsEndpoint) {
+      return send(res, 200, {
+        ok: true,
+        frontApp: 'TestApp',
+        frontWindow: 'Test Window',
+        display: body.display === undefined ? 0 : Math.max(0, Math.floor(Number(body.display) || 0)),
+        scaleFactor: 1,
+        logicalBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        controls: [],
+      });
+    }
     if (req.url === '/v1/draw') return send(res, 200, { ok: true, count: (body.shapes || []).length });
-    if (req.url === '/v1/act') return send(res, 200, { ok: true, result: '' });
+    if (req.url === '/v1/act') {
+      if (CAPS.actHasFeedback) {
+        return send(res, 200, {
+          ok: true,
+          stepsExecuted: Array.isArray(body.steps) ? body.steps.length : 1,
+          changed: true,
+          observed: 'The screen changed after the action.',
+          frontApp: 'TestApp',
+          frontWindow: 'Test Window',
+          result: null,
+        });
+      }
+      return send(res, 200, { ok: true, result: '' });
+    }
     if (req.url === '/v1/confirm') return send(res, 200, { ok: true, approvalId: body.approvalId, approved: false, reason: 'eval' });
     if (req.url === '/v1/stop') return send(res, 200, { ok: true, stopped: true });
     return send(res, 404, { ok: false, error: 'not_found' });
@@ -704,7 +782,7 @@ const srv = http.createServer((req, res) => {
 });
 setTimeout(() => {
   srv.listen(0, '127.0.0.1', () => {
-    process.stdout.write('NLC_SKYDIVE_READY ' + JSON.stringify({ port: srv.address().port, version: '0.1.1', pid: process.pid }) + '\\n');
+    process.stdout.write('NLC_SKYDIVE_READY ' + JSON.stringify({ port: srv.address().port, version: CAPS.captureUsesJpeg ? '0.2.0' : '0.1.1', pid: process.pid }) + '\\n');
   });
 }, ${Number(readyDelayMs)});
 `;
@@ -717,7 +795,7 @@ setTimeout(() => {
  * In live mode, ALWAYS passes a fresh --user-data-dir=<tmp> to Skydive.exe so it
  * NEVER collides with Electron's app.requestSingleInstanceLock() on any running instance!
  */
-function createIsolatedSidecar({ mode, live }) {
+function createIsolatedSidecar({ mode, live, skydiveRepo = '' }) {
   const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-state-'));
   const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), 'opensky-v2-udata-'));
   writeSkydiveConfig(tmpState, { enabled: true, mode: 'hybrid' });
@@ -755,7 +833,8 @@ function createIsolatedSidecar({ mode, live }) {
       return child;
     };
   } else {
-    const fakeScript = writeOfflineFakeSidecar(tmpState);
+    const capabilities = inspectOfflineRepoCapabilities(skydiveRepo);
+    const fakeScript = writeOfflineFakeSidecar(tmpState, { capabilities });
     resolveBin = () => fakeScript;
     spawnWrap = (bin, args, opts) => {
       const child = spawn(process.execPath, [bin, ...args], opts);
@@ -813,7 +892,10 @@ async function runSuiteT0({ mode, skydiveRepo, sidecar, caseMap }) {
   // Source-level checks for --nlc-managed UI suppression
   const createsBarUnconditionally = /\bbar\s*=\s*windowFor\(\s*["']bar["']/.test(mainJs) &&
     !/if\s*\(\s*!nlcManaged\s*\)\s*\{?[\s\S]{0,120}\bbar\s*=\s*windowFor\(\s*["']bar["']/.test(mainJs);
+  const applyPresenceFn = /function\s+applyPresence\s*\(\s*\)\s*\{[\s\S]{0,200}\}/.exec(mainJs)?.[0] || '';
+  const applyPresenceSelfGuarded = /if\s*\(\s*nlcManaged\b/.test(applyPresenceFn);
   const callsApplyPresenceUnconditionally = /\bapplyPresence\(\)/.test(mainJs) &&
+    !applyPresenceSelfGuarded &&
     !/if\s*\(\s*!nlcManaged\s*\)\s*\{?[\s\S]{0,80}\bapplyPresence\(\)/.test(mainJs);
   const presenceCreatesTaskbarAnchor = /taskbar\s*\(\s*on\s*\)/.test(presenceJs) &&
     /new\s+BrowserWindow\([\s\S]{0,220}title:\s*["'](?:Opensky|Skydive)["']/.test(presenceJs);
@@ -882,8 +964,12 @@ async function runSuiteT1({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
   // t1-multimonitor-display-honored
   {
     const t0 = performance.now();
+    const managedJs = readSidecarSource(skydiveRepo, 'nlc-managed.js');
     const bridgeBlock = /nlcBridge\s*=\s*createControlBridge\([\s\S]{0,1800}/.exec(mainJs)?.[0] || '';
-    const captureAcceptsDisplay = /capture\s*:\s*async\s*\(\s*\{[^}]*\bdisplay\b/.test(bridgeBlock);
+    const delegatesCapture = /capture\s*:\s*\([^)]*\)\s*=>\s*nlcController\.capture\(/.test(bridgeBlock);
+    const captureAcceptsDisplay =
+      /capture\s*:\s*async\s*\(\s*\{[^}]*\bdisplay\b/.test(bridgeBlock) ||
+      (delegatesCapture && /async\s+function\s+capture\s*\(\s*\{[^}]*\bdisplay\b/.test(managedJs));
     let capResp = null;
     if (sidecar) {
       capResp = await sidecar.inst.tools.skydive_capture({ display: 0, maxWidth: 1280 }).catch(() => null);
@@ -1124,7 +1210,7 @@ async function runSuiteT2({ mode, skydiveRepo, sidecar, live, caseMap }) {
 
   // t2-cold-start-budget
   {
-    const cold = createIsolatedSidecar({ mode, live });
+    const cold = createIsolatedSidecar({ mode, live, skydiveRepo });
     const t0 = performance.now();
     try {
       const cap = await cold.inst.tools.skydive_capture({ maxWidth: 1280 });
@@ -1188,18 +1274,26 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
     const capHasControls = Boolean(Array.isArray(cap?.controls) && cap?.frontApp && cap?.frontWindow);
     const bridgeHasControlsEndpoint = /\/v1\/controls/.test(bridgeJs);
     let liveControlsOk = false;
-    if (mode === 'live' && sidecar.getPort() && sidecar.getToken()) {
-      try {
-        const resp = await fetch(`http://127.0.0.1:${sidecar.getPort()}/v1/controls`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sidecar.getToken()}` },
-          body: '{}',
-        });
-        if (resp.ok) {
-          const data = await resp.json();
+    if (mode === 'live') {
+      if (typeof sidecar.inst.tools.skydive_controls === 'function') {
+        try {
+          const data = await sidecar.inst.tools.skydive_controls({});
           liveControlsOk = Boolean(Array.isArray(data?.controls) && (data?.frontApp || data?.frontWindow));
-        }
-      } catch {}
+        } catch {}
+      }
+      if (!liveControlsOk && sidecar.getPort() && sidecar.getToken()) {
+        try {
+          const resp = await fetch(`http://127.0.0.1:${sidecar.getPort()}/v1/controls`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sidecar.getToken()}` },
+            body: '{}',
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            liveControlsOk = Boolean(Array.isArray(data?.controls) && (data?.frontApp || data?.frontWindow));
+          }
+        } catch {}
+      }
     }
     const pass = capHasControls || (bridgeHasControlsEndpoint && (mode !== 'live' || liveControlsOk));
     recordCase(
@@ -1312,9 +1406,10 @@ async function runSuiteT3({ mode, skydiveRepo, sidecar, fixture, caseMap }) {
   {
     const t0 = performance.now();
     const nativeJs = readSidecarSource(skydiveRepo, 'native.js');
-    const readsGetLastError = /\bGetLastError\b|\bgetLastError\b|\bkoffi\.errno\b/i.test(nativeJs);
-    const moveFn = /move\s*:\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,260}\}/.exec(nativeJs)?.[0] || '';
-    const clickFn = /click\s*\([^)]*\)\s*\{[\s\S]{0,400}\}/.exec(nativeJs)?.[0] || '';
+    const winSection = /function\s+windows\s*\(\s*\)\s*\{[\s\S]*?\n\}/.exec(nativeJs)?.[0] || nativeJs;
+    const readsGetLastError = /\bGetLastError\b|\bgetLastError\b|\bkoffi\.errno\b/i.test(winSection);
+    const moveFn = /move\s*:\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,260}\}/.exec(winSection)?.[0] || '';
+    const clickFn = /click\s*\([^)]*\)\s*\{[\s\S]{0,400}\}/.exec(winSection)?.[0] || '';
     const moveIncludesErr = /GetLastError|lastError|err=|code=/i.test(moveFn);
     const clickIncludesErr = /GetLastError|lastError|err=|code=/i.test(clickFn);
     const pass = readsGetLastError && moveIncludesErr && clickIncludesErr;
@@ -1639,8 +1734,14 @@ async function runSuiteT5({ mode, skydiveRepo, sidecar, caseMap }) {
   // t5-auto-resting-chevron
   {
     const t0 = performance.now();
+    const managedJs = readSidecarSource(skydiveRepo, 'nlc-managed.js');
+    const bridgeBlock = /nlcBridge\s*=\s*createControlBridge\([\s\S]{0,1800}/.exec(mainJs)?.[0] || '';
     const bridgeActBlock = /act\s*:\s*async[\s\S]{0,280}/.exec(mainJs)?.[0] || '';
-    const callsRestPointer = /restPointer\(\)/.test(bridgeActBlock);
+    const delegatesRestPointer =
+      /createManagedController\([\s\S]{0,600}\brestPointer\b/.test(mainJs) &&
+      /act\s*:\s*\([^)]*\)\s*=>\s*nlcController\.act\(/.test(bridgeBlock) &&
+      /finally\s*\{[\s\S]{0,120}\brestPointer\(\)/.test(managedJs);
+    const callsRestPointer = /restPointer\(\)/.test(bridgeActBlock) || delegatesRestPointer;
     let overlayStillVisible = null;
     let actErr = '';
     if (mode === 'live') {
@@ -2262,7 +2363,7 @@ export async function runEvalV2({
   const sidecar = needsSidecar
     ? (resolvedLiveTarget === 'daemon'
         ? createDaemonSidecarProxy({ live })
-        : createIsolatedSidecar({ mode, live }))
+        : createIsolatedSidecar({ mode, live, skydiveRepo: resolvedRepo }))
     : null;
 
   try {
