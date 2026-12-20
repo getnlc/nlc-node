@@ -11,6 +11,9 @@ const path = require('node:path');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const INCOMING_STEP = 101;
 const RECEIPT_SCAN_LIMIT = 50;
+const RECEIPT_CACHE_MAX_FILES = 256;
+const receiptCache = new Map(); // file -> { dbMtimeMs, dbSize, dbIno, walMtimeMs, walSize, lastScannedIdx, recentPayloads: [{ idx, buf }], activityMs }
+let receiptOpenCount = 0;
 
 function bindingsDir({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_ANTIGRAVITY_BINDINGS_DIR || path.join(homeDir, '.codex', 'gateway-runtime', 'antigravity-agent-bindings');
@@ -184,25 +187,99 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
   return [...rows.values()].sort((a, b) => a.agentId.localeCompare(b.agentId));
 }
 
-// Arrival receipt from the worker's own SQLite conversation store (read-only; SQLite reads both <id>.db and <id>.db-wal).
-function findReceipt({ file, marker } = {}) {
-  if (typeof file !== 'string' || !file || typeof marker !== 'string' || !marker || !fs.existsSync(file)) return null;
-  let db;
-  try {
-    const { DatabaseSync } = require('node:sqlite');
-    db = new DatabaseSync(file, { readOnly: true });
-    const rows = db.prepare('SELECT step_payload FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT ?').all(INCOMING_STEP, RECEIPT_SCAN_LIMIT);
-    const needle = Buffer.from(marker, 'utf8');
-    const matched = rows.some((row) => row && row.step_payload && Buffer.from(row.step_payload).includes(needle));
-    if (!matched) return null;
-    const mtimeMs = conversationActivityMs(file);
-    return { at: new Date(mtimeMs > 0 ? mtimeMs : Date.now()).toISOString() };
-  } catch {
-    return null;
-  } finally {
-    if (db) try { db.close(); } catch { /* closed */ }
-  }
+function statSafe(target) {
+  try { return fs.statSync(target); } catch { return null; }
 }
+
+// Arrival receipt from the worker's own SQLite conversation store (read-only; SQLite reads both <id>.db and <id>.db-wal).
+// Stat-gated and incremental: skips reopening SQLite completely when neither .db nor -wal changed since the last scan,
+// and caches the most recent incoming step payloads in memory so checking multiple markers takes 0 extra SQLite opens.
+function findReceipt({ file, marker } = {}) {
+  if (typeof file !== 'string' || !file || typeof marker !== 'string' || !marker) return null;
+  const dbStat = statSafe(file);
+  if (!dbStat || !dbStat.isFile()) {
+    receiptCache.delete(file);
+    return null;
+  }
+  const walStat = statSafe(file + '-wal');
+  const dbMtimeMs = Number.isFinite(dbStat.mtimeMs) ? dbStat.mtimeMs : 0;
+  const dbSize = Number.isFinite(dbStat.size) ? dbStat.size : 0;
+  const dbIno = typeof dbStat.ino === 'number' ? dbStat.ino : 0;
+  const walMtimeMs = walStat && Number.isFinite(walStat.mtimeMs) ? walStat.mtimeMs : 0;
+  const walSize = walStat && Number.isFinite(walStat.size) ? walStat.size : 0;
+  const activityMs = Math.max(dbMtimeMs, walSize > 0 ? walMtimeMs : 0);
+  const needle = Buffer.from(marker, 'utf8');
+
+  let cached = receiptCache.get(file);
+  const unchanged = Boolean(
+    cached &&
+    cached.dbMtimeMs === dbMtimeMs &&
+    cached.dbSize === dbSize &&
+    cached.dbIno === dbIno &&
+    cached.walMtimeMs === walMtimeMs &&
+    cached.walSize === walSize,
+  );
+
+  if (!unchanged) {
+    // Detect DB shrink or file replacement (new inode) and reset the incremental cursor cleanly.
+    const reset = !cached || dbSize < cached.dbSize || (dbIno && cached.dbIno && dbIno !== cached.dbIno);
+    const prevIdx = reset ? 0 : cached.lastScannedIdx;
+    const prevPayloads = reset ? [] : cached.recentPayloads;
+
+    let db;
+    try {
+      const { DatabaseSync } = require('node:sqlite');
+      receiptOpenCount++;
+      db = new DatabaseSync(file, { readOnly: true });
+      let rows = prevIdx > 0
+        ? db.prepare('SELECT idx, step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT ?').all(INCOMING_STEP, prevIdx, RECEIPT_SCAN_LIMIT)
+        : db.prepare('SELECT idx, step_payload FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT ?').all(INCOMING_STEP, RECEIPT_SCAN_LIMIT);
+      let effectivePrevIdx = prevIdx;
+      let effectivePrevPayloads = prevPayloads;
+      if (prevIdx > 0 && rows.length === 0) {
+        const meta = db.prepare('SELECT MAX(idx) AS maxIdx FROM steps WHERE step_type = ?').get(INCOMING_STEP);
+        const currentMax = meta && typeof meta.maxIdx === 'number' ? meta.maxIdx : 0;
+        if (currentMax < prevIdx) {
+          effectivePrevIdx = 0;
+          effectivePrevPayloads = [];
+          rows = db.prepare('SELECT idx, step_payload FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT ?').all(INCOMING_STEP, RECEIPT_SCAN_LIMIT);
+        }
+      }
+      let maxIdx = effectivePrevIdx;
+      const incoming = [];
+      for (const row of rows) {
+        if (!row) continue;
+        const idx = typeof row.idx === 'number' && Number.isFinite(row.idx) ? row.idx : 0;
+        if (idx > maxIdx) maxIdx = idx;
+        if (row.step_payload) incoming.push({ idx, buf: Buffer.from(row.step_payload) });
+      }
+      const combined = incoming.length
+        ? [...incoming, ...effectivePrevPayloads].sort((a, b) => b.idx - a.idx).slice(0, RECEIPT_SCAN_LIMIT)
+        : effectivePrevPayloads;
+      cached = { dbMtimeMs, dbSize, dbIno, walMtimeMs, walSize, lastScannedIdx: maxIdx, recentPayloads: combined, activityMs };
+      if (!receiptCache.has(file) && receiptCache.size >= RECEIPT_CACHE_MAX_FILES) {
+        receiptCache.delete(receiptCache.keys().next().value);
+      }
+      receiptCache.set(file, cached);
+    } catch {
+      return null;
+    } finally {
+      if (db) try { db.close(); } catch { /* closed */ }
+    }
+  } else {
+    // Refresh LRU order on hit.
+    receiptCache.delete(file);
+    receiptCache.set(file, cached);
+  }
+
+  const matched = cached.recentPayloads.some((item) => item && item.buf && item.buf.includes(needle));
+  if (!matched) return null;
+  const stampMs = cached.activityMs > 0 ? cached.activityMs : Date.now();
+  return { at: new Date(stampMs).toISOString() };
+}
+
+function _getReceiptOpenCount() { return receiptOpenCount; }
+function _clearReceiptCache() { receiptCache.clear(); }
 
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
 
@@ -253,5 +330,5 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
 }
 
-module.exports = { listAgents, wake, findReceipt, bindingsDir, readerDirOf, conversationsDir, agentRecordsFile };
+module.exports = { listAgents, wake, findReceipt, bindingsDir, readerDirOf, conversationsDir, agentRecordsFile, _getReceiptOpenCount, _clearReceiptCache };
 if (require.main === module) main();
