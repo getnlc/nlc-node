@@ -698,3 +698,119 @@ test('3c. provider.catchUp sends capabilities only when declared changed (never 
   assert.equal(catchUpBodies.length, 4);
   assert.deepEqual(catchUpBodies[3].capabilities, currentCaps, 'changed capabilities must be uploaded');
 });
+
+test('3d. createKeepAliveFetch handles SSE streaming, AbortController teardown, early break, headers.get, json(), post-header abort, and non-2xx stream cleanup', async (t) => {
+  let streamHits = 0;
+  let streamClosedCount = 0;
+  let lastEventIdSeen = null;
+  let return503 = false;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/runtime/agentmail/stream') {
+      streamHits++;
+      lastEventIdSeen = req.headers['last-event-id'] || null;
+      if (return503) {
+        res.writeHead(503, { 'content-type': 'text/plain' });
+        res.write('service unavailable');
+        // Intentionally hold open briefly; client must cancel without starving maxSockets.
+        const timer = setTimeout(() => { if (!res.writableEnded) res.end(); }, 2000);
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.on('close', () => { streamClosedCount++; });
+      // Send comment heartbeat + split SSE frame across two chunks + second frame, then stay open for abort/break.
+      res.write(': keepalive\n\n');
+      res.write('event: mail\nid: cur-1\nda');
+      setTimeout(() => {
+        if (!res.writableEnded) res.write('ta: {"cursor":"cur-1","events":[]}\n\n');
+      }, 20);
+      setTimeout(() => {
+        if (!res.writableEnded) res.write('event: mail\nid: cur-2\ndata: {"cursor":"cur-2","events":[]}\n\n');
+      }, 50);
+      return;
+    }
+    if (req.url === '/json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, value: 42 }));
+      return;
+    }
+    if (req.url === '/hang') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.write('partial');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const kaFetch = createKeepAliveFetch({ maxSockets: 2, freeSocketTimeoutMs: 120 });
+  t.after(async () => {
+    kaFetch.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  // 1. Case-insensitive headers.get() and json()
+  const jsonRes = await kaFetch(`http://127.0.0.1:${port}/json`);
+  assert.equal(jsonRes.ok, true);
+  assert.equal(jsonRes.headers.get('Content-Type'), 'application/json');
+  assert.equal(jsonRes.headers.get('X-Missing'), null);
+  assert.deepEqual(await jsonRes.json(), { ok: true, value: 42 });
+
+  // 2. Post-header abort BEFORE text() must reject promptly (never hang)
+  const lateAc = new AbortController();
+  const hangRes = await kaFetch(`http://127.0.0.1:${port}/hang`, { signal: lateAc.signal });
+  lateAc.abort(new Error('late-abort'));
+  await new Promise((r) => setTimeout(r, 25));
+  await assert.rejects(() => hangRes.text(), /late-abort/);
+
+  // Helper provider wired through createKeepAliveFetch to local HTTP SSE server
+  const provider = createProvider({
+    credential: {
+      runtimeExchangeUrl: 'https://central.fixture/runtime/event',
+      runtimeInstallationToken: 'tok',
+      localPrincipalDigest: 'a'.repeat(64),
+    },
+    fetchImpl: (url, init) => {
+      const u = new URL(String(url));
+      return kaFetch(`http://127.0.0.1:${port}${u.pathname}${u.search}`, init);
+    },
+    admit: () => true,
+  });
+
+  // 3. End-to-end SSE streaming with split frames, heartbeat comment, and AbortController teardown
+  const sseAc = new AbortController();
+  const received = [];
+  await assert.rejects(async () => {
+    for await (const page of provider.stream({ cursor: 'cur-0', signal: sseAc.signal })) {
+      received.push(page.cursor);
+      if (received.length === 2) sseAc.abort(new Error('stop-sse'));
+    }
+  }, /stop-sse/);
+  assert.deepEqual(received, ['cur-1', 'cur-2']);
+  assert.equal(lastEventIdSeen, 'cur-0');
+  for (let i = 0; i < 20 && streamClosedCount < 1; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(streamClosedCount, 1, 'AbortController must close underlying SSE socket cleanly');
+
+  // 4. Early break out of SSE for-await closes underlying socket without needing abort
+  const early = [];
+  for await (const page of provider.stream({ cursor: 'cur-2' })) {
+    early.push(page.cursor);
+    break;
+  }
+  assert.deepEqual(early, ['cur-1']);
+  for (let i = 0; i < 20 && streamClosedCount < 2; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(streamClosedCount, 2, 'early break from SSE stream must close underlying socket');
+
+  // 5. Repeated HTTP 503 on /stream must release sockets immediately without starving maxSockets=2
+  return503 = true;
+  const t0 = Date.now();
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(async () => {
+      for await (const _ of provider.stream({ cursor: null })) { /* unreachable */ }
+    }, /Authenticated mail stream unavailable/);
+  }
+  assert.ok(Date.now() - t0 < 1500, `5x HTTP 503 stream failures must not starve maxSockets=2 (took ${Date.now() - t0}ms)`);
+  assert.equal(streamHits, 7);
+});
