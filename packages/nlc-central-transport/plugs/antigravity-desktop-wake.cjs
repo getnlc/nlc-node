@@ -425,13 +425,31 @@ function computeTrailingSameToolCount(calls) {
   return count;
 }
 
-function extractUuidAt(text, startIdx) {
+function extractUuidAt(text, startIdx, { rejectSlashAfter = false } = {}) {
   if (startIdx < 0 || startIdx + 36 > text.length) return null;
+  if (rejectSlashAfter && text[startIdx + 36] === '/') return null;
   const candidate = text.slice(startIdx, startIdx + 36);
   return UUID.test(candidate) ? candidate : null;
 }
 
-function parseAntigravityTranscript(filePath, platform = process.platform) {
+function extractParentFromSystemMessage(obj, selfConvId) {
+  if (!obj || obj.type !== 'SYSTEM_MESSAGE') return null;
+  if (typeof obj.parent_conversation_id === 'string' && UUID.test(obj.parent_conversation_id) && obj.parent_conversation_id !== selfConvId) {
+    return obj.parent_conversation_id;
+  }
+  if (typeof obj.content !== 'string' || !obj.content) return null;
+  // Pure string-offset extraction of sender=<uuid> (rejecting sender=<uuid>/task-N background task notifications)
+  // or caller id: "<uuid>" (zero regex).
+  const sIdx = obj.content.indexOf('sender=');
+  const bySender = sIdx >= 0 ? extractUuidAt(obj.content, sIdx + 7, { rejectSlashAfter: true }) : null;
+  if (bySender && bySender !== selfConvId) return bySender;
+  const idIdx = obj.content.indexOf('id: "');
+  const byCaller = idIdx >= 0 ? extractUuidAt(obj.content, idIdx + 5) : null;
+  if (byCaller && byCaller !== selfConvId) return byCaller;
+  return null;
+}
+
+function parseAntigravityTranscript(filePath, platform = process.platform, selfConvId = '') {
   const target = toLongPath(filePath, platform);
   const st = statSafe(target);
   if (!st || !st.isFile()) {
@@ -441,11 +459,21 @@ function parseAntigravityTranscript(filePath, platform = process.platform) {
   const prev = inspectTranscriptCache.get(filePath);
   if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return prev.parsed;
 
+  let headRaw = '';
   let raw = '';
   let fd;
   try {
     fd = fs.openSync(target, 'r');
     const start = Math.max(0, st.size - INSPECT_TAIL_BYTES);
+    if (start > 0) {
+      // Read the first 16KB head so subagent parent identity at step 0..3 is preserved even on large transcripts.
+      const headLen = Math.min(st.size, 16 * 1024);
+      const headBuf = Buffer.alloc(headLen);
+      fs.readSync(fd, headBuf, 0, headLen, 0);
+      headRaw = headBuf.toString('utf8');
+      const lastNl = headRaw.lastIndexOf('\n');
+      if (lastNl >= 0) headRaw = headRaw.slice(0, lastNl);
+    }
     const len = st.size - start;
     const buf = Buffer.alloc(len);
     if (len > 0) fs.readSync(fd, buf, 0, len, start);
@@ -464,9 +492,30 @@ function parseAntigravityTranscript(filePath, platform = process.platform) {
   const childConversationIds = new Set();
   let totalToolCalls = 0;
   let parentSessionId = null;
+  let startedWithUserInput = false;
+  let sawAnyHeadStep = false;
   let lastTimestampMs = 0;
   let lastToolCall = null;
   let sawInvokeSubagent = false;
+
+  if (headRaw) {
+    for (const line of headRaw.split('\n')) {
+      const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (!trimmed || trimmed[0] !== '{') continue;
+      let obj;
+      try { obj = JSON.parse(trimmed); } catch { continue; }
+      sawAnyHeadStep = true;
+      if (obj.type === 'USER_INPUT' && !parentSessionId) {
+        startedWithUserInput = true;
+        break;
+      }
+      if (!parentSessionId && obj.type === 'SYSTEM_MESSAGE') {
+        const found = extractParentFromSystemMessage(obj, selfConvId);
+        if (found) { parentSessionId = found; break; }
+      }
+      if (obj.type === 'PLANNER_RESPONSE') break;
+    }
+  }
 
   for (const line of raw.split('\n')) {
     const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
@@ -478,20 +527,12 @@ function parseAntigravityTranscript(filePath, platform = process.platform) {
     const rawIso = typeof obj.created_at === 'string' && validTs > 0 ? obj.created_at : (validTs > 0 ? new Date(validTs).toISOString() : null);
     if (validTs > lastTimestampMs) lastTimestampMs = validTs;
 
-    if (obj.type === 'SYSTEM_MESSAGE') {
-      if (!parentSessionId && typeof obj.parent_conversation_id === 'string' && UUID.test(obj.parent_conversation_id)) {
-        parentSessionId = obj.parent_conversation_id;
-      } else if (!parentSessionId && typeof obj.content === 'string') {
-        // Pure string-offset extraction of sender=<uuid> or id: "<uuid>" (zero regex).
-        const sIdx = obj.content.indexOf('sender=');
-        const bySender = sIdx >= 0 ? extractUuidAt(obj.content, sIdx + 7) : null;
-        if (bySender) {
-          parentSessionId = bySender;
-        } else {
-          const idIdx = obj.content.indexOf('id: "');
-          const byCaller = idIdx >= 0 ? extractUuidAt(obj.content, idIdx + 5) : null;
-          if (byCaller) parentSessionId = byCaller;
-        }
+    if (obj.type === 'USER_INPUT' && !parentSessionId && !sawAnyHeadStep) {
+      startedWithUserInput = true;
+    } else if (obj.type === 'SYSTEM_MESSAGE') {
+      if (!parentSessionId && !startedWithUserInput && !sawAnyHeadStep) {
+        const found = extractParentFromSystemMessage(obj, selfConvId);
+        if (found) parentSessionId = found;
       }
     } else if (obj.type === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls)) {
       for (const tc of obj.tool_calls) {
@@ -536,6 +577,10 @@ function parseAntigravityTranscript(filePath, platform = process.platform) {
     }
   }
 
+  if (parentSessionId && (parentSessionId === selfConvId || childConversationIds.has(parentSessionId))) {
+    parentSessionId = null;
+  }
+
   const parsed = {
     parentSessionId,
     childConversationIds: [...childConversationIds],
@@ -564,11 +609,14 @@ function parseAntigravityTranscript(filePath, platform = process.platform) {
 
 function matchLanguageServerChildren(lsPids, openToolCall, processes) {
   if (!lsPids.length || !Array.isArray(processes) || !processes.length) return [];
+  const expectedCmd = String(openToolCall && openToolCall.commandLine || '').trim();
+  // Antigravity conversations share one language_server PID: NEVER match arbitrary children when commandLine is absent
+  // (e.g. call_mcp_tool), or sibling conversations' healthy child processes would be falsely matched/killed.
+  if (!expectedCmd) return [];
   const rootSet = new Set(lsPids);
   const byPid = new Map(processes.map((p) => [p.pid, p]));
   const openStartedMs = openToolCall && Number.isFinite(openToolCall.startedAt) ? openToolCall.startedAt : 0;
-  const expectedCmd = String(openToolCall && openToolCall.commandLine || '').trim();
-  const cmdNeedle = expectedCmd.length >= 6 ? expectedCmd.slice(0, 64).toLowerCase() : '';
+  const cmdNeedle = expectedCmd.slice(0, 64).toLowerCase();
 
   const candidates = [];
   for (const proc of processes) {
@@ -588,12 +636,8 @@ function matchLanguageServerChildren(lsPids, openToolCall, processes) {
       cur = byPid.get(cur.ppid);
     }
     if (!isDesc) continue;
-    if (openStartedMs > 0 && proc.creationTimeMs > 0) {
-      if (proc.creationTimeMs < openStartedMs - 60_000) continue;
-      if (!cmdNeedle && proc.creationTimeMs > openStartedMs + 5 * 60 * 1000) continue;
-    }
-    const cmdMatches = cmdNeedle ? cmd.toLowerCase().includes(cmdNeedle) : true;
-    if (cmdNeedle && !cmdMatches) continue;
+    if (openStartedMs > 0 && proc.creationTimeMs > 0 && proc.creationTimeMs < openStartedMs - 60_000) continue;
+    if (!cmd.toLowerCase().includes(cmdNeedle)) continue;
     candidates.push(proc);
   }
   return candidates;
@@ -641,8 +685,8 @@ function inspectSessions({
     const isBusy = Boolean(latestStep && latestStep.status === 2);
 
     const transcriptPath = path.join(brainDir({ homeDir, env }), convId, '.system_generated', 'logs', 'transcript.jsonl');
-    const transcript = parseAntigravityTranscript(transcriptPath, platform);
-    if (transcript && transcript.parentSessionId) {
+    const transcript = parseAntigravityTranscript(transcriptPath, platform, convId);
+    if (transcript && transcript.parentSessionId && transcript.parentSessionId !== convId) {
       parentLinks.set(convId, transcript.parentSessionId);
     }
     if (transcript && Array.isArray(transcript.childConversationIds)) {
@@ -707,6 +751,8 @@ function inspectSessions({
       !info.isIdle &&
       !waitingOnActiveChildSubagent &&
       info.openToolCall &&
+      typeof info.openToolCall.commandLine === 'string' &&
+      info.openToolCall.commandLine.trim().length > 0 &&
       lsPids.length > 0 &&
       nowMs - info.openToolCall.startedAt >= precheckMs &&
       typeof getProcesses === 'function'

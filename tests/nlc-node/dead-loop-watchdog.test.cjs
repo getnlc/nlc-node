@@ -1376,7 +1376,7 @@ test('9b. Delta-gated host_reconcile emits 5 structured fields once per change, 
     token: 'tok-rec-1',
     digest: DIGEST_CLAUDE,
   });
-  // Seed an existing nlc-node-witness state file at gen: 41 -> watchdog MUST emit gen: 42!
+  // Seed an existing nlc-node-witness state file at gen: 41 -> watchdog MUST emit Math.max(prev + 1, now())!
   fs.writeFileSync(path.join(credDir, '.host-witness-claude.json'), JSON.stringify({ sig: 'old', gen: 41, at: Date.now() }));
 
   const nowMs = Date.UTC(2026, 11, 21, 10, 0, 0);
@@ -1403,16 +1403,18 @@ test('9b. Delta-gated host_reconcile emits 5 structured fields once per change, 
     getProcesses: () => [],
   });
 
-  // Tick 1: emits host_reconcile with gen: 42 and all 5 fields
+  // Tick 1: emits host_reconcile with Math.max(prev + 1, nowMs), pidOrSessionId, and all 5 fields
   await wd.tick();
   assert.equal(central.received.length, 1);
   const args1 = central.received[0].body.params.arguments.arguments;
   assert.equal(args1.view, 'host_reconcile');
   assert.ok(args1.hostBootId.startsWith('boot-'), `hostBootId must match witness boot- prefix, got ${args1.hostBootId}`);
-  assert.equal(args1.hostGeneration, 42, 'hostGeneration must not regress behind .host-witness gen (41)');
+  assert.equal(args1.hostGeneration, nowMs, 'hostGeneration must be Math.max(prev + 1, nowMs)');
   assert.deepEqual(args1.reportedRuntimes, ['claude']);
   assert.equal(args1.authoritativeEmpty, false);
   assert.equal(args1.activeSessions.length, 1);
+  assert.equal(args1.activeSessions[0].sessionId, UUID_1);
+  assert.equal(args1.activeSessions[0].pidOrSessionId, UUID_1, 'pidOrSessionId must be populated on every activeSessions[] row');
   assert.equal(args1.activeSessions[0].lastToolName, 'Read');
   assert.equal(args1.activeSessions[0].lastToolAt, t1);
   assert.equal(args1.activeSessions[0].toolCallCount, 1);
@@ -1423,7 +1425,7 @@ test('9b. Delta-gated host_reconcile emits 5 structured fields once per change, 
   await wd.tick();
   assert.equal(central.received.length, 1, 'unchanged session telemetry must emit 0 host_reconcile requests');
 
-  // Tick 3 (append a second tool call): MUST emit 1 delta host_reconcile with gen: 43 & toolCallCount: 2!
+  // Tick 3 (append a second tool call at same nowMs): MUST monotonically advance to nowMs + 1!
   fs.appendFileSync(transcriptPath, JSON.stringify({
     type: 'assistant',
     timestamp: t2,
@@ -1432,11 +1434,23 @@ test('9b. Delta-gated host_reconcile emits 5 structured fields once per change, 
   await wd.tick();
   assert.equal(central.received.length, 2, 'changed toolCallCount must emit delta host_reconcile');
   const args2 = central.received[1].body.params.arguments.arguments;
-  assert.equal(args2.hostGeneration, 43);
+  assert.equal(args2.hostGeneration, nowMs + 1, 'hostGeneration must monotonically advance via Math.max(prev + 1, now())');
+  assert.equal(args2.activeSessions[0].pidOrSessionId, UUID_1);
   assert.equal(args2.activeSessions[0].lastToolName, 'Edit');
   assert.equal(args2.activeSessions[0].lastToolAt, t2);
   assert.equal(args2.activeSessions[0].toolCallCount, 2);
   assert.equal(args2.activeSessions[0].consecutiveSameToolCount, 1);
+
+  // Tick 4 (witness file bumped ahead of nowMs): MUST still never regress behind external witness gen!
+  fs.writeFileSync(path.join(credDir, '.host-witness-claude.json'), JSON.stringify({ sig: 'newer', gen: nowMs + 500, at: nowMs }));
+  fs.appendFileSync(transcriptPath, JSON.stringify({
+    type: 'assistant',
+    timestamp: t2,
+    message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'r3', name: 'Read', input: { file_path: 'b.js' } }] },
+  }) + '\n');
+  await wd.tick();
+  assert.equal(central.received.length, 3);
+  assert.equal(central.received[2].body.params.arguments.arguments.hostGeneration, nowMs + 501);
   await wd.stop();
 });
 
@@ -1488,6 +1502,168 @@ test('9c. Non-fatal HTTP 400 (additionalProperties) on host_reconcile enters coo
   assert.equal(hits, 1, 'HTTP 400 on host_reconcile must enter cooldown and not tight-loop');
   assert.equal(r1.reconcile.claude.unsupported, true);
   assert.equal(r2.reconcile.claude.unsupported, true);
+  await wd.stop();
+});
+
+test('9d. Antigravity call_mcp_tool (no commandLine) NEVER matches or kills sibling conversations child PIDs under shared language_server', async (t) => {
+  agyWake._clearInspectCache();
+  const homeDir = tmpDir(t, 'nlc-wd-agy-nomatch-');
+  const stateRoot = path.join(homeDir, 'state');
+  const nowMs = Date.UTC(2026, 11, 21, 10, 0, 0);
+  const twentyMinAgo = new Date(nowMs - 20 * MIN).toISOString();
+
+  writeAntigravityFixture({
+    homeDir,
+    lsPid: process.pid,
+    conversationId: UUID_2,
+    steps: [{ idx: 8, step_type: 132, status: 2 }],
+    transcriptLines: [
+      { step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: twentyMinAgo, tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'master-key', ToolName: 'master_command' } }] },
+    ],
+  });
+
+  let killed = 0;
+  let procCalls = 0;
+  const wd = createDeadLoopWatchdog({
+    plugs: [{ name: 'antigravity', desktop: agyPlug.desktop }],
+    stateRoot,
+    homeDir,
+    env: {},
+    emitReconcile: false,
+    now: () => nowMs,
+    getProcesses: () => {
+      procCalls++;
+      return [
+        { pid: process.pid, ppid: 1, name: 'language_server_windows_x64.exe', commandLine: 'language_server', creationTimeMs: nowMs - 60 * MIN },
+        { pid: 88801, ppid: process.pid, name: 'node.exe', commandLine: 'node sibling-healthy-job.js', creationTimeMs: nowMs - 20 * MIN },
+      ];
+    },
+    killProcessTree: () => { killed++; return { killed: true }; },
+  });
+
+  const res = await wd.tick();
+  assert.equal(killed, 0, 'MUST NEVER kill sibling conversation processes on non-command tool call');
+  assert.equal(procCalls, 0, 'should not even scan OS processes when openToolCall has no commandLine');
+  assert.equal(res.events.length, 0);
+  assert.deepEqual(res.sessions[0].activeChildPids, []);
+  await wd.stop();
+});
+
+test('9e. Antigravity large transcript (>256KB) ignores sender=<self>/task-N background notifications, preserves real parent from head, and never marks USER_INPUT main conversation as subagent', async (t) => {
+  agyWake._clearInspectCache();
+  const homeDir = tmpDir(t, 'nlc-wd-agy-selfparent-');
+  const stateRoot = path.join(homeDir, 'state');
+  const nowMs = Date.UTC(2026, 11, 21, 10, 0, 0);
+  const t0 = new Date(nowMs - 10 * MIN).toISOString();
+  const t1 = new Date(nowMs - 1 * MIN).toISOString();
+  const padding = 'x'.repeat(280 * 1024);
+
+  // Main conversation (starts with USER_INPUT) that later receives a subagent reply (sender=UUID_3)
+  writeAntigravityFixture({
+    homeDir,
+    lsPid: process.pid,
+    conversationId: UUID_2,
+    steps: [{ idx: 3, step_type: 15, status: 3 }],
+    transcriptLines: [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: t0, content: 'Start main job' },
+      { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: t0, content: padding },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: t1, content: `[Message] timestamp=${t1} sender=${UUID_3} content=done` },
+    ],
+  });
+
+  // Subagent conversation (UUID_3) with >256KB transcript whose tail has sender=UUID_3/task-19
+  writeAntigravityFixture({
+    homeDir,
+    lsPid: process.pid,
+    conversationId: UUID_3,
+    steps: [{ idx: 4, step_type: 15, status: 2 }],
+    transcriptLines: [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: t0, content: `[Message] timestamp=${t0} sender=${UUID_2} content=do audit` },
+      { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: t0, content: padding },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: t1, content: `[Message] timestamp=${t1} sender=${UUID_3}/task-19 content=Task completed` },
+      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: t1, tool_calls: [{ name: 'read_file', args: { Path: 'a.cjs' } }] },
+    ],
+  });
+
+  const wd = createDeadLoopWatchdog({
+    plugs: [{ name: 'antigravity', desktop: agyPlug.desktop }],
+    stateRoot,
+    homeDir,
+    env: {},
+    emitReconcile: false,
+    now: () => nowMs,
+    getProcesses: () => [],
+  });
+
+  const res = await wd.tick();
+  const main = res.sessions.find((s) => s.sessionId === UUID_2);
+  const sub = res.sessions.find((s) => s.sessionId === UUID_3);
+  assert.equal(main.isSubagent, false, 'USER_INPUT main conversation must NOT be marked subagent');
+  assert.equal(main.parentSessionId, null);
+  assert.equal(sub.isSubagent, true, 'subagent with >256KB transcript must preserve parent from head');
+  assert.equal(sub.parentSessionId, UUID_2, 'subagent parentSessionId must be UUID_2, NEVER self (UUID_3)');
+  await wd.stop();
+});
+
+test('9f. host_reconcile gives active Claude subagents unique pidOrSessionId (no parent collision) and omits finished idle subagents', async (t) => {
+  const homeDir = tmpDir(t, 'nlc-wd-rec-sub-');
+  const stateRoot = path.join(homeDir, 'state');
+  const central = await startMockCentral(t);
+  writeCredential({
+    file: path.join(homeDir, '.claude', 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'),
+    url: `http://127.0.0.1:${central.port}/runtime/event`,
+    token: 'tok-rec-sub',
+    digest: DIGEST_CLAUDE,
+  });
+
+  const nowMs = Date.UTC(2026, 11, 21, 10, 0, 0);
+  const t1 = new Date(nowMs - 2 * MIN).toISOString();
+  writeClaudeSessionFixture({
+    homeDir,
+    pid: process.pid,
+    sessionId: UUID_1,
+    status: 'busy',
+    lines: [
+      { type: 'assistant', timestamp: t1, message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'm1', name: 'Agent', input: {} }] } },
+    ],
+    subagents: [
+      {
+        id: 'busy-sub-1',
+        mtimeMs: nowMs - MIN,
+        lines: [
+          { type: 'assistant', timestamp: t1, message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 's1', name: 'Read', input: { file_path: 'a.js' } }] } },
+        ],
+      },
+      {
+        id: 'done-sub-2',
+        mtimeMs: nowMs - 10 * MIN,
+        lines: [
+          { type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'finished' }] } },
+        ],
+      },
+    ],
+  });
+
+  const wd = createDeadLoopWatchdog({
+    plugs: [{ name: 'claude', desktop: claudePlug.desktop }],
+    stateRoot,
+    homeDir,
+    env: {},
+    now: () => nowMs,
+    getProcesses: () => [],
+  });
+
+  await wd.tick();
+  assert.equal(central.received.length, 1);
+  const sessions = central.received[0].body.params.arguments.arguments.activeSessions;
+  assert.equal(sessions.length, 2, 'must include main + active subagent, and exclude finished idle subagent');
+  const mainRow = sessions.find((s) => !s.isSubagent);
+  const subRow = sessions.find((s) => s.isSubagent);
+  assert.equal(mainRow.pidOrSessionId, UUID_1);
+  assert.equal(mainRow.sessionId, UUID_1);
+  assert.equal(subRow.pidOrSessionId, 'busy-sub-1', 'subagent pidOrSessionId must be unique and not collide with parent');
+  assert.equal(subRow.sessionId, 'busy-sub-1');
+  assert.equal(subRow.parentSessionId, UUID_1);
   await wd.stop();
 });
 
