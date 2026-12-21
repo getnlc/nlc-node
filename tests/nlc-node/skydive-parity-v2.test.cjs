@@ -742,7 +742,21 @@ test('localhost /v1/skydive/eval-call (and /v1/skydive/local-call alias) enforce
     assert.equal(capJson.result.frontApp, 'TestApp');
     assert.ok(Number.isInteger(capJson.sidecarPid) && capJson.sidecarPid > 0, 'expected live sidecarPid');
 
-    // Alias /v1/skydive/local-call works identically for skydive_controls
+    // /v1/skydive/local-call enforces entitlement fail-closed when unpaired, and works for skydive_controls once entitled
+    const deniedLocalRes = await fetch(localUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ tool: 'skydive_controls', args: {} }),
+    });
+    assert.equal(deniedLocalRes.status, 403);
+    const deniedLocalJson = await deniedLocalRes.json();
+    assert.equal(deniedLocalJson.code, 'NOT_GRANTED');
+
+    fs.writeFileSync(
+      path.join(stateRoot, 'opensky-entitlement.json'),
+      JSON.stringify({ entitled: true, expiresAt: '2099-01-01T00:00:00Z' }),
+      'utf8',
+    );
     const ctrlRes = await fetch(localUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },

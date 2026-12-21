@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, registerDoorbell, ringDoorbell } = require('./plug-client.cjs');
+const { upsertJsonMcpServer, removeJsonMcpServer } = require('./mcp-config-util.cjs');
 
 const MARKER = 'nlc-node-central-client:v1';
 
@@ -148,6 +149,99 @@ function attachClaudeHooks({
   return { ok: true, runtime: 'claude', count: attached, changedFiles: writes.map((w) => w.file) };
 }
 
+function findClaudeDesktopConfigDirs({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const candidates = [];
+  if (platform === 'win32') {
+    const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+    const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+    candidates.push(path.join(roaming, 'Claude'));
+    const packagesDir = path.join(local, 'Packages');
+    try {
+      for (const entry of fs.readdirSync(packagesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !/^Claude_/i.test(entry.name)) continue;
+        candidates.push(path.join(packagesDir, entry.name, 'LocalCache', 'Roaming', 'Claude'));
+      }
+    } catch { /* no MSIX Packages dir */ }
+  } else if (platform === 'darwin') {
+    candidates.push(path.join(homeDir, 'Library', 'Application Support', 'Claude'));
+  } else {
+    candidates.push(path.join(env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'Claude'));
+  }
+  const seen = new Set();
+  const existing = [];
+  for (const dir of candidates) {
+    const key = platform === 'win32' ? dir.toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) existing.push(dir);
+    } catch { /* ignore */ }
+  }
+  return existing;
+}
+
+function registerOpenskyMcp({ executablePath, stateRoot = '', homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const targets = [];
+  const claudeCodeFile = path.join(homeDir, '.claude.json');
+  const claudeConfigDir = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
+  if (fs.existsSync(claudeCodeFile) || fs.existsSync(claudeConfigDir)) {
+    targets.push({
+      kind: 'claude-code',
+      ...upsertJsonMcpServer({
+        filePath: claudeCodeFile,
+        serverName: 'nlc-opensky',
+        entry: { type: 'stdio', command: executablePath, args: ['--opensky-mcp'] },
+        stateRoot,
+      }),
+    });
+  }
+  for (const dir of findClaudeDesktopConfigDirs({ homeDir, platform, env })) {
+    targets.push({
+      kind: 'claude-desktop',
+      ...upsertJsonMcpServer({
+        filePath: path.join(dir, 'claude_desktop_config.json'),
+        serverName: 'nlc-opensky',
+        entry: { command: executablePath, args: ['--opensky-mcp'] },
+        stateRoot,
+      }),
+    });
+  }
+  if (targets.length === 0) {
+    return { ok: true, skipped: true, changed: false, reason: 'not_installed', targets: [] };
+  }
+  return {
+    ok: targets.every((t) => t.ok !== false),
+    skipped: false,
+    changed: targets.some((t) => t.changed === true),
+    targets,
+  };
+}
+
+function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const targets = [];
+  const claudeCodeFile = path.join(homeDir, '.claude.json');
+  if (fs.existsSync(claudeCodeFile)) {
+    targets.push({
+      kind: 'claude-code',
+      ...removeJsonMcpServer({ filePath: claudeCodeFile, serverName: 'nlc-opensky', stateRoot }),
+    });
+  }
+  for (const dir of findClaudeDesktopConfigDirs({ homeDir, platform, env })) {
+    const filePath = path.join(dir, 'claude_desktop_config.json');
+    if (fs.existsSync(filePath)) {
+      targets.push({
+        kind: 'claude-desktop',
+        ...removeJsonMcpServer({ filePath, serverName: 'nlc-opensky', stateRoot }),
+      });
+    }
+  }
+  return {
+    ok: targets.every((t) => t.ok !== false),
+    changed: targets.some((t) => t.changed === true),
+    targets,
+  };
+}
+
 // BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
   places({ homeDir, platform, env }) {
@@ -163,6 +257,8 @@ const desktop = Object.freeze({
   // running claude-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no agent is offered.
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
   inspectSessions(args) { return require('./claude-desktop-session.cjs').inspectSessions(args); },
+  registerOpenskyMcp,
+  unregisterOpenskyMcp,
   protectedProcesses: Object.freeze({
     names: ['claude', 'claude.exe'],
     cmdPatterns: [/claude-gateway-stdio/i, /claude-agentmail-stdio/i, /local-agentmail/i, /--ant-search-server/i],

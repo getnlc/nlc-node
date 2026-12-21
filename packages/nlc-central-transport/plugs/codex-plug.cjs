@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, registerDoorbell, ringDoorbell } = require('./plug-client.cjs');
+const { upsertTomlMcpServer, removeTomlMcpServer } = require('./mcp-config-util.cjs');
 
 const MARKER = 'nlc-node-central-client:v1';
 
@@ -198,6 +199,35 @@ function headlessWorkers({ homeDir = os.homedir(), env = process.env, stateRoot 
   return rows.map((row) => ({ ...row, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
 }
 
+function registerOpenskyMcp({ executablePath, stateRoot = '', homeDir = os.homedir(), env = process.env } = {}) {
+  const codexDir = env.CODEX_HOME || path.join(homeDir, '.codex');
+  if (!fs.existsSync(codexDir)) {
+    return { ok: true, skipped: true, changed: false, reason: 'not_installed' };
+  }
+  const filePath = path.join(codexDir, 'config.toml');
+  return upsertTomlMcpServer({
+    filePath,
+    serverName: 'nlc-opensky',
+    config: {
+      command: executablePath,
+      args: ['--opensky-mcp'],
+      startup_timeout_sec: 30,
+      tool_timeout_sec: 120,
+    },
+    stateRoot,
+  });
+}
+
+function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir(), env = process.env } = {}) {
+  const codexDir = env.CODEX_HOME || path.join(homeDir, '.codex');
+  const filePath = path.join(codexDir, 'config.toml');
+  return removeTomlMcpServer({
+    filePath,
+    serverName: 'nlc-opensky',
+    stateRoot,
+  });
+}
+
 // BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
   places({ homeDir, platform, env }) {
@@ -210,6 +240,8 @@ const desktop = Object.freeze({
   configRoot({ homeDir, env }) { return env.CODEX_HOME || path.join(homeDir, '.codex'); },
   installerArgs(where) { const codex = findCodexExecutable(where); return codex ? ['--codex-executable', codex] : []; },
   agents({ homeDir, env, stateRoot }) { return headlessWorkers({ homeDir, env, stateRoot }); },
+  registerOpenskyMcp,
+  unregisterOpenskyMcp,
 });
 
 module.exports = {

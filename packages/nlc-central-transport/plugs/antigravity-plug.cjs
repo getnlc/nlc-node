@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, ringDoorbell } = require('./plug-client.cjs');
+const { upsertJsonMcpServer, removeJsonMcpServer } = require('./mcp-config-util.cjs');
 
 const NATIVE_TO_PORT = Object.freeze({
   PreInvocation: 'UserPromptSubmit',
@@ -103,11 +104,38 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
   return agents.map((agent) => ({ ...agent, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
 }
 
+function registerOpenskyMcp({ executablePath, stateRoot = '', homeDir = os.homedir() } = {}) {
+  const geminiRoot = path.join(homeDir, '.gemini');
+  const configDir = path.join(geminiRoot, 'config');
+  if (!fs.existsSync(configDir) && !fs.existsSync(geminiRoot)) {
+    return { ok: true, skipped: true, changed: false, reason: 'not_installed' };
+  }
+  const filePath = path.join(configDir, 'mcp_config.json');
+  return upsertJsonMcpServer({
+    filePath,
+    serverName: 'nlc-opensky',
+    entry: { command: executablePath, args: ['--opensky-mcp'] },
+    stateRoot,
+    createDir: true,
+  });
+}
+
+function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir() } = {}) {
+  const filePath = path.join(homeDir, '.gemini', 'config', 'mcp_config.json');
+  return removeJsonMcpServer({
+    filePath,
+    serverName: 'nlc-opensky',
+    stateRoot,
+  });
+}
+
 const desktop = Object.freeze({
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
   findReceipt(args) { return require('./antigravity-desktop-wake.cjs').findReceipt(args); },
   inspectSessions(args) { return require('./antigravity-desktop-wake.cjs').inspectSessions(args); },
   credentialFile(args) { return require('./antigravity-desktop-wake.cjs').credentialFile(args); },
+  registerOpenskyMcp,
+  unregisterOpenskyMcp,
   protectedProcesses: Object.freeze({
     names: ['antigravity', 'antigravity.exe', 'language_server', 'language_server.exe'],
     cmdPatterns: [/operator-pc-antigravity/i, /--ant-search-server/i, /local-agentmail/i],
