@@ -350,4 +350,55 @@ test('strict invariants: zero runtime names in new/modified lib/nlc-node files a
   const pubB64 = key.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
   const bundle = renderBundle({ updatePublicKey: pubB64 });
   assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'nlc-node-bundle.cjs' }));
+
+  // Verify bundled SEA host placed outside the repo discovers staged central-transport/plugs next to its executable
+  const { spawnSync } = require('node:child_process');
+  const stagedRoot = tmpDir('sky-sea-layout-');
+  const stagedPlugs = path.join(stagedRoot, 'central-transport', 'plugs');
+  fs.mkdirSync(stagedPlugs, { recursive: true });
+  for (const name of fs.readdirSync(PLUGS_DIR).filter((n) => n.endsWith('.cjs'))) {
+    fs.copyFileSync(path.join(PLUGS_DIR, name), path.join(stagedPlugs, name));
+  }
+  const bundlePath = path.join(stagedRoot, 'host.bundle.cjs');
+  fs.writeFileSync(bundlePath, bundle, 'utf8');
+  const isoHome = tmpDir('sky-sea-home-');
+  const isoState = tmpDir('sky-sea-state-');
+  fs.mkdirSync(path.join(isoHome, '.gemini', 'config'), { recursive: true });
+  fs.writeFileSync(path.join(isoHome, '.gemini', 'config', 'mcp_config.json'), '{"mcpServers":{"existing":{"command":"x"}}}\n');
+  fs.mkdirSync(path.join(isoHome, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(isoHome, '.codex', 'config.toml'), 'model = "gpt-5"\n');
+  const fakeHostExe = path.join(stagedRoot, process.platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host');
+  const isoEnv = {
+    ...process.env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    APPDATA: path.join(isoHome, 'AppData', 'Roaming'),
+    LOCALAPPDATA: path.join(isoHome, 'AppData', 'Local'),
+  };
+  delete isoEnv.CODEX_HOME;
+  delete isoEnv.CLAUDE_CONFIG_DIR;
+
+  const regOut = spawnSync(
+    process.execPath,
+    [bundlePath, '--register-opensky-mcp', '--state-dir', isoState, '--executable', fakeHostExe],
+    { encoding: 'utf8', timeout: 15000, windowsHide: true, env: isoEnv },
+  );
+  assert.equal(regOut.status, 0, `bundled register failed: ${regOut.stderr}`);
+  const regJson = JSON.parse(regOut.stdout.trim());
+  assert.equal(regJson.ok, true);
+  assert.equal(regJson.skipped, false);
+  const byPlug = Object.fromEntries(regJson.results.map((r) => [r.plug, r]));
+  assert.equal(byPlug.antigravity.changed, true);
+  assert.equal(byPlug.codex.changed, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(isoHome, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers['nlc-opensky'].command, fakeHostExe);
+
+  const unregOut = spawnSync(
+    process.execPath,
+    [bundlePath, '--unregister-opensky-mcp', '--state-dir', isoState, '--executable', fakeHostExe],
+    { encoding: 'utf8', timeout: 15000, windowsHide: true, env: isoEnv },
+  );
+  assert.equal(unregOut.status, 0, `bundled unregister failed: ${unregOut.stderr}`);
+  const unregJson = JSON.parse(unregOut.stdout.trim());
+  assert.equal(unregJson.ok, true);
+  assert.equal('nlc-opensky' in JSON.parse(fs.readFileSync(path.join(isoHome, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers, false);
 });
