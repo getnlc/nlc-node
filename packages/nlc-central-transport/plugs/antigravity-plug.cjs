@@ -106,6 +106,12 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
 const desktop = Object.freeze({
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
   findReceipt(args) { return require('./antigravity-desktop-wake.cjs').findReceipt(args); },
+  inspectSessions(args) { return require('./antigravity-desktop-wake.cjs').inspectSessions(args); },
+  credentialFile(args) { return require('./antigravity-desktop-wake.cjs').credentialFile(args); },
+  protectedProcesses: Object.freeze({
+    names: ['antigravity', 'antigravity.exe', 'language_server', 'language_server.exe'],
+    cmdPatterns: [/operator-pc-antigravity/i, /--ant-search-server/i, /local-agentmail/i],
+  }),
 });
 
 module.exports = {

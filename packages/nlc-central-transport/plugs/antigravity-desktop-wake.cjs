@@ -281,6 +281,472 @@ function findReceipt({ file, marker } = {}) {
 function _getReceiptOpenCount() { return receiptOpenCount; }
 function _clearReceiptCache() { receiptCache.clear(); }
 
+// ---- NN2-2026-12-21-01: Stat-gated Antigravity telemetry inspection for the Dead-Loop Watchdog ----
+const INSPECT_RECENT_DB_MS = 24 * 3600 * 1000;
+const INSPECT_TAIL_BYTES = 256 * 1024;
+const INSPECT_CACHE_MAX = 256;
+const AGY_MUTATING_TOOLS = new Set(['write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'write_file']);
+const AGY_ALLOWED_CHILD = new Set(['bash', 'bash.exe', 'sh', 'sh.exe', 'dash', 'zsh', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'cmd', 'cmd.exe', 'node', 'node.exe', 'python', 'python.exe', 'python3', 'python3.exe', 'py', 'py.exe']);
+const AGY_DENIED_CMD = [/operator-pc-antigravity/i, /--ant-search-server/i, /local-agentmail/i, /mcp[-_]?stdio/i, /afm-wake-runner/i];
+const inspectDbCache = new Map(); // dbPath -> { dbMtimeMs, dbSize, dbIno, walMtimeMs, walSize, activityMs, latestSteps }
+const inspectTranscriptCache = new Map(); // filePath -> { size, mtimeMs, parsed }
+let inspectDbOpenCount = 0;
+
+function daemonDir({ homeDir = os.homedir(), env = process.env } = {}) {
+  return env.NLC_ANTIGRAVITY_DAEMON_DIR || path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+}
+function brainDir({ homeDir = os.homedir(), env = process.env } = {}) {
+  return env.NLC_ANTIGRAVITY_BRAIN_DIR || path.join(homeDir, '.gemini', 'antigravity', 'brain');
+}
+function credentialFile({ homeDir = os.homedir(), env = process.env } = {}) {
+  if (typeof env.NLC_ANTIGRAVITY_CREDENTIAL_FILE === 'string' && env.NLC_ANTIGRAVITY_CREDENTIAL_FILE) {
+    return env.NLC_ANTIGRAVITY_CREDENTIAL_FILE;
+  }
+  const cfgDir = env.GEMINI_CONFIG_DIR || path.join(homeDir, '.gemini', 'config');
+  return path.join(cfgDir, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json');
+}
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return Boolean(err && err.code === 'EPERM'); }
+}
+function toLongPath(filePath, platform = process.platform) {
+  if (platform !== 'win32' || typeof filePath !== 'string' || filePath.length < 240) return filePath;
+  if (filePath.startsWith('\\\\?\\')) return filePath;
+  const resolved = path.resolve(filePath);
+  if (resolved.startsWith('\\\\')) return '\\\\?\\UNC\\' + resolved.slice(2);
+  return '\\\\?\\' + resolved;
+}
+function stableArgsSignature(value) {
+  try {
+    if (!value || typeof value !== 'object') return String(value ?? '').slice(0, 512);
+    if (Array.isArray(value)) return JSON.stringify(value).slice(0, 512);
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) sorted[key] = value[key];
+    return JSON.stringify(sorted).slice(0, 512);
+  } catch {
+    return '';
+  }
+}
+
+function discoverLiveLanguageServerPids({ homeDir, env, isAlive = pidAlive }) {
+  const dir = daemonDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const pids = new Set();
+  for (const name of names) {
+    if (!/^hub_.*\.json$/i.test(name)) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      const pid = Number(data && data.pid);
+      if (Number.isSafeInteger(pid) && pid > 0 && isAlive(pid)) pids.add(pid);
+    } catch { /* skip */ }
+  }
+  return [...pids];
+}
+
+function readLatestStepsStatGated(dbPath) {
+  const dbStat = statSafe(dbPath);
+  if (!dbStat || !dbStat.isFile()) {
+    inspectDbCache.delete(dbPath);
+    return null;
+  }
+  const walStat = statSafe(dbPath + '-wal');
+  const dbMtimeMs = Number.isFinite(dbStat.mtimeMs) ? dbStat.mtimeMs : 0;
+  const dbSize = Number.isFinite(dbStat.size) ? dbStat.size : 0;
+  const dbIno = typeof dbStat.ino === 'number' ? dbStat.ino : 0;
+  const walMtimeMs = walStat && Number.isFinite(walStat.mtimeMs) ? walStat.mtimeMs : 0;
+  const walSize = walStat && Number.isFinite(walStat.size) ? walStat.size : 0;
+  const activityMs = Math.max(dbMtimeMs, walSize > 0 ? walMtimeMs : 0);
+
+  const cached = inspectDbCache.get(dbPath);
+  if (
+    cached &&
+    cached.dbMtimeMs === dbMtimeMs &&
+    cached.dbSize === dbSize &&
+    cached.dbIno === dbIno &&
+    cached.walMtimeMs === walMtimeMs &&
+    cached.walSize === walSize
+  ) {
+    return cached;
+  }
+
+  let db;
+  let latestSteps = null;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    inspectDbOpenCount++;
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    // Read integer columns only — never scrape protobuf BLOBs.
+    const rows = db.prepare('SELECT idx, step_type, status FROM steps ORDER BY idx DESC LIMIT 3').all();
+    latestSteps = rows.map((row) => ({
+      idx: Number(row.idx) || 0,
+      stepType: Number(row.step_type) || 0,
+      status: Number(row.status) || 0,
+    }));
+  } catch {
+    return null;
+  } finally {
+    if (db) try { db.close(); } catch { /* closed */ }
+  }
+  // Re-stat after closing read-only handle so WAL cleanup/close metadata changes never trigger a redundant second open.
+  const postDbStat = statSafe(dbPath) || dbStat;
+  const postWalStat = statSafe(dbPath + '-wal');
+  const nextDbMtimeMs = Number.isFinite(postDbStat.mtimeMs) ? postDbStat.mtimeMs : dbMtimeMs;
+  const nextDbSize = Number.isFinite(postDbStat.size) ? postDbStat.size : dbSize;
+  const nextDbIno = typeof postDbStat.ino === 'number' ? postDbStat.ino : dbIno;
+  const nextWalMtimeMs = postWalStat && Number.isFinite(postWalStat.mtimeMs) ? postWalStat.mtimeMs : 0;
+  const nextWalSize = postWalStat && Number.isFinite(postWalStat.size) ? postWalStat.size : 0;
+  const nextActivityMs = Math.max(nextDbMtimeMs, nextWalSize > 0 ? nextWalMtimeMs : 0);
+  const next = {
+    dbMtimeMs: nextDbMtimeMs,
+    dbSize: nextDbSize,
+    dbIno: nextDbIno,
+    walMtimeMs: nextWalMtimeMs,
+    walSize: nextWalSize,
+    activityMs: nextActivityMs,
+    latestSteps,
+  };
+  if (!inspectDbCache.has(dbPath) && inspectDbCache.size >= INSPECT_CACHE_MAX) {
+    inspectDbCache.delete(inspectDbCache.keys().next().value);
+  }
+  inspectDbCache.set(dbPath, next);
+  return next;
+}
+
+function computeTrailingSameToolCount(calls) {
+  if (!Array.isArray(calls) || calls.length === 0) return 0;
+  const last = calls[calls.length - 1];
+  let count = 1;
+  for (let i = calls.length - 2; i >= 0; i--) {
+    const prev = calls[i];
+    if (prev.name === last.name && prev.argsSignature === last.argsSignature) count++;
+    else break;
+  }
+  return count;
+}
+
+function extractUuidAt(text, startIdx) {
+  if (startIdx < 0 || startIdx + 36 > text.length) return null;
+  const candidate = text.slice(startIdx, startIdx + 36);
+  return UUID.test(candidate) ? candidate : null;
+}
+
+function parseAntigravityTranscript(filePath, platform = process.platform) {
+  const target = toLongPath(filePath, platform);
+  const st = statSafe(target);
+  if (!st || !st.isFile()) {
+    inspectTranscriptCache.delete(filePath);
+    return null;
+  }
+  const prev = inspectTranscriptCache.get(filePath);
+  if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) return prev.parsed;
+
+  let raw = '';
+  let fd;
+  try {
+    fd = fs.openSync(target, 'r');
+    const start = Math.max(0, st.size - INSPECT_TAIL_BYTES);
+    const len = st.size - start;
+    const buf = Buffer.alloc(len);
+    if (len > 0) fs.readSync(fd, buf, 0, len, start);
+    raw = buf.toString('utf8');
+    if (start > 0) {
+      const nl = raw.indexOf('\n');
+      raw = nl >= 0 ? raw.slice(nl + 1) : '';
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+  }
+
+  const recentToolCalls = [];
+  const childConversationIds = new Set();
+  let totalToolCalls = 0;
+  let parentSessionId = null;
+  let lastTimestampMs = 0;
+  let lastToolCall = null;
+  let sawInvokeSubagent = false;
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (!trimmed || trimmed[0] !== '{') continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    const tsMs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : 0;
+    const validTs = Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs) : 0;
+    const rawIso = typeof obj.created_at === 'string' && validTs > 0 ? obj.created_at : (validTs > 0 ? new Date(validTs).toISOString() : null);
+    if (validTs > lastTimestampMs) lastTimestampMs = validTs;
+
+    if (obj.type === 'SYSTEM_MESSAGE') {
+      if (!parentSessionId && typeof obj.parent_conversation_id === 'string' && UUID.test(obj.parent_conversation_id)) {
+        parentSessionId = obj.parent_conversation_id;
+      } else if (!parentSessionId && typeof obj.content === 'string') {
+        // Pure string-offset extraction of sender=<uuid> or id: "<uuid>" (zero regex).
+        const sIdx = obj.content.indexOf('sender=');
+        const bySender = sIdx >= 0 ? extractUuidAt(obj.content, sIdx + 7) : null;
+        if (bySender) {
+          parentSessionId = bySender;
+        } else {
+          const idIdx = obj.content.indexOf('id: "');
+          const byCaller = idIdx >= 0 ? extractUuidAt(obj.content, idIdx + 5) : null;
+          if (byCaller) parentSessionId = byCaller;
+        }
+      }
+    } else if (obj.type === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls)) {
+      for (const tc of obj.tool_calls) {
+        if (!tc || typeof tc.name !== 'string') continue;
+        totalToolCalls++;
+        const call = {
+          name: tc.name,
+          argsSignature: stableArgsSignature(tc.args),
+          commandLine: tc.args && typeof tc.args.CommandLine === 'string' ? tc.args.CommandLine : null,
+          timestamp: validTs || Math.floor(st.mtimeMs),
+          timestampIso: rawIso || new Date(Math.floor(st.mtimeMs)).toISOString(),
+          isError: false,
+          errorSignature: null,
+          mutating: AGY_MUTATING_TOOLS.has(tc.name),
+        };
+        recentToolCalls.push(call);
+        lastToolCall = call;
+        if (tc.name === 'invoke_subagent') sawInvokeSubagent = true;
+      }
+    } else if (obj.type === 'GENERIC') {
+      const content = typeof obj.content === 'string' ? obj.content : '';
+      if (obj.status === 'ERROR' && recentToolCalls.length > 0) {
+        const targetCall = recentToolCalls[recentToolCalls.length - 1];
+        targetCall.isError = true;
+        targetCall.errorSignature = content.trim().slice(0, 240) || 'error';
+      }
+      if (sawInvokeSubagent && content) {
+        // Structured JSON parse first (zero regex); fallback to JSON slice if wrapped with Created At headers.
+        let parsedContent = null;
+        try { parsedContent = JSON.parse(content); } catch {
+          const brace = content.indexOf('{');
+          const lastBrace = content.lastIndexOf('}');
+          if (brace >= 0 && lastBrace > brace) {
+            try { parsedContent = JSON.parse(content.slice(brace, lastBrace + 1)); } catch {}
+          }
+        }
+        if (parsedContent && typeof parsedContent === 'object') {
+          const cid = parsedContent.conversationId || parsedContent.conversation_id;
+          if (typeof cid === 'string' && UUID.test(cid)) childConversationIds.add(cid);
+        }
+      }
+    }
+  }
+
+  const parsed = {
+    parentSessionId,
+    childConversationIds: [...childConversationIds],
+    recentToolCalls: recentToolCalls.slice(-16).map((c) => ({
+      name: c.name,
+      argsSignature: c.argsSignature,
+      timestamp: c.timestamp,
+      isError: c.isError,
+      errorSignature: c.errorSignature,
+      mutating: c.mutating,
+    })),
+    lastToolCall,
+    lastToolName: lastToolCall ? lastToolCall.name : null,
+    lastToolAt: lastToolCall ? lastToolCall.timestampIso : null,
+    toolCallCount: totalToolCalls,
+    consecutiveSameToolCount: computeTrailingSameToolCount(recentToolCalls),
+    lastTimestampMs: lastTimestampMs || Math.floor(st.mtimeMs),
+  };
+
+  if (!inspectTranscriptCache.has(filePath) && inspectTranscriptCache.size >= INSPECT_CACHE_MAX) {
+    inspectTranscriptCache.delete(inspectTranscriptCache.keys().next().value);
+  }
+  inspectTranscriptCache.set(filePath, { size: st.size, mtimeMs: st.mtimeMs, parsed });
+  return parsed;
+}
+
+function matchLanguageServerChildren(lsPids, openToolCall, processes) {
+  if (!lsPids.length || !Array.isArray(processes) || !processes.length) return [];
+  const rootSet = new Set(lsPids);
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  const openStartedMs = openToolCall && Number.isFinite(openToolCall.startedAt) ? openToolCall.startedAt : 0;
+  const expectedCmd = String(openToolCall && openToolCall.commandLine || '').trim();
+  const cmdNeedle = expectedCmd.length >= 6 ? expectedCmd.slice(0, 64).toLowerCase() : '';
+
+  const candidates = [];
+  for (const proc of processes) {
+    if (!proc || !Number.isSafeInteger(proc.pid) || proc.pid <= 0 || rootSet.has(proc.pid)) continue;
+    const baseName = path.basename(String(proc.name || '')).toLowerCase();
+    if (!AGY_ALLOWED_CHILD.has(baseName)) continue;
+    const cmd = String(proc.commandLine || '');
+    if (AGY_DENIED_CMD.some((pat) => pat.test(cmd))) continue;
+
+    let cur = proc;
+    let isDesc = false;
+    const seen = new Set([proc.pid]);
+    for (let depth = 0; depth < 16 && cur; depth++) {
+      if (rootSet.has(cur.ppid)) { isDesc = true; break; }
+      if (!cur.ppid || seen.has(cur.ppid)) break;
+      seen.add(cur.ppid);
+      cur = byPid.get(cur.ppid);
+    }
+    if (!isDesc) continue;
+    if (openStartedMs > 0 && proc.creationTimeMs > 0) {
+      if (proc.creationTimeMs < openStartedMs - 60_000) continue;
+      if (!cmdNeedle && proc.creationTimeMs > openStartedMs + 5 * 60 * 1000) continue;
+    }
+    const cmdMatches = cmdNeedle ? cmd.toLowerCase().includes(cmdNeedle) : true;
+    if (cmdNeedle && !cmdMatches) continue;
+    candidates.push(proc);
+  }
+  return candidates;
+}
+
+function inspectSessions({
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  precheckMs = 60_000,
+  thresholdMs = 15 * 60 * 1000,
+  getProcesses = null,
+  now = Date.now,
+  isAlive = pidAlive,
+} = {}) {
+  const nowMs = now();
+  const lsPids = discoverLiveLanguageServerPids({ homeDir, env, isAlive });
+  const convDir = conversationsDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(convDir); } catch { return []; }
+
+  // Map conversationId -> permanent agentId from active registrations.
+  const convToAgent = new Map();
+  try {
+    for (const row of listAgents({ homeDir, env })) {
+      if (row && row.sessionId && row.agentId) convToAgent.set(row.sessionId, row.agentId);
+    }
+  } catch { /* best effort */ }
+
+  const activeByConv = new Map();
+  const parentLinks = new Map(); // childConvId -> parentConvId
+
+  for (const name of names.sort()) {
+    if (!name.endsWith('.db')) continue;
+    const convId = name.slice(0, -3);
+    if (!UUID.test(convId)) continue;
+    const dbPath = path.join(convDir, name);
+    const activityMs = conversationActivityMs(dbPath);
+    if (activityMs > 0 && nowMs - activityMs > INSPECT_RECENT_DB_MS) continue;
+
+    const dbInfo = readLatestStepsStatGated(dbPath);
+    if (!dbInfo) continue;
+    const latestStep = dbInfo.latestSteps[0] || null;
+    const isIdle = !latestStep || latestStep.status === 3 || latestStep.status === 5 || latestStep.status === 8;
+    const isBusy = Boolean(latestStep && latestStep.status === 2);
+
+    const transcriptPath = path.join(brainDir({ homeDir, env }), convId, '.system_generated', 'logs', 'transcript.jsonl');
+    const transcript = parseAntigravityTranscript(transcriptPath, platform);
+    if (transcript && transcript.parentSessionId) {
+      parentLinks.set(convId, transcript.parentSessionId);
+    }
+    if (transcript && Array.isArray(transcript.childConversationIds)) {
+      for (const childId of transcript.childConversationIds) {
+        if (childId !== convId && !parentLinks.has(childId)) parentLinks.set(childId, convId);
+      }
+    }
+
+    let openToolCall = null;
+    if (latestStep && latestStep.stepType === 132 && latestStep.status === 2) {
+      const lastTc = transcript && transcript.lastToolCall;
+      const startedAt = (lastTc && lastTc.timestamp) || (transcript && transcript.lastTimestampMs) || dbInfo.activityMs || nowMs;
+      openToolCall = {
+        name: (lastTc && lastTc.name) || 'run_command',
+        argsSignature: (lastTc && lastTc.argsSignature) || '',
+        commandLine: (lastTc && lastTc.commandLine) || null,
+        startedAt,
+      };
+    }
+
+    activeByConv.set(convId, {
+      convId,
+      agentId: convToAgent.get(convId) || convId,
+      isIdle,
+      isBusy,
+      latestStep,
+      dbActivityMs: dbInfo.activityMs,
+      transcript,
+      openToolCall,
+    });
+  }
+
+  // Build parent -> children index to detect parents waiting on healthy progressing child subagents.
+  const childrenByParent = new Map();
+  for (const [childId, parentId] of parentLinks) {
+    if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+    childrenByParent.get(parentId).push(childId);
+  }
+
+  const results = [];
+  for (const [convId, info] of activeByConv) {
+    const parentSessionId = parentLinks.get(convId) || null;
+    const parentAgentId = parentSessionId ? (convToAgent.get(parentSessionId) || parentSessionId) : null;
+    const isSubagent = Boolean(parentSessionId);
+    const childIds = childrenByParent.get(convId) || [];
+    let waitingOnActiveChildSubagent = false;
+    if (childIds.length > 0 && info.isBusy) {
+      for (const childId of childIds) {
+        const child = activeByConv.get(childId);
+        if (!child || child.isIdle) continue;
+        const childLastMs = (child.transcript && child.transcript.lastTimestampMs) || child.dbActivityMs || 0;
+        if (childLastMs > 0 && nowMs - childLastMs < thresholdMs) {
+          waitingOnActiveChildSubagent = true;
+          break;
+        }
+      }
+    }
+
+    let matchedChildPids = [];
+    if (
+      info.isBusy &&
+      !info.isIdle &&
+      !waitingOnActiveChildSubagent &&
+      info.openToolCall &&
+      lsPids.length > 0 &&
+      nowMs - info.openToolCall.startedAt >= precheckMs &&
+      typeof getProcesses === 'function'
+    ) {
+      matchedChildPids = matchLanguageServerChildren(lsPids, info.openToolCall, getProcesses());
+    }
+
+    results.push({
+      runtime: 'antigravity',
+      agentId: info.agentId,
+      sessionId: convId,
+      parentSessionId,
+      parentAgentId,
+      subagentId: isSubagent ? convId : null,
+      isSubagent,
+      sessionAlive: lsPids.length > 0,
+      isIdle: info.isIdle,
+      isBusy: info.isBusy,
+      waitingOnActiveChildSubagent,
+      workerPid: lsPids[0] || null,
+      workerPids: lsPids,
+      workspaceDir: null,
+      outputPath: null,
+      lastActionAt: (info.transcript && info.transcript.lastTimestampMs) || info.dbActivityMs || null,
+      lastToolName: info.transcript ? info.transcript.lastToolName : null,
+      lastToolAt: info.transcript ? info.transcript.lastToolAt : null,
+      toolCallCount: info.transcript ? info.transcript.toolCallCount : 0,
+      consecutiveSameToolCount: info.transcript ? info.transcript.consecutiveSameToolCount : 0,
+      activeChildPids: matchedChildPids.map((p) => p.pid).sort((a, b) => a - b),
+      openToolCall: info.openToolCall,
+      recentToolCalls: info.transcript ? info.transcript.recentToolCalls : [],
+      matchedChildPids,
+    });
+  }
+  return results;
+}
+
+function _getInspectDbOpenCount() { return inspectDbOpenCount; }
+function _clearInspectCache() { inspectDbCache.clear(); inspectTranscriptCache.clear(); }
+
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
 
 async function wake({ packet, reader, readerDir, homeDir = os.homedir(), env = process.env } = {}) {
@@ -330,5 +796,5 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
 }
 
-module.exports = { listAgents, wake, findReceipt, bindingsDir, readerDirOf, conversationsDir, agentRecordsFile, _getReceiptOpenCount, _clearReceiptCache };
+module.exports = { listAgents, wake, findReceipt, bindingsDir, readerDirOf, conversationsDir, agentRecordsFile, daemonDir, brainDir, credentialFile, inspectSessions, _getReceiptOpenCount, _clearReceiptCache, _getInspectDbOpenCount, _clearInspectCache };
 if (require.main === module) main();

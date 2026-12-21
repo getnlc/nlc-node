@@ -188,4 +188,355 @@ async function wakeAgent({ agentId, message }, where = {}, options = {}) {
   return deliverToSession(sessions[0], message, where, options);
 }
 
-module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, readAnswers, writeAnswers, credentialFiles };
+// ---- NN2-2026-12-21-01: Bounded telemetry inspection for the Dead-Loop Watchdog ----
+const INSPECT_TAIL_BYTES = 256 * 1024;
+const SUBAGENT_RECENT_MS = 6 * 3600 * 1000;
+const CLAUDE_MUTATING_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);
+const CLAUDE_DELEGATION_TOOLS = new Set(['Agent', 'Task', 'agent', 'task']);
+const CLAUDE_ALLOWED_CHILD = new Set(['bash', 'bash.exe', 'sh', 'sh.exe', 'dash', 'zsh', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'cmd', 'cmd.exe', 'node', 'node.exe', 'python', 'python.exe', 'python3', 'python3.exe', 'py', 'py.exe']);
+const CLAUDE_DENIED_CMD = [/claude-gateway-stdio/i, /claude-agentmail-stdio/i, /local-agentmail/i, /--ant-search-server/i, /mcp[-_]?stdio/i, /afm-wake-runner/i];
+const transcriptCache = new Map(); // filePath -> { size, mtimeMs, parsed }
+
+function toLongPath(filePath, platform = process.platform) {
+  if (platform !== 'win32' || typeof filePath !== 'string' || filePath.length < 240) return filePath;
+  if (filePath.startsWith('\\\\?\\')) return filePath;
+  const resolved = path.resolve(filePath);
+  if (resolved.startsWith('\\\\')) return '\\\\?\\UNC\\' + resolved.slice(2);
+  return '\\\\?\\' + resolved;
+}
+
+function stableArgsSignature(value) {
+  try {
+    if (!value || typeof value !== 'object') return String(value ?? '').slice(0, 512);
+    if (Array.isArray(value)) return JSON.stringify(value).slice(0, 512);
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) sorted[key] = value[key];
+    return JSON.stringify(sorted).slice(0, 512);
+  } catch {
+    return '';
+  }
+}
+
+function extractErrorSignature(content) {
+  if (typeof content === 'string') return content.trim().slice(0, 240);
+  if (Array.isArray(content)) {
+    const text = content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join(' ');
+    return text.trim().slice(0, 240);
+  }
+  return '';
+}
+
+function computeTrailingSameToolCount(calls) {
+  if (!Array.isArray(calls) || calls.length === 0) return 0;
+  const last = calls[calls.length - 1];
+  let count = 1;
+  for (let i = calls.length - 2; i >= 0; i--) {
+    const prev = calls[i];
+    if (prev.name === last.name && prev.argsSignature === last.argsSignature) count++;
+    else break;
+  }
+  return count;
+}
+
+function parseClaudeTranscriptFile(filePath, platform = process.platform) {
+  const target = toLongPath(filePath, platform);
+  let st;
+  try { st = fs.statSync(target); } catch { transcriptCache.delete(filePath); return null; }
+  if (!st.isFile()) return null;
+  const prev = transcriptCache.get(filePath);
+  if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+    return prev.parsed;
+  }
+  let raw = '';
+  let fd;
+  try {
+    fd = fs.openSync(target, 'r');
+    const start = Math.max(0, st.size - INSPECT_TAIL_BYTES);
+    const len = st.size - start;
+    const buf = Buffer.alloc(len);
+    if (len > 0) fs.readSync(fd, buf, 0, len, start);
+    raw = buf.toString('utf8');
+    if (start > 0) {
+      const nl = raw.indexOf('\n');
+      raw = nl >= 0 ? raw.slice(nl + 1) : '';
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+  }
+
+  const toolCallsById = new Map();
+  const matchedIds = new Set();
+  const recentToolCalls = [];
+  let totalToolCalls = 0;
+  let lastStopReason = null;
+  let lastTimestampMs = 0;
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+    if (!trimmed || trimmed[0] !== '{') continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    const tsMs = typeof obj.timestamp === 'string' ? Date.parse(obj.timestamp) : (typeof obj.timestamp === 'number' ? obj.timestamp : 0);
+    const validTs = Number.isFinite(tsMs) && tsMs > 0 ? Math.floor(tsMs) : 0;
+    const rawIso = typeof obj.timestamp === 'string' && validTs > 0 ? obj.timestamp : (validTs > 0 ? new Date(validTs).toISOString() : null);
+    if (validTs > lastTimestampMs) lastTimestampMs = validTs;
+
+    if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
+      if (obj.message.stop_reason !== undefined) lastStopReason = obj.message.stop_reason;
+      const blocks = Array.isArray(obj.message.content) ? obj.message.content : [];
+      for (const block of blocks) {
+        if (!block || block.type !== 'tool_use' || typeof block.name !== 'string') continue;
+        totalToolCalls++;
+        const call = {
+          id: typeof block.id === 'string' ? block.id : '',
+          name: block.name,
+          input: block.input,
+          argsSignature: stableArgsSignature(block.input),
+          commandLine: block.input && typeof block.input.command === 'string' ? block.input.command : null,
+          timestamp: validTs || Math.floor(st.mtimeMs),
+          timestampIso: rawIso || new Date(Math.floor(st.mtimeMs)).toISOString(),
+          isError: false,
+          errorSignature: null,
+          mutating: CLAUDE_MUTATING_TOOLS.has(block.name),
+        };
+        if (call.id) toolCallsById.set(call.id, call);
+        recentToolCalls.push(call);
+      }
+    } else if (obj.type === 'user' && obj.message && typeof obj.message === 'object') {
+      const blocks = Array.isArray(obj.message.content) ? obj.message.content : [];
+      for (const block of blocks) {
+        if (!block || block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
+        matchedIds.add(block.tool_use_id);
+        const call = toolCallsById.get(block.tool_use_id);
+        if (call) {
+          call.isError = Boolean(block.is_error);
+          if (call.isError) call.errorSignature = extractErrorSignature(block.content);
+        }
+      }
+    }
+  }
+
+  let openToolCall = null;
+  for (let i = recentToolCalls.length - 1; i >= 0; i--) {
+    const c = recentToolCalls[i];
+    if (c.id && !matchedIds.has(c.id)) {
+      openToolCall = {
+        id: c.id,
+        name: c.name,
+        argsSignature: c.argsSignature,
+        commandLine: c.commandLine,
+        startedAt: c.timestamp,
+      };
+      break;
+    }
+  }
+
+  const lastCall = recentToolCalls.length > 0 ? recentToolCalls[recentToolCalls.length - 1] : null;
+  const parsed = {
+    openToolCall,
+    recentToolCalls: recentToolCalls.slice(-16).map((c) => ({
+      name: c.name,
+      argsSignature: c.argsSignature,
+      timestamp: c.timestamp,
+      isError: c.isError,
+      errorSignature: c.errorSignature,
+      mutating: c.mutating,
+    })),
+    lastToolName: lastCall ? lastCall.name : null,
+    lastToolAt: lastCall ? lastCall.timestampIso : null,
+    toolCallCount: totalToolCalls,
+    consecutiveSameToolCount: computeTrailingSameToolCount(recentToolCalls),
+    lastStopReason,
+    lastTimestampMs: lastTimestampMs || Math.floor(st.mtimeMs),
+  };
+
+  if (!transcriptCache.has(filePath) && transcriptCache.size >= 128) {
+    transcriptCache.delete(transcriptCache.keys().next().value);
+  }
+  transcriptCache.set(filePath, { size: st.size, mtimeMs: st.mtimeMs, parsed });
+  return parsed;
+}
+
+function matchDescendantEphemeralChildren(rootPid, openToolCall, processes) {
+  if (!Number.isSafeInteger(rootPid) || rootPid <= 0 || !Array.isArray(processes) || !processes.length) return [];
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  const openStartedMs = openToolCall && Number.isFinite(openToolCall.startedAt) ? openToolCall.startedAt : 0;
+  const matched = [];
+  for (const proc of processes) {
+    if (!proc || !Number.isSafeInteger(proc.pid) || proc.pid <= 0 || proc.pid === rootPid) continue;
+    const baseName = path.basename(String(proc.name || '')).toLowerCase();
+    if (!CLAUDE_ALLOWED_CHILD.has(baseName)) continue;
+    const cmd = String(proc.commandLine || '');
+    if (CLAUDE_DENIED_CMD.some((pat) => pat.test(cmd))) continue;
+
+    // Walk PPID chain to confirm descendant of rootPid.
+    let cur = proc;
+    let isDesc = false;
+    const seen = new Set([proc.pid]);
+    for (let depth = 0; depth < 16 && cur; depth++) {
+      if (cur.ppid === rootPid) { isDesc = true; break; }
+      if (!cur.ppid || seen.has(cur.ppid)) break;
+      seen.add(cur.ppid);
+      cur = byPid.get(cur.ppid);
+    }
+    if (!isDesc) continue;
+    if (openStartedMs > 0 && proc.creationTimeMs > 0 && proc.creationTimeMs < openStartedMs - 60_000) continue;
+    matched.push(proc);
+  }
+  return matched;
+}
+
+function listInspectableSessions(where = {}, { isAlive = alive } = {}) {
+  const dir = sessionsDirOf(where);
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const rows = [];
+  for (const name of names.sort()) {
+    if (!/^\d+\.json$/.test(name)) continue;
+    const record = readJson(path.join(dir, name));
+    if (!record || !UUID.test(String(record.sessionId || ''))) continue;
+    if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== record.pid + '.json' || !isAlive(record.pid)) continue;
+    rows.push(record);
+  }
+  return rows;
+}
+
+function inspectSessions({
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  stateRoot,
+  precheckMs = 60_000,
+  thresholdMs = 15 * 60 * 1000,
+  getProcesses = null,
+  now = Date.now,
+  isAlive = alive,
+} = {}) {
+  const nowMs = now();
+  const sessions = listInspectableSessions({ homeDir, env }, { isAlive });
+  if (!sessions.length) return [];
+  const answers = stateRoot ? readAnswers(stateRoot) : {};
+  const results = [];
+
+  for (const record of sessions) {
+    const agentId = (answers[record.sessionId] && UUID.test(String(answers[record.sessionId].agentId || '')))
+      ? answers[record.sessionId].agentId
+      : record.sessionId;
+    const mainTranscript = (typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl'))
+      ? record.transcriptPath
+      : transcriptOf(record, { homeDir, env });
+    const parsedMain = mainTranscript ? parseClaudeTranscriptFile(mainTranscript, platform) : null;
+    const sessionAlive = isAlive(record.pid);
+
+    // Inspect recent subagents under <projectDir>/<sessionId>/subagents/agent-*.jsonl (last 6h only).
+    const subagentEntries = [];
+    let hasHealthyActiveChild = false;
+    if (mainTranscript) {
+      const subDir = toLongPath(path.join(path.dirname(mainTranscript), record.sessionId, 'subagents'), platform);
+      let subFiles = [];
+      try { subFiles = fs.readdirSync(subDir); } catch { subFiles = []; }
+      for (const file of subFiles.sort()) {
+        if (!/^agent-.+\.jsonl$/i.test(file)) continue;
+        const fullSub = path.join(path.dirname(mainTranscript), record.sessionId, 'subagents', file);
+        let st;
+        try { st = fs.statSync(toLongPath(fullSub, platform)); } catch { continue; }
+        if (!st.isFile() || nowMs - st.mtimeMs > SUBAGENT_RECENT_MS) continue;
+        const parsedSub = parseClaudeTranscriptFile(fullSub, platform);
+        if (!parsedSub) continue;
+        const subId = file.slice('agent-'.length, -'.jsonl'.length);
+        const subIdle = !parsedSub.openToolCall && (parsedSub.lastStopReason === 'end_turn' || parsedSub.lastStopReason === 'stop_sequence');
+        const subBusy = !subIdle;
+        // Healthy active child: recent non-stale activity within thresholdMs
+        if (parsedSub.lastTimestampMs > 0 && nowMs - parsedSub.lastTimestampMs < thresholdMs) {
+          hasHealthyActiveChild = true;
+        }
+        let subMatchedChildren = [];
+        if (
+          subBusy &&
+          parsedSub.openToolCall &&
+          nowMs - parsedSub.openToolCall.startedAt >= precheckMs &&
+          typeof getProcesses === 'function'
+        ) {
+          subMatchedChildren = matchDescendantEphemeralChildren(record.pid, parsedSub.openToolCall, getProcesses());
+        }
+        subagentEntries.push({
+          runtime: 'claude',
+          agentId,
+          sessionId: record.sessionId,
+          parentSessionId: record.sessionId,
+          parentAgentId: agentId,
+          subagentId: subId,
+          isSubagent: true,
+          sessionAlive,
+          isIdle: subIdle,
+          isBusy: subBusy,
+          waitingOnActiveChildSubagent: false,
+          workerPid: record.pid,
+          workspaceDir: typeof record.cwd === 'string' && record.cwd ? record.cwd : null,
+          outputPath: null,
+          lastActionAt: parsedSub.lastTimestampMs || null,
+          lastToolName: parsedSub.lastToolName,
+          lastToolAt: parsedSub.lastToolAt,
+          toolCallCount: parsedSub.toolCallCount,
+          consecutiveSameToolCount: parsedSub.consecutiveSameToolCount,
+          activeChildPids: subMatchedChildren.map((p) => p.pid).sort((a, b) => a - b),
+          openToolCall: parsedSub.openToolCall,
+          recentToolCalls: parsedSub.recentToolCalls,
+          matchedChildPids: subMatchedChildren,
+        });
+      }
+    }
+
+    const mainOpen = parsedMain ? parsedMain.openToolCall : null;
+    const mainIdle = record.status === 'idle' || (!mainOpen && parsedMain && parsedMain.lastStopReason === 'end_turn');
+    const mainBusy = !mainIdle;
+    const waitingOnActiveChildSubagent = Boolean(
+      mainOpen && CLAUDE_DELEGATION_TOOLS.has(mainOpen.name) && hasHealthyActiveChild,
+    );
+
+    let mainMatchedChildren = [];
+    if (
+      mainBusy &&
+      !waitingOnActiveChildSubagent &&
+      mainOpen &&
+      nowMs - mainOpen.startedAt >= precheckMs &&
+      typeof getProcesses === 'function'
+    ) {
+      mainMatchedChildren = matchDescendantEphemeralChildren(record.pid, mainOpen, getProcesses());
+    }
+
+    results.push({
+      runtime: 'claude',
+      agentId,
+      sessionId: record.sessionId,
+      parentSessionId: null,
+      parentAgentId: null,
+      subagentId: null,
+      isSubagent: false,
+      sessionAlive,
+      isIdle: mainIdle,
+      isBusy: mainBusy,
+      waitingOnActiveChildSubagent,
+      workerPid: record.pid,
+      workspaceDir: typeof record.cwd === 'string' && record.cwd ? record.cwd : null,
+      outputPath: null,
+      lastActionAt: parsedMain ? parsedMain.lastTimestampMs : (Number.isFinite(record.updatedAt) ? record.updatedAt : null),
+      lastToolName: parsedMain ? parsedMain.lastToolName : null,
+      lastToolAt: parsedMain ? parsedMain.lastToolAt : null,
+      toolCallCount: parsedMain ? parsedMain.toolCallCount : 0,
+      consecutiveSameToolCount: parsedMain ? parsedMain.consecutiveSameToolCount : 0,
+      activeChildPids: mainMatchedChildren.map((p) => p.pid).sort((a, b) => a - b),
+      openToolCall: mainOpen,
+      recentToolCalls: parsedMain ? parsedMain.recentToolCalls : [],
+      matchedChildPids: mainMatchedChildren,
+    });
+    results.push(...subagentEntries);
+  }
+  return results;
+}
+
+function _clearInspectCache() { transcriptCache.clear(); }
+
+module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
