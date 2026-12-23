@@ -19,8 +19,31 @@ permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: "Prepare draft release"
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Ensure draft GitHub Release exists when publishing
+        if: inputs.publish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; reusing for build handoff."
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --draft \
+              --title "NLC Node ${RELEASE_TAG}" \
+              --notes "Staged NLC Node unified build (commit ${{ github.sha }})."
+          fi
+
   macos:
     name: "Mac ${{ matrix.arch }}"
+    needs: [prepare]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -73,23 +96,35 @@ jobs:
       - name: Prove raea travels in the payload and runs
         if: matrix.arch == 'arm64'
         run: node tests/nlc-node/e2e/raea-proof.cjs --artifacts "${RUNNER_TEMP}/out" --transcript "${RUNNER_TEMP}/raea.txt"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NLC-Node-unified-macos-${{ matrix.arch }}
-          path: ${{ runner.temp }}/out/*
-          retention-days: 14
+      - name: Upload built archives to staged GitHub Release (publish runs only)
+        if: inputs.publish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" --repo "${{ github.repository }}" --clobber "${RUNNER_TEMP}/out/"*; then
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: NLC-Node-unified-macos-${{ matrix.arch }}-transcripts
           path: |
             ${{ runner.temp }}/selfupdate.txt
             ${{ runner.temp }}/raea.txt
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 3
 
   windows:
     name: "Windows x64"
+    needs: [prepare]
     runs-on: windows-2022
     timeout-minutes: 75
     steps:
@@ -170,23 +205,36 @@ jobs:
       - name: Prove raea travels in the payload and runs
         shell: pwsh
         run: node tests/nlc-node/e2e/raea-proof.cjs --artifacts "$env:RUNNER_TEMP\out" --transcript "$env:RUNNER_TEMP\raea.txt"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NLC-Node-unified-windows-x64
-          path: ${{ runner.temp }}/out/*
-          retention-days: 14
+      - name: Upload built archives to staged GitHub Release (publish runs only)
+        if: inputs.publish_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.publish_tag }}
+        run: |
+          $files = Get-ChildItem "$env:RUNNER_TEMP\out" -File | Select-Object -ExpandProperty FullName
+          if (-not $files) { throw "No built files found in $env:RUNNER_TEMP\out" }
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & gh release upload $env:RELEASE_TAG --repo "${{ github.repository }}" --clobber @files
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Host "Upload attempt $attempt failed; retrying in 5s..."
+            Start-Sleep -Seconds 5
+          }
+          throw "gh release upload failed after 3 attempts"
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: NLC-Node-unified-windows-transcripts
           path: |
             ${{ runner.temp }}/selfupdate.txt
             ${{ runner.temp }}/raea.txt
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 3
 
   linux:
     name: "Linux ${{ matrix.arch }}"
+    needs: [prepare]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -226,20 +274,31 @@ jobs:
       - name: Prove the install line, pairing, a wake, a self-update, a restart and the uninstall on Linux
         continue-on-error: true
         run: node tests/nlc-node/e2e/linux-proof.cjs --artifacts "${RUNNER_TEMP}/out" --transcript "${RUNNER_TEMP}/linux-proof.txt"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NLC-Node-unified-linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/out/*
-          retention-days: 14
+      - name: Upload built archives to staged GitHub Release (publish runs only)
+        if: inputs.publish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release upload "$RELEASE_TAG" --repo "${{ github.repository }}" --clobber "${RUNNER_TEMP}/out/"*; then
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: NLC-Node-unified-linux-${{ matrix.arch }}-transcripts
           path: |
             ${{ runner.temp }}/linux-smoke.txt
             ${{ runner.temp }}/linux-proof.txt
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 3
 
   release:
     name: "Publish the files as a release"
@@ -248,14 +307,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: NLC-Node-unified-*
-          path: files
-          merge-multiple: true
+      - name: Download staged release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p files
+          gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" --dir files --clobber
+          ls -lh files
       - name: Refuse a payload without its video and captioning tools (it can never be published as the current Node)
         run: node scripts/nlc-node/check-payload-tools.cjs files/payload-macos-arm64.tar.gz files/payload-macos-x64.tar.gz files/payload-win-x64.zip files/payload-linux-x64.tar.gz files/payload-linux-arm64.tar.gz
-      - name: Check every file against its .sha256, then create the release
+      - name: Check every file against its .sha256, then publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -264,4 +327,4 @@ jobs:
           rm -f selfupdate.txt raea.txt linux-smoke.txt linux-proof.txt
           for s in *.sha256; do f="${s%.sha256}"; want=$(awk '{print $1}' "$s"); got=$(sha256sum "$f" | awk '{print $1}'); [ "$want" = "$got" ] || { echo "BAD $f"; exit 1; }; echo "OK $f"; done
           ls -l
-          gh release create "${{ inputs.publish_tag }}" --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "NLC Node ${{ inputs.publish_tag }}" --notes "Unsigned NLC Node build: tray window, folder fixes, self-update, raea, video and captioning tools. Commit ${{ github.sha }}." *
+          gh release edit "${{ inputs.publish_tag }}" --repo "${{ github.repository }}" --draft=false --target "${{ github.sha }}" --title "NLC Node ${{ inputs.publish_tag }}" --notes "Unsigned NLC Node build: tray window, folder fixes, self-update, raea, video and captioning tools. Commit ${{ github.sha }}."
