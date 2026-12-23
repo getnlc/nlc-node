@@ -256,6 +256,9 @@ const desktop = Object.freeze({
   // BUIL-2026-11-29-10 P3: the Claude desktop agents this computer can wake, each with the command the Doorbell runs to wake it: a real node program
   // running claude-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no agent is offered.
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./claude-desktop-session.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },
+  unboundSessionIds({ homeDir, env, stateRoot }) { return require('./claude-desktop-session.cjs').unboundSessionIds({ homeDir, env, stateRoot }); },
+  sessionWatchDirs({ homeDir, env }) { return require('./claude-desktop-session.cjs').sessionWatchDirs({ homeDir, env }); },
   inspectSessions(args) { return require('./claude-desktop-session.cjs').inspectSessions(args); },
   registerOpenskyMcp,
   unregisterOpenskyMcp,

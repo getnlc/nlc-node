@@ -118,16 +118,17 @@ function syncLegacyBinding(agentId, liveRecord, liveTranscript, where = {}) {
   return updatedBinding;
 }
 
-async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.env, stateRoot, ask, isAlive, connect, askTimeoutMs, resolveTimeoutMs } = {}) {
+async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.env, stateRoot, fetchBindings, fetchImpl, isAlive, connect, resolveTimeoutMs, halfOpenGraceMs } = {}) {
   if (!packet || typeof packet.agentId !== 'string' || typeof packet.message !== 'string' || !packet.message) throw refuse('The wake packet needs the agent id and the message.');
   const effectiveHooksDir = hooksDir !== undefined ? hooksDir : hooksDirOf({ homeDir, env });
   const where = { homeDir, env, stateRoot: stateRoot !== undefined ? stateRoot : env.NLC_NODE_STATE_ROOT };
   const sessionOpts = {
-    ...(ask ? { ask } : {}),
+    ...(fetchBindings ? { fetchBindings } : {}),
+    ...(fetchImpl ? { fetchImpl } : {}),
     ...(isAlive ? { isAlive } : {}),
     ...(connect ? { connect } : {}),
-    ...(askTimeoutMs !== undefined ? { askTimeoutMs } : {}),
     ...(resolveTimeoutMs !== undefined ? { resolveTimeoutMs } : {}),
+    ...(halfOpenGraceMs !== undefined ? { halfOpenGraceMs } : {}),
   };
   let link = null, adapter = null;
   try {

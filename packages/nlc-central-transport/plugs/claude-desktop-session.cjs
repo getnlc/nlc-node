@@ -7,7 +7,7 @@
 //   <claude config>/sessions/<pid>.json                    { pid, sessionId, procStart, pidDomain, hostSessionId, messagingSocketPath, entrypoint, status, name }
 //   <claude config>/sessions/<pid>.<sha256(path)>.key      { peerToken, procStartFt, pidDomain }
 // messagingSocketPath is a Windows named pipe on Windows and a Unix socket path on macOS and Linux; net.connect takes either as it is.
-// Which permanent agent a session is comes from Central (the task binding), asked in the background and remembered in a small file.
+// Which permanent agent a session is comes from local agent-records.json, Central SSE pushes (agent_binding_updated), and read-only session-bindings hydration, remembered in a small file.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -16,11 +16,9 @@ const crypto = require('node:crypto');
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ANSWER_FILE = 'claude-session-agents.json';
-const ASK_EVERY_MS = 10000;
-const NEGATIVE_TTL_MS = 15000;
-const SELF_UUID_TTL_MS = 15000;
-const DEFAULT_ASK_TIMEOUT_MS = 5000;
 const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
+const MAX_BINDINGS_BYTES = 256 * 1024;
+const DEFAULT_HALF_OPEN_GRACE_MS = 150;
 
 function configDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
@@ -50,9 +48,24 @@ function liveSessions(where = {}, { isAlive = alive } = {}) {
   return rows;
 }
 
-// The peer key of one session record. Claude names the file by the pid and a digest of the socket path; the digest is tried as Claude writes it
-// (lower-cased on Windows) and as is, and any key file of that pid is accepted only when it names this very process start and domain.
-function sessionKey(record, where = {}) {
+function hasNonEmptyScalar(value) {
+  return (typeof value === 'string' && value.trim().length > 0) || (typeof value === 'number' && Number.isFinite(value));
+}
+
+// Fail-closed peer key lookup with fixed non-secret diagnostic reason codes (never exposes peerToken or raw key JSON).
+function sessionKeyDiagnostic(record, where = {}) {
+  if (
+    !record ||
+    !hasNonEmptyScalar(record.procStart) ||
+    typeof record.pidDomain !== 'string' ||
+    !record.pidDomain.trim() ||
+    !Number.isSafeInteger(record.pid) ||
+    record.pid <= 0 ||
+    typeof record.messagingSocketPath !== 'string' ||
+    !record.messagingSocketPath
+  ) {
+    return { token: null, reason: 'missing_record_identity' };
+  }
   const dir = sessionsDirOf(where);
   const digests = new Set([
     crypto.createHash('sha256').update(record.messagingSocketPath.toLowerCase()).digest('hex'),
@@ -60,37 +73,85 @@ function sessionKey(record, where = {}) {
   ]);
   const candidates = [...digests].map((digest) => record.pid + '.' + digest + '.key');
   try { for (const name of fs.readdirSync(dir)) if (name.startsWith(record.pid + '.') && name.endsWith('.key') && !candidates.includes(name)) candidates.push(name); } catch { /* none */ }
+  const existing = [];
   for (const name of candidates) {
-    const key = readJson(path.join(dir, name));
-    if (!key || typeof key.peerToken !== 'string' || key.peerToken.length < 16 || key.peerToken.length > 1024) continue;
-    if (String(key.procStartFt) !== String(record.procStart) || key.pidDomain !== record.pidDomain) continue;
-    return key.peerToken;
+    const full = path.join(dir, name);
+    try { if (fs.statSync(full).isFile()) existing.push(full); } catch { /* absent */ }
   }
-  return null;
+  if (!existing.length) return { token: null, reason: 'no_key_files' };
+  let lastReason = 'invalid_key_json';
+  for (const full of existing) {
+    const key = readJson(full);
+    if (!key || typeof key !== 'object' || typeof key.peerToken !== 'string' || key.peerToken.length < 16 || key.peerToken.length > 1024) {
+      lastReason = 'invalid_key_json';
+      continue;
+    }
+    const keyProcStart = hasNonEmptyScalar(key.procStartFt) ? key.procStartFt : key.procStart;
+    if (!hasNonEmptyScalar(keyProcStart) || String(keyProcStart) !== String(record.procStart)) {
+      lastReason = 'proc_start_mismatch';
+      continue;
+    }
+    if (typeof key.pidDomain !== 'string' || !key.pidDomain.trim() || key.pidDomain !== record.pidDomain) {
+      lastReason = 'pid_domain_mismatch';
+      continue;
+    }
+    return { token: key.peerToken, reason: 'ok' };
+  }
+  return { token: null, reason: lastReason };
+}
+
+// The peer key of one session record. Claude names the file by the pid and a digest of the socket path; the digest is tried as Claude writes it
+// (lower-cased on Windows) and as is, and any key file of that pid is accepted only when it names this very process start and domain.
+function sessionKey(record, where = {}) {
+  return sessionKeyDiagnostic(record, where).token;
 }
 
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
 
 // Writes the message to the live session: the auth line, then one user frame, to the socket the record names. Resolves only when the whole
-// write was handed to the socket and it closed cleanly; a failure before that point says notSubmitted so nothing is believed sent.
-function deliverToSession(record, message, where = {}, { connect = net.connect, timeoutMs = 5000 } = {}) {
-  let token;
-  try { token = sessionKey(record, where); } catch { token = null; }
-  if (!token) return Promise.reject(refuse('The Claude session has no readable messaging key.'));
+// write was handed to the socket and it closed cleanly (or flushed cleanly across a brief half-open Unix socket grace window); a failure before
+// connect says notSubmitted: true so nothing is believed sent.
+function deliverToSession(record, message, where = {}, { connect = net.connect, timeoutMs = 5000, halfOpenGraceMs = DEFAULT_HALF_OPEN_GRACE_MS } = {}) {
+  let diag;
+  try { diag = sessionKeyDiagnostic(record, where); } catch { diag = { token: null, reason: 'invalid_key_json' }; }
+  if (!diag || !diag.token) {
+    return Promise.reject(refuse('The Claude session has no readable messaging key (' + (diag && diag.reason ? diag.reason : 'unknown') + ').'));
+  }
+  const token = diag.token;
   const frame = { msgV: 1, msg_id: crypto.randomUUID(), session_id: record.sessionId, type: 'user', message: { role: 'user', content: message }, priority: record.status === 'idle' ? 'now' : 'next' };
   const bytes = JSON.stringify({ type: 'auth', token }) + '\n' + JSON.stringify(frame) + '\n';
   if (Buffer.byteLength(bytes) > 256 * 1024) return Promise.reject(refuse('The message is too large for a Claude session.'));
   return new Promise((resolve, reject) => {
-    let connected = false, submitted = false, done = false;
+    let connected = false, submitted = false, done = false, graceTimer = null;
     const socket = connect(record.messagingSocketPath);
     const finish = (error) => {
       if (done) return; done = true;
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
       try { socket.destroy(); } catch { /* closed */ }
-      if (error) { if (!submitted) error.notSubmitted = true; reject(error); } else resolve({ submitted: true });
+      if (error) { error.notSubmitted = !submitted; reject(error); } else resolve({ submitted: true });
     };
-    socket.setTimeout(timeoutMs, () => finish(new Error('Claude submission outcome unknown')));
-    socket.once('error', () => finish(new Error(connected ? 'Claude submission outcome unknown' : 'The Claude messaging socket is not available.')));
+    socket.setTimeout(timeoutMs, () => {
+      const err = new Error(connected ? 'Claude submission outcome unknown (ETIMEDOUT)' : 'The Claude messaging socket timed out before connecting (ETIMEDOUT).');
+      err.code = 'ETIMEDOUT';
+      finish(err);
+    });
+    socket.once('error', (err) => {
+      const code = err && typeof err.code === 'string' && err.code ? err.code : null;
+      const wrapped = new Error(
+        connected
+          ? 'Claude submission outcome unknown' + (code ? ' (' + code + ')' : '')
+          : 'The Claude messaging socket is not available' + (code ? ' (' + code + ')' : '') + '.',
+      );
+      if (code) wrapped.code = code;
+      finish(wrapped);
+    });
     socket.once('connect', () => { connected = true; submitted = true; socket.end(bytes); });
+    socket.once('finish', () => {
+      if (done || !submitted) return;
+      const grace = Number.isFinite(halfOpenGraceMs) && halfOpenGraceMs >= 0 ? halfOpenGraceMs : DEFAULT_HALF_OPEN_GRACE_MS;
+      graceTimer = setTimeout(() => { graceTimer = null; finish(null); }, grace);
+      if (typeof graceTimer.unref === 'function') graceTimer.unref();
+    });
     socket.once('close', () => finish(null));
   });
 }
@@ -151,32 +212,6 @@ function resolvedAgentForSession(sessionId, answers, localMap) {
   }
   return cachedId;
 }
-function needsRefreshForSession(sessionId, entry, nowMs) {
-  if (!entry) return true;
-  const age = nowMs - (entry.at || 0);
-  if (entry.agentId === null && age > NEGATIVE_TTL_MS) return true;
-  // Never permanently cache a raw self-UUID (agentId === sessionId): continue_agent can bind the session later.
-  if (entry.agentId === sessionId && age > SELF_UUID_TTL_MS) return true;
-  return false;
-}
-async function askCentral(sessionId, where = {}, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_ASK_TIMEOUT_MS) {
-  try {
-    let credential = null;
-    for (const file of credentialFiles(where)) { credential = readJson(file); if (credential && credential.runtimeExchangeUrl && credential.runtimeInstallationToken) break; credential = null; }
-    if (!credential) return null;
-    const url = String(credential.runtimeExchangeUrl).replace(/\/(?:hook|event)$/, '/mcp');
-    const host = { NLC_RUNTIME_ID: 'claude', NLC_AGENT_ID: sessionId, NLC_CENTRAL_INSTALLATION_PRINCIPAL_DIGEST: credential.localPrincipalDigest };
-    const response = await fetchImpl(url, {
-      method: 'POST', signal: AbortSignal.timeout(timeoutMs),
-      headers: { authorization: 'Bearer ' + credential.runtimeInstallationToken, 'content-type': 'application/json', 'x-nlc-host': Buffer.from(JSON.stringify(host)).toString('base64url') },
-      body: JSON.stringify({ method: 'tools/call', params: { name: 'central', arguments: { product: 'memory-loom', action: 'memory_open', arguments: { scope: 'agent', limit: 1 } } }, sessionId }),
-    });
-    const body = JSON.parse(await response.text());
-    const inner = body && body.ok !== undefined ? body : JSON.parse(((body.result || body).content || [])[0].text);
-    return inner && inner.ok && UUID.test(String(inner.agentId || '')) ? inner.agentId : null;
-  } catch { return null; }
-}
-
 function answersFile(stateRoot) { return path.join(stateRoot, 'doorbell', ANSWER_FILE); }
 function readAnswers(stateRoot) { const value = readJson(answersFile(stateRoot)); return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
 function writeAnswers(stateRoot, value) {
@@ -187,15 +222,15 @@ function writeAnswers(stateRoot, value) {
   fs.renameSync(tmp, file);
 }
 
-let lastAsk = 0, asking = false;
-// Starts one background question to Central for each live session it has no permanent answer for; the next look at the sessions finds the answer. Never blocks.
-function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, now = Date.now, ask = askCentral, isAlive = alive } = {}) {
+// Pure local sync: copies authoritative local continue_agent records (agent-records.json) into claude-session-agents.json
+// and prunes dead sessions older than 24h. Performs 0 network calls, 0 timers, and 0 disk writes when unchanged.
+function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, now = Date.now, isAlive = alive } = {}) {
   if (!stateRoot) return false;
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   const known = readAnswers(stateRoot);
   const localMap = localSessionAgents({ homeDir, env });
   const nowMs = now();
-  let localChanged = false;
+  let changed = false;
   for (const record of sessions) {
     const local = localMap.get(record.sessionId);
     if (!local) continue;
@@ -203,32 +238,221 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
     const prevId = prev && UUID.test(String(prev.agentId || '')) ? prev.agentId : null;
     if (!prevId || prevId === record.sessionId || (prevId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(prev.at) || local.updatedAtMs >= prev.at))) {
       known[record.sessionId] = { agentId: local.agentId, at: Math.max(nowMs, local.updatedAtMs || 0) };
-      localChanged = true;
+      changed = true;
     }
   }
-  if (localChanged) {
+  const liveIds = new Set(sessions.map((record) => record.sessionId));
+  for (const id of Object.keys(known)) {
+    if (!liveIds.has(id) && nowMs - (known[id] && known[id].at || 0) > 24 * 3600 * 1000) {
+      delete known[id];
+      changed = true;
+    }
+  }
+  if (changed) {
     try { writeAnswers(stateRoot, known); } catch { /* best-effort local sync */ }
   }
-  if (asking || nowMs - lastAsk < ASK_EVERY_MS) return false;
-  const missing = sessions.filter((record) => needsRefreshForSession(record.sessionId, known[record.sessionId], nowMs));
-  if (!missing.length) return false;
-  lastAsk = nowMs; asking = true;
-  (async () => {
-    const next = { ...readAnswers(stateRoot) };
-    for (const record of missing) {
-      const answer = await ask(record.sessionId, { homeDir, env });
-      const prev = next[record.sessionId];
-      const valid = typeof answer === 'string' && UUID.test(answer) ? answer : null;
-      if (valid !== null || !prev || prev.agentId === null) {
-        next[record.sessionId] = { agentId: valid, at: now() };
-      } else {
-        next[record.sessionId] = { agentId: prev.agentId, at: now() };
+  return changed;
+}
+
+function normalizeBindingUpdates(updates, liveIds) {
+  const items = [];
+  if (!updates || typeof updates !== 'object') return items;
+  if (Array.isArray(updates.recipients)) {
+    for (const row of updates.recipients) {
+      if (!row || typeof row !== 'object' || row.retired === true) continue;
+      if (row.runtime && row.runtime !== 'claude') continue;
+      const agentId = typeof row.id === 'string' && UUID.test(row.id) ? row.id : null;
+      if (!agentId) continue;
+      const explicitSid = typeof row.linkedSessionId === 'string' && UUID.test(row.linkedSessionId)
+        ? row.linkedSessionId
+        : (typeof row.sessionId === 'string' && UUID.test(row.sessionId) ? row.sessionId : null);
+      if (explicitSid && explicitSid !== agentId) {
+        items.push({ sessionId: explicitSid, agentId, unbound: false, at: null });
+        continue;
+      }
+      const handles = new Set();
+      if (Array.isArray(row.localHandles)) {
+        for (const h of row.localHandles) if (typeof h === 'string' && UUID.test(h) && h !== agentId) handles.add(h);
+      }
+      if (typeof row.agentHandle === 'string' && UUID.test(row.agentHandle) && row.agentHandle !== agentId) {
+        handles.add(row.agentHandle);
+      }
+      for (const sid of handles) {
+        if (liveIds.has(sid)) items.push({ sessionId: sid, agentId, unbound: false, at: null });
       }
     }
-    for (const id of Object.keys(next)) if (!sessions.some((record) => record.sessionId === id) && now() - (next[id].at || 0) > 24 * 3600 * 1000) delete next[id];
-    writeAnswers(stateRoot, next);
-  })().catch(() => { /* asked again later */ }).finally(() => { asking = false; });
-  return true;
+    return items;
+  }
+  const list = Array.isArray(updates) ? updates : (Array.isArray(updates.bindings) ? updates.bindings : [updates]);
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const sessionId = typeof raw.sessionId === 'string' && UUID.test(raw.sessionId) ? raw.sessionId : null;
+    if (!sessionId) continue;
+    const isUnbind = raw.agentId === null || raw.unbound === true || raw.action === 'unbind' || raw.action === 'removed';
+    if (isUnbind) {
+      items.push({ sessionId, agentId: null, unbound: true, at: null });
+      continue;
+    }
+    const agentId = typeof raw.agentId === 'string' && UUID.test(raw.agentId) ? raw.agentId : null;
+    if (!agentId || agentId === sessionId) continue;
+    const parsedAt = typeof raw.at === 'string' ? Date.parse(raw.at) : (Number.isFinite(raw.at) ? raw.at : NaN);
+    items.push({ sessionId, agentId, unbound: false, at: Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : null });
+  }
+  return items;
+}
+
+function applyNormalizedBindingsToMap(known, items, nowMs) {
+  let changed = false;
+  const updatedAgentIds = new Set();
+  const batchSessionsByAgent = new Map();
+  for (const item of items) {
+    if (!item.unbound && item.agentId) {
+      let set = batchSessionsByAgent.get(item.agentId);
+      if (!set) { set = new Set(); batchSessionsByAgent.set(item.agentId, set); }
+      set.add(item.sessionId);
+    }
+  }
+  for (const item of items) {
+    if (item.unbound) {
+      if (Object.prototype.hasOwnProperty.call(known, item.sessionId)) {
+        const oldAgent = known[item.sessionId] && known[item.sessionId].agentId;
+        if (typeof oldAgent === 'string' && UUID.test(oldAgent)) updatedAgentIds.add(oldAgent);
+        delete known[item.sessionId];
+        changed = true;
+      }
+      continue;
+    }
+    const batchSessions = batchSessionsByAgent.get(item.agentId) || new Set();
+    for (const [priorSid, priorEntry] of Object.entries(known)) {
+      if (priorSid !== item.sessionId && priorEntry && priorEntry.agentId === item.agentId && !batchSessions.has(priorSid)) {
+        delete known[priorSid];
+        changed = true;
+      }
+    }
+    const prev = known[item.sessionId];
+    if (!prev || prev.agentId !== item.agentId) {
+      known[item.sessionId] = { agentId: item.agentId, at: Math.max(nowMs, item.at || 0) };
+      changed = true;
+      updatedAgentIds.add(item.agentId);
+    }
+  }
+  return { changed, updatedAgentIds };
+}
+
+// Applies Central binding pushes (agent_binding_updated), one-shot session-bindings hydration, or roster fallback into claude-session-agents.json
+// and syncs existing doorbell.json entries when a live session matches an updated agentId. Performs 0 disk writes when unchanged.
+function applyBindingUpdates(stateRoot, updates, { now = Date.now, homeDir = os.homedir(), env = process.env, isAlive = alive } = {}) {
+  if (!stateRoot || !updates) return { changed: false, updatedAgentIds: [] };
+  const sessions = liveSessions({ homeDir, env }, { isAlive });
+  const liveIds = new Set(sessions.map((record) => record.sessionId));
+  const items = normalizeBindingUpdates(updates, liveIds);
+  if (!items.length) return { changed: false, updatedAgentIds: [] };
+  const known = readAnswers(stateRoot);
+  const nowMs = now();
+  const { changed: answersChanged, updatedAgentIds } = applyNormalizedBindingsToMap(known, items, nowMs);
+  if (answersChanged) {
+    try { writeAnswers(stateRoot, known); } catch { /* best-effort */ }
+  }
+  const localMap = localSessionAgents({ homeDir, env });
+  const touchedAgents = new Set(updatedAgentIds);
+  for (const item of items) if (!item.unbound && item.agentId) touchedAgents.add(item.agentId);
+  let doorbellChanged = false;
+  for (const agentId of touchedAgents) {
+    const matched = sessions.filter((record) => resolvedAgentForSession(record.sessionId, known, localMap) === agentId);
+    if (matched.length === 1) {
+      if (syncDoorbellEntry(stateRoot, agentId, matched[0], { homeDir, env })) {
+        doorbellChanged = true;
+        updatedAgentIds.add(agentId);
+      }
+    }
+  }
+  return { changed: answersChanged || doorbellChanged, updatedAgentIds: [...updatedAgentIds] };
+}
+
+function unboundSessionIds({ homeDir = os.homedir(), env = process.env, stateRoot, isAlive = alive } = {}) {
+  const sessions = liveSessions({ homeDir, env }, { isAlive });
+  if (!sessions.length) return [];
+  const answers = stateRoot ? readAnswers(stateRoot) : {};
+  const localMap = localSessionAgents({ homeDir, env });
+  const out = [];
+  for (const record of sessions) {
+    const resolved = resolvedAgentForSession(record.sessionId, answers, localMap);
+    if (!resolved || resolved === record.sessionId) out.push(record.sessionId);
+  }
+  return out;
+}
+
+function sessionWatchDirs({ homeDir = os.homedir(), env = process.env } = {}) {
+  return [sessionsDirOf({ homeDir, env })];
+}
+
+function readInstallationCredential(where = {}) {
+  for (const file of credentialFiles(where)) {
+    const cred = readJson(file);
+    if (!cred || typeof cred !== 'object') continue;
+    const exchangeUrl = cred.runtimeExchangeUrl || cred.NLC_CENTRAL_RUNTIME_EXCHANGE_URL;
+    const token = cred.installationToken || cred.runtimeInstallationToken || cred.NLC_CENTRAL_INSTALLATION_TOKEN;
+    const digest = cred.localPrincipalDigest || cred.NLC_CENTRAL_INSTALLATION_PRINCIPAL_DIGEST;
+    if (typeof exchangeUrl === 'string' && exchangeUrl && typeof token === 'string' && token && typeof digest === 'string' && digest) {
+      return { exchangeUrl, token, digest };
+    }
+  }
+  return null;
+}
+
+// Strictly read-only one-shot hydration: GET /runtime/agentmail/session-bindings (falling back on 403/404 to POST /runtime/agentmail/roster).
+// Zero stub minting, zero writes, enforced HTTPS when using default fetch, bounded response size and timeout.
+async function fetchSessionBindings(sessionIds, where = {}, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_RESOLVE_TIMEOUT_MS) {
+  if (typeof fetchImpl !== 'function') return null;
+  try {
+    const cred = readInstallationCredential(where);
+    if (!cred) return null;
+    const base = new URL(cred.exchangeUrl);
+    if (fetchImpl === globalThis.fetch && base.protocol !== 'https:') return null;
+    const bindingsUrl = new URL(base);
+    bindingsUrl.pathname = bindingsUrl.pathname.replace(/\/(?:hook|event|mcp)$/, '/agentmail/session-bindings');
+    bindingsUrl.search = '';
+    if (Array.isArray(sessionIds) && sessionIds.length > 0) {
+      const clean = sessionIds.filter((id) => typeof id === 'string' && UUID.test(id)).slice(0, 200);
+      if (clean.length) bindingsUrl.searchParams.set('sessionIds', clean.join(','));
+    }
+    const headers = {
+      authorization: 'Bearer ' + cred.token,
+      'x-nlc-installation-principal-digest': cred.digest,
+      'x-nlc-agentmail-receiver': 'node',
+    };
+    const response = await fetchImpl(bindingsUrl.toString(), {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers,
+    });
+    if (response && response.ok) {
+      const text = await response.text();
+      if (Buffer.byteLength(text) > MAX_BINDINGS_BYTES) return null;
+      const parsed = JSON.parse(text);
+      return parsed && Array.isArray(parsed.bindings) ? { bindings: parsed.bindings } : null;
+    }
+    if (response && (response.status === 403 || response.status === 404)) {
+      try { await response.text(); } catch { /* drain */ }
+      const rosterUrl = new URL(base);
+      rosterUrl.pathname = rosterUrl.pathname.replace(/\/(?:hook|event|mcp)$/, '/agentmail/roster');
+      rosterUrl.search = '';
+      const rosterResp = await fetchImpl(rosterUrl.toString(), {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (!rosterResp || !rosterResp.ok) return null;
+      const rosterText = await rosterResp.text();
+      if (Buffer.byteLength(rosterText) > MAX_BINDINGS_BYTES) return null;
+      const roster = JSON.parse(rosterText);
+      return roster && Array.isArray(roster.recipients) ? { recipients: roster.recipients } : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 // The conversation record of a session: <claude>/projects/<folder with every non-letter/digit as "-">/<sessionId>.jsonl. The Node signs for a post when its
@@ -298,19 +522,19 @@ function syncDoorbellEntry(stateRoot, agentId, record, where = {}) {
   }
 }
 
-// Synchronously/awaitedly resolves a target agentId to its single live Claude Desktop session:
+// Synchronously/awaitedly resolves a target agentId to its single live Claude Desktop session during an incoming wake:
 //   1. Fast local lookup: agent-records.json (linkedSessionId) + cached claude-session-agents.json
-//   2. On miss: awaited Central askCentral() for every live session without a permanent binding (including raw self-UUIDs),
+//   2. On miss: at most ONE read-only GET /runtime/agentmail/session-bindings (with 403/404 fallback to /roster),
 //      bounded by resolveTimeoutMs so short-lived wake scripts finish cleanly before exiting.
 async function resolveLiveSession(agentId, where = {}, options = {}) {
   const env = where.env || process.env;
   const homeDir = where.homeDir || os.homedir();
   const stateRoot = where.stateRoot !== undefined ? where.stateRoot : env.NLC_NODE_STATE_ROOT;
   const now = typeof options.now === 'function' ? options.now : Date.now;
-  const ask = typeof options.ask === 'function'
-    ? options.ask
-    : (sid, loc) => askCentral(sid, loc, options.fetchImpl || globalThis.fetch, options.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS);
   const resolveTimeoutMs = Number.isFinite(options.resolveTimeoutMs) && options.resolveTimeoutMs > 0 ? options.resolveTimeoutMs : DEFAULT_RESOLVE_TIMEOUT_MS;
+  const fetchBindings = typeof options.fetchBindings === 'function'
+    ? options.fetchBindings
+    : (ids, loc) => fetchSessionBindings(ids, loc, options.fetchImpl || globalThis.fetch, resolveTimeoutMs);
   const sessions = liveSessions({ homeDir, env }, options);
   if (!sessions.length) return { record: null, ambiguous: false, sessions };
 
@@ -328,35 +552,37 @@ async function resolveLiveSession(agentId, where = {}, options = {}) {
   }
   if (matched.length > 1) return { record: null, ambiguous: true, sessions };
 
-  // Not found locally: ask Central (awaited, bounded) for every live session that is uncached, null, or only bound to its own self-UUID.
+  // Not found locally: perform at most 1 strictly read-only session-bindings call for live unbound sessions.
   const candidates = sessions.filter((record) => {
     const current = resolvedAgentForSession(record.sessionId, answers, localMap);
-    return !current || current === record.sessionId || options.forceAsk === true;
+    return !current || current === record.sessionId || options.forceFetch === true;
   });
   if (!candidates.length) return { record: null, ambiguous: false, sessions };
 
-  const next = { ...answers };
-  let changed = false;
+  let fetched = null;
   let timer = null;
-  const lookupAll = Promise.all(candidates.map(async (record) => {
-    let raw = null;
-    try { raw = await ask(record.sessionId, { homeDir, env }); } catch { raw = null; }
-    const valid = typeof raw === 'string' && UUID.test(raw) ? raw : null;
-    const prev = next[record.sessionId];
-    if (valid !== null || !prev || prev.agentId === null) {
-      next[record.sessionId] = { agentId: valid, at: now() };
-      changed = true;
-    }
-  }));
+  const lookupOnce = Promise.resolve()
+    .then(() => fetchBindings(candidates.map((record) => record.sessionId), { homeDir, env }))
+    .then((result) => { fetched = result; })
+    .catch(() => { fetched = null; });
   const bounded = new Promise((resolve) => {
     timer = setTimeout(resolve, resolveTimeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
   });
-  await Promise.race([lookupAll, bounded]);
+  await Promise.race([lookupOnce, bounded]);
   if (timer) clearTimeout(timer);
 
-  if (stateRoot && changed) {
-    try { writeAnswers(stateRoot, next); } catch { /* best-effort */ }
+  let next = answers;
+  if (fetched) {
+    if (stateRoot) {
+      applyBindingUpdates(stateRoot, fetched, { now, homeDir, env, isAlive: options.isAlive });
+      next = readAnswers(stateRoot);
+    } else {
+      const liveIds = new Set(sessions.map((record) => record.sessionId));
+      const items = normalizeBindingUpdates(fetched, liveIds);
+      next = { ...answers };
+      applyNormalizedBindingsToMap(next, items, now());
+    }
   }
   matched = matchAll(next);
   if (matched.length === 1) return { record: matched[0], ambiguous: false, sessions };
@@ -725,4 +951,4 @@ function inspectSessions({
 
 function _clearInspectCache() { transcriptCache.clear(); }
 
-module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
+module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };

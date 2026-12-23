@@ -1,25 +1,27 @@
 'use strict';
-// REPA-2026-12-17-77: a computer with only NLC Node (a Mac, a Linux desktop, a Windows PC without the older Desktop Gateway) wakes a Claude desktop
-// agent from the live session records Claude writes (<claude>/sessions/<pid>.json and its .key), delivering over the socket the record names.
-// The "Claude" here is a real socket server speaking the peer protocol the records describe: an auth line, then one user frame.
+// REPA-2026-12-17-77 & REPA-2026-12-24-02: a computer with only NLC Node (a Mac, a Linux desktop, a Windows PC without the older Desktop Gateway)
+// wakes a Claude desktop agent from the live session records Claude writes (<claude>/sessions/<pid>.json and its .key), delivering over the socket
+// the record names. Binding resolution is event-driven (local agent-records.json, SSE agent_binding_updated, and read-only session-bindings hydration).
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path'), net = require('node:net'), crypto = require('node:crypto'), cp = require('node:child_process');
+const { EventEmitter } = require('node:events');
 const PLUGS = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transport', 'plugs');
 const session = require(path.join(PLUGS, 'claude-desktop-session.cjs'));
 const wakeModule = require(path.join(PLUGS, 'claude-desktop-wake.cjs'));
 const plug = require(path.join(PLUGS, 'claude-plug.cjs'));
 const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '33333333-3333-4333-8333-333333333333', HOST = 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7';
+const SESSION2 = '44444444-4444-4444-8444-444444444444';
 const TOKEN = 'peer-token-0123456789abcdef';
 
 function workspace(t) { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-session-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; }
 function socketPathIn(dir) { return process.platform === 'win32' ? '\\\\.\\pipe\\LOCAL\\cc-msg-' + crypto.randomBytes(8).toString('hex') : path.join(dir, 'cc-msg-' + crypto.randomBytes(4).toString('hex') + '.sock'); }
 
 // What Claude Code writes on this computer for one live desktop session, in the shape its real records have.
-function liveSession(dir, { socketPath, pid = process.pid, sessionId = SESSION, status = 'idle', lowerCaseDigest = true } = {}) {
+function liveSession(dir, { socketPath, pid = process.pid, sessionId = SESSION, status = 'idle', lowerCaseDigest = true, keyField = 'procStartFt' } = {}) {
   const sessions = path.join(dir, '.claude', 'sessions'); fs.mkdirSync(sessions, { recursive: true });
   const procStart = '134419391583791121', pidDomain = (process.platform === 'win32' ? 'win32' : process.platform) + ':desktop-test';
   fs.writeFileSync(path.join(sessions, pid + '.json'), JSON.stringify({ pid, sessionId, cwd: dir, startedAt: 1797465558889, procStart, version: '2.1.345', peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: HOST, pidDomain, messagingSocketPath: socketPath, name: 'Atlas', status }));
   const digest = crypto.createHash('sha256').update(lowerCaseDigest ? socketPath.toLowerCase() : socketPath).digest('hex');
-  fs.writeFileSync(path.join(sessions, pid + '.' + digest + '.key'), JSON.stringify({ peerToken: TOKEN, procStartFt: procStart, pidDomain }));
+  fs.writeFileSync(path.join(sessions, pid + '.' + digest + '.key'), JSON.stringify({ peerToken: TOKEN, [keyField]: procStart, pidDomain }));
   return { sessions, procStart, pidDomain };
 }
 // A stand-in for Claude's messaging socket: it accepts only the auth line carrying the key, then records the frame it was sent.
@@ -43,14 +45,43 @@ function answers(dir, rows) {
   return state;
 }
 
-test('a live Claude desktop session is found from its record alone, and its key from the file Claude wrote beside it', (t) => {
+test('a live Claude desktop session is found from its record alone, and its key from the file Claude wrote beside it (procStartFt or procStart)', (t) => {
   const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
   const rows = session.liveSessions({ homeDir: dir, env: {} });
   assert.equal(rows.length, 1); assert.equal(rows[0].sessionId, SESSION); assert.equal(rows[0].messagingSocketPath, socketPath);
   assert.equal(session.sessionKey(rows[0], { homeDir: dir, env: {} }), TOKEN);
-  const other = workspace(t); liveSession(other, { socketPath: socketPathIn(other), lowerCaseDigest: false });
+  assert.deepEqual(session.sessionKeyDiagnostic(rows[0], { homeDir: dir, env: {} }), { token: TOKEN, reason: 'ok' });
+
+  const other = workspace(t); liveSession(other, { socketPath: socketPathIn(other), lowerCaseDigest: false, keyField: 'procStart' });
   const mixed = session.liveSessions({ homeDir: other, env: {} });
-  assert.equal(session.sessionKey(mixed[0], { homeDir: other, env: {} }), TOKEN, 'a key named by the path as written is found as well');
+  assert.equal(session.sessionKey(mixed[0], { homeDir: other, env: {} }), TOKEN, 'a key named by the path as written and using procStart is found as well');
+});
+
+test('sessionKeyDiagnostic is strictly fail-closed: missing record identity, undefined === undefined, mismatches, and zero secret leaks', (t) => {
+  const dir = workspace(t), socketPath = socketPathIn(dir);
+  const { sessions } = liveSession(dir, { socketPath });
+  const record = JSON.parse(fs.readFileSync(path.join(sessions, process.pid + '.json'), 'utf8'));
+
+  // Missing record identity (must NEVER match undefined === undefined even if key also omits procStartFt/pidDomain).
+  const keyFile = fs.readdirSync(sessions).find((n) => n.endsWith('.key'));
+  fs.writeFileSync(path.join(sessions, keyFile), JSON.stringify({ peerToken: TOKEN }));
+  assert.deepEqual(session.sessionKeyDiagnostic({ ...record, procStart: undefined }, { homeDir: dir, env: {} }), { token: null, reason: 'missing_record_identity' });
+  assert.deepEqual(session.sessionKeyDiagnostic({ ...record, pidDomain: '' }, { homeDir: dir, env: {} }), { token: null, reason: 'missing_record_identity' });
+  assert.deepEqual(session.sessionKeyDiagnostic(record, { homeDir: dir, env: {} }), { token: null, reason: 'proc_start_mismatch' });
+
+  // pidDomain mismatch
+  fs.writeFileSync(path.join(sessions, keyFile), JSON.stringify({ peerToken: TOKEN, procStartFt: record.procStart, pidDomain: 'other:domain' }));
+  assert.deepEqual(session.sessionKeyDiagnostic(record, { homeDir: dir, env: {} }), { token: null, reason: 'pid_domain_mismatch' });
+
+  // invalid key JSON
+  fs.writeFileSync(path.join(sessions, keyFile), '{not-json');
+  assert.deepEqual(session.sessionKeyDiagnostic(record, { homeDir: dir, env: {} }), { token: null, reason: 'invalid_key_json' });
+
+  // no key files
+  fs.rmSync(path.join(sessions, keyFile));
+  const diag = session.sessionKeyDiagnostic(record, { homeDir: dir, env: {} });
+  assert.deepEqual(diag, { token: null, reason: 'no_key_files' });
+  assert.equal(JSON.stringify(diag).includes(TOKEN), false, 'diagnostic never leaks peerToken');
 });
 
 test('records that are not a live desktop session are ignored: another entrypoint, a dead process, a key for another process start', (t) => {
@@ -63,7 +94,7 @@ test('records that are not a live desktop session are ignored: another entrypoin
   assert.equal(session.sessionKey(session.liveSessions({ homeDir: dir, env: {} })[0], { homeDir: dir, env: {} }), null, 'the key names another process start');
 });
 
-test('deliverToSession writes the auth line and one user frame to the socket in the record, and refuses without sending when the key is missing', async (t) => {
+test('deliverToSession writes auth + user frame, preserves diagnostic reasons & err.code, distinguishes pre/post-connect timeout, and handles half-open Unix sockets', async (t) => {
   const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
   const claude = await claudeSocket(t, socketPath);
   const record = session.liveSessions({ homeDir: dir, env: {} })[0];
@@ -71,8 +102,96 @@ test('deliverToSession writes the auth line and one user frame to the socket in 
   assert.equal(done.submitted, true);
   const frame = await claude.next;
   assert.equal(frame.type, 'user'); assert.equal(frame.session_id, SESSION); assert.equal(frame.message.role, 'user'); assert.equal(frame.message.content, 'hello Atlas'); assert.equal(frame.priority, 'now');
-  await assert.rejects(session.deliverToSession({ ...record, procStart: '2' }, 'x', { homeDir: dir, env: {} }), (error) => error.notSubmitted === true);
-  await assert.rejects(session.deliverToSession({ ...record, messagingSocketPath: socketPathIn(dir) }, 'x', { homeDir: dir, env: {} }), (error) => error.notSubmitted === true, 'no socket: nothing was submitted');
+
+  // Key mismatch includes fixed non-secret diagnostic reason and never leaks peerToken.
+  await assert.rejects(
+    session.deliverToSession({ ...record, procStart: '2' }, 'x', { homeDir: dir, env: {} }),
+    (error) => error.notSubmitted === true && /proc_start_mismatch/.test(error.message) && !error.message.includes(TOKEN),
+  );
+
+  // Missing socket preserves error code (ENOENT/ECONNREFUSED) and sets notSubmitted: true.
+  await assert.rejects(
+    session.deliverToSession({ ...record, messagingSocketPath: socketPathIn(dir) }, 'x', { homeDir: dir, env: {} }),
+    (error) => error.notSubmitted === true && Boolean(error.code) && error.message.includes(error.code),
+  );
+
+  // Pre-connect error preserves EACCES/EPERM/ECONNREFUSED with notSubmitted: true.
+  await assert.rejects(
+    session.deliverToSession(record, 'x', { homeDir: dir, env: {} }, {
+      connect: () => {
+        const s = new EventEmitter();
+        s.setTimeout = () => {};
+        s.destroy = () => {};
+        process.nextTick(() => s.emit('error', Object.assign(new Error('denied'), { code: 'EACCES' })));
+        return s;
+      },
+    }),
+    (error) => error.notSubmitted === true && error.code === 'EACCES' && error.message.includes('EACCES'),
+  );
+
+  // Post-connect EPIPE sets notSubmitted: false and preserves EPIPE.
+  await assert.rejects(
+    session.deliverToSession(record, 'x', { homeDir: dir, env: {} }, {
+      connect: () => {
+        const s = new EventEmitter();
+        s.setTimeout = () => {};
+        s.destroy = () => {};
+        s.end = () => { process.nextTick(() => s.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }))); };
+        process.nextTick(() => s.emit('connect'));
+        return s;
+      },
+    }),
+    (error) => error.notSubmitted === false && error.code === 'EPIPE' && error.message.includes('EPIPE'),
+  );
+
+  // Pre-connect timeout -> notSubmitted: true, code: ETIMEDOUT.
+  await assert.rejects(
+    session.deliverToSession(record, 'x', { homeDir: dir, env: {} }, {
+      timeoutMs: 25,
+      connect: () => {
+        const s = new EventEmitter();
+        s.destroy = () => {};
+        s.setTimeout = (_ms, fn) => { setTimeout(fn, 10); };
+        return s;
+      },
+    }),
+    (error) => error.notSubmitted === true && error.code === 'ETIMEDOUT',
+  );
+
+  // Post-connect timeout -> notSubmitted: false, code: ETIMEDOUT.
+  await assert.rejects(
+    session.deliverToSession(record, 'x', { homeDir: dir, env: {} }, {
+      timeoutMs: 25,
+      connect: () => {
+        const s = new EventEmitter();
+        s.destroy = () => {};
+        s.end = () => {};
+        s.setTimeout = (_ms, fn) => { setTimeout(fn, 15); };
+        process.nextTick(() => s.emit('connect'));
+        return s;
+      },
+    }),
+    (error) => error.notSubmitted === false && error.code === 'ETIMEDOUT',
+  );
+
+  // macOS half-open Unix socket: server reads to EOF and never sends FIN back; resolves cleanly after halfOpenGraceMs.
+  let destroyed = false;
+  const startMs = Date.now();
+  const halfOpen = await session.deliverToSession(record, 'half-open-msg', { homeDir: dir, env: {} }, {
+    timeoutMs: 5000,
+    halfOpenGraceMs: 40,
+    connect: () => {
+      const s = new EventEmitter();
+      s.setTimeout = () => {};
+      s.destroy = () => { destroyed = true; };
+      s.end = () => { process.nextTick(() => s.emit('finish')); };
+      process.nextTick(() => s.emit('connect'));
+      return s;
+    },
+  });
+  assert.equal(halfOpen.submitted, true);
+  assert.equal(destroyed, true);
+  assert.ok(Date.now() - startMs < 1500, 'half-open socket must resolve after brief grace window, not wait 5s timeout');
 });
 
 test('the Node-only wake: the agent Central names for a live session is listed, and wake delivers to that session without any older desktop hooks', async (t) => {
@@ -81,7 +200,7 @@ test('the Node-only wake: the agent Central names for a live session is listed, 
   const state = answers(dir, { [SESSION]: AGENT });
   const rows = wakeModule.listAgents({ homeDir: dir, env: {}, stateRoot: state });
   assert.deepEqual(rows, [{ agentId: AGENT, sessionId: SESSION, displayName: 'Atlas' }]);
-  assert.equal((await wakeModule.wake({ packet: { agentId: AGENT, message: 'a real mail' }, hooksDir: path.join(dir, 'no-hooks') }).catch((error) => error)).notSubmitted, true, 'without the state the bundled link cannot know the agent');
+  assert.equal((await wakeModule.wake({ packet: { agentId: AGENT, message: 'a real mail' }, hooksDir: path.join(dir, 'no-hooks'), homeDir: dir, env: {} }).catch((error) => error)).notSubmitted, true, 'without the state the bundled link cannot know the agent');
   process.env.NLC_NODE_STATE_ROOT = state; t.after(() => { delete process.env.NLC_NODE_STATE_ROOT; });
   const savedHome = process.env.HOME, savedProfile = process.env.USERPROFILE; process.env.HOME = dir; process.env.USERPROFILE = dir; t.after(() => { process.env.HOME = savedHome; if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile; });
   const done = await wakeModule.wake({ packet: { agentId: AGENT, message: 'a real mail' }, hooksDir: path.join(dir, 'no-hooks') });
@@ -91,30 +210,106 @@ test('the Node-only wake: the agent Central names for a live session is listed, 
 
 test('two live sessions for one agent are ambiguous: the agent is not offered and nothing is sent', (t) => {
   const dir = workspace(t), A = socketPathIn(dir); liveSession(dir, { socketPath: A });
-  const second = path.join(dir, '.claude', 'sessions'), id2 = '44444444-4444-4444-8444-444444444444';
-  fs.writeFileSync(path.join(second, process.ppid + '.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(second, process.pid + '.json'), 'utf8')), pid: process.ppid, sessionId: id2 }));
-  const state = answers(dir, { [SESSION]: AGENT, [id2]: AGENT });
+  const second = path.join(dir, '.claude', 'sessions');
+  fs.writeFileSync(path.join(second, process.ppid + '.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(second, process.pid + '.json'), 'utf8')), pid: process.ppid, sessionId: SESSION2 }));
+  const state = answers(dir, { [SESSION]: AGENT, [SESSION2]: AGENT });
   assert.deepEqual(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state }), []);
 });
 
-test('the answers about which agent a session is come from Central in the background and are remembered, without blocking the listing', async (t) => {
-  const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
-  const state = path.join(dir, 'state'); let asked = 0;
-  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 1e12, ask: async (id) => { asked++; return id === SESSION ? AGENT : null; } }), true);
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(asked, 1); assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
-  assert.deepEqual(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state }).map((row) => row.agentId), [AGENT]);
-  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 1e12 + 20000, ask: async () => { asked++; return null; } }), false, 'a session already answered is not asked again');
+test('applyBindingUpdates handles single pushes, rebind superseding without false ambiguity, unbind, roster fallback filtering, and 0 writes when unchanged', (t) => {
+  const dir = workspace(t), socketPath = socketPathIn(dir);
+  liveSession(dir, { socketPath, sessionId: SESSION });
+  const state = path.join(dir, 'state');
+
+  // Seed initial binding S1 -> AGENT.
+  const first = session.applyBindingUpdates(state, { sessionId: SESSION, agentId: AGENT, agentName: 'Atlas', at: '2026-12-24T00:00:00.000Z' }, { homeDir: dir, env: {} });
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.updatedAgentIds, [AGENT]);
+  assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
+
+  // Applying the exact same binding again does 0 disk writes!
+  const answerPath = path.join(state, 'doorbell', 'claude-session-agents.json');
+  const oldDate = new Date('2026-12-20T00:00:00.000Z');
+  fs.utimesSync(answerPath, oldDate, oldDate);
+  const noop = session.applyBindingUpdates(state, { sessionId: SESSION, agentId: AGENT }, { homeDir: dir, env: {} });
+  assert.equal(noop.changed, false);
+  assert.equal(fs.statSync(answerPath).mtimeMs, oldDate.getTime(), '0 disk writes when unchanged');
+
+  // Self-UUIDs and invalid UUIDs are ignored.
+  const ignored = session.applyBindingUpdates(state, [{ sessionId: SESSION2, agentId: SESSION2 }, { sessionId: 'bad', agentId: AGENT }], { homeDir: dir, env: {} });
+  assert.equal(ignored.changed, false);
+
+  // Rebind AGENT from SESSION -> SESSION2 supersedes stale SESSION entry so 2-session ambiguity does not occur!
+  const second = path.join(dir, '.claude', 'sessions');
+  fs.writeFileSync(path.join(second, process.ppid + '.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(second, process.pid + '.json'), 'utf8')), pid: process.ppid, sessionId: SESSION2 }));
+  const rebind = session.applyBindingUpdates(state, { sessionId: SESSION2, agentId: AGENT }, { homeDir: dir, env: {} });
+  assert.equal(rebind.changed, true);
+  assert.equal(session.readAnswers(state)[SESSION], undefined, 'prior stale session superseded on single-session rebind');
+  assert.equal(session.readAnswers(state)[SESSION2].agentId, AGENT);
+  assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state }).length, 1);
+  assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state })[0].sessionId, SESSION2);
+
+  // Explicit unbind deletes entry cleanly.
+  const unbind = session.applyBindingUpdates(state, { sessionId: SESSION2, agentId: null, action: 'unbind' }, { homeDir: dir, env: {} });
+  assert.equal(unbind.changed, true);
+  assert.equal(session.readAnswers(state)[SESSION2], undefined);
+
+  // Roster fallback skips non-claude runtimes and intersects localHandles with liveSessions (ignoring dead handles).
+  const DEAD_HANDLE = '99999999-9999-4999-8999-999999999999';
+  const CODEX_AGENT = '22222222-2222-4222-8222-222222222222';
+  const fromRoster = session.applyBindingUpdates(state, {
+    recipients: [
+      { id: CODEX_AGENT, runtime: 'codex', localHandles: [SESSION] },
+      { id: AGENT, runtime: 'claude', localHandles: [DEAD_HANDLE, SESSION] },
+    ],
+  }, { homeDir: dir, env: {} });
+  assert.equal(fromRoster.changed, true);
+  assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
+  assert.equal(session.readAnswers(state)[DEAD_HANDLE], undefined, 'dead historical handles must never be written');
 });
 
-test('Central is asked with the installation credential Claude\'s config folder holds, naming the session, and its agent id is taken from the answer', async (t) => {
-  const dir = workspace(t), credentials = path.join(dir, '.claude', 'nlc-central-v2', 'credentials'); fs.mkdirSync(credentials, { recursive: true });
-  fs.writeFileSync(path.join(credentials, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.example/runtime/hook', runtimeInstallationToken: 'tok', localPrincipalDigest: 'dig' }));
-  let seen;
-  const fetchImpl = async (url, init) => { seen = { url, init }; return { text: async () => JSON.stringify({ ok: true, agentId: AGENT }) }; };
-  assert.equal(await session.askCentral(SESSION, { homeDir: dir, env: {} }, fetchImpl), AGENT);
-  assert.equal(seen.url, 'https://central.example/runtime/mcp'); assert.equal(JSON.parse(Buffer.from(seen.init.headers['x-nlc-host'], 'base64url').toString()).NLC_AGENT_ID, SESSION);
-  assert.equal(await session.askCentral(SESSION, { homeDir: workspace(t), env: {} }, fetchImpl), null, 'no credential: no answer');
+test('fetchSessionBindings calls GET /runtime/agentmail/session-bindings once and falls back to POST /runtime/agentmail/roster on 404 (0 /runtime/mcp calls)', async (t) => {
+  const dir = workspace(t);
+  const creds = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(creds, { recursive: true });
+  fs.writeFileSync(path.join(creds, 'nlc-central-installation.json'), JSON.stringify({
+    runtimeExchangeUrl: 'https://central.example/runtime/event',
+    installationToken: 'tok',
+    localPrincipalDigest: 'a'.repeat(64),
+  }));
+
+  const seen = [];
+  const fetchBindingsOk = async (url, init) => {
+    seen.push({ url, method: init.method, headers: init.headers });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, at: '2026-12-24T00:00:00.000Z', bindings: [{ sessionId: SESSION, agentId: AGENT, agentName: 'Atlas' }] }),
+    };
+  };
+  const res = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, fetchBindingsOk);
+  assert.deepEqual(res, { bindings: [{ sessionId: SESSION, agentId: AGENT, agentName: 'Atlas' }] });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].method, 'GET');
+  assert.equal(seen[0].url, 'https://central.example/runtime/agentmail/session-bindings?sessionIds=' + SESSION);
+  assert.equal(seen[0].headers['x-nlc-agentmail-receiver'], 'node');
+  assert.equal(seen[0].headers.authorization, 'Bearer tok');
+  assert.equal(seen[0].headers['x-nlc-installation-principal-digest'], 'a'.repeat(64));
+
+  // 404 fallback -> ONE POST /runtime/agentmail/roster
+  const fallbackSeen = [];
+  const fetch404 = async (url, init) => {
+    fallbackSeen.push({ url, method: init.method });
+    if (url.includes('/session-bindings')) return { ok: false, status: 404, text: async () => '{}' };
+    return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [{ id: AGENT, localHandles: [SESSION] }] }) };
+  };
+  const fb = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, fetch404);
+  assert.deepEqual(fb, { recipients: [{ id: AGENT, localHandles: [SESSION] }] });
+  assert.deepEqual(fallbackSeen.map((x) => x.method + ' ' + new URL(x.url).pathname), [
+    'GET /runtime/agentmail/session-bindings',
+    'POST /runtime/agentmail/roster',
+  ]);
+  assert.equal(await session.fetchSessionBindings([SESSION], { homeDir: workspace(t), env: {} }, fetchBindingsOk), null, 'no credential: no call');
 });
 
 test('the plug offers the agent with a runner even when no Node program is on the PATH: the shipped node, else the host itself', (t) => {
@@ -157,51 +352,35 @@ test('the agent is offered with its conversation record, so mail the agent reads
   assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state })[0].receiptFile, path.join(elsewhere, SESSION + '.jsonl'), 'found by its session id when the folder name differs');
 });
 
-test('a raw self-UUID cached before continue_agent is never permanent: refreshAnswers re-queries Central and upgrades to the permanent agent id', async (t) => {
+test('refreshAnswers is strictly pure-local: syncs agent-records.json, prunes >24h dead sessions, and does 0 writes when unchanged', (t) => {
   const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
+  const DEAD = '99999999-9999-4999-8999-999999999999';
   const state = path.join(dir, 'state');
-  let clock = 2e12;
-  let asked = 0;
-  // First poll before continue_agent: Central returns the session's own raw UUID.
-  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => clock, ask: async () => { asked++; return SESSION; } }), true);
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(asked, 1);
-  assert.equal(session.readAnswers(state)[SESSION].agentId, SESSION);
-  // Immediately after (within 15s TTL), do not spam Central.
-  clock += 11000;
-  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => clock, ask: async () => { asked++; return AGENT; } }), false);
-  // Once past the self-UUID TTL, refreshAnswers re-queries Central and picks up the continue_agent binding.
-  clock += 10000;
-  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => clock, ask: async () => { asked++; return AGENT; } }), true);
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  assert.equal(asked, 2);
-  assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
-  assert.deepEqual(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state }).map((row) => row.agentId), [AGENT]);
-});
-
-test('agent-records.json linkedSessionId immediately overrides a stale self-UUID cache without waiting for Central', (t) => {
-  const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
-  const state = answers(dir, { [SESSION]: SESSION });
+  session.writeAnswers(state, { [SESSION]: { agentId: SESSION, at: 1_000_000 }, [DEAD]: { agentId: AGENT, at: 1_000_000 } });
   const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
   fs.mkdirSync(credsDir, { recursive: true });
   fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
     version: 1,
     agents: {
-      [AGENT]: { id: AGENT, name: 'Overseer', runtime: 'claude', linkedSessionId: SESSION, updatedAt: new Date().toISOString() },
+      [AGENT]: { id: AGENT, name: 'Overseer', runtime: 'claude', linkedSessionId: SESSION, updatedAt: new Date(2_000_000).toISOString() },
     },
   }));
-  const rows = session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state });
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].agentId, AGENT);
-  assert.equal(rows[0].sessionId, SESSION);
-  // refreshAnswers syncs the local record into claude-session-agents.json without needing Central.
-  let asked = 0;
-  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 3e12, ask: async () => { asked++; return null; } }), false);
-  assert.equal(asked, 0);
+  // Sync local record (within 24h, dead session kept)
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 2_000_000 }), true);
   assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
+  assert.ok(session.readAnswers(state)[DEAD], 'dead session within 24h retained');
+  // Unchanged call does 0 disk writes
+  const answerPath = path.join(state, 'doorbell', 'claude-session-agents.json');
+  const fixed = new Date('2026-12-20T00:00:00.000Z');
+  fs.utimesSync(answerPath, fixed, fixed);
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 2_500_000 }), false);
+  assert.equal(fs.statSync(answerPath).mtimeMs, fixed.getTime(), '0 disk writes when unchanged');
+  // After >24h, dead session is pruned
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 1_000_000 + 25 * 3600 * 1000 }), true);
+  assert.equal(session.readAnswers(state)[DEAD], undefined, 'dead session >24h pruned');
 });
 
-test('wakeAgent awaits fresh Central resolution on a stale self-UUID cache and delivers to the live session on the first attempt', async (t) => {
+test('wakeAgent performs at most 1 read-only session-bindings lookup on a stale self-UUID cache and delivers to the live session on the first attempt', async (t) => {
   const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
   const claude = await claudeSocket(t, socketPath);
   const state = answers(dir, { [SESSION]: SESSION });
@@ -210,14 +389,14 @@ test('wakeAgent awaits fresh Central resolution on a stale self-UUID cache and d
       [AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },
     },
   }));
-  let asked = 0;
+  let fetched = 0;
   const done = await session.wakeAgent(
     { agentId: AGENT, message: 'wake after continue_agent' },
     { homeDir: dir, env: {}, stateRoot: state },
-    { ask: async (sid) => { asked++; await new Promise((r) => setTimeout(r, 25)); return sid === SESSION ? AGENT : null; } },
+    { fetchBindings: async (ids) => { fetched++; assert.deepEqual(ids, [SESSION]); await new Promise((r) => setTimeout(r, 20)); return { bindings: [{ sessionId: SESSION, agentId: AGENT, agentName: 'Atlas' }] }; } },
   );
   assert.equal(done.submitted, true);
-  assert.equal(asked, 1);
+  assert.equal(fetched, 1);
   assert.equal((await claude.next).message.content, 'wake after continue_agent');
   assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT, 'answer cache healed');
   const doorbell = JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8'));
