@@ -69,3 +69,86 @@ test('with the old lane still on globally but off for Claude, every Claude agent
   write({ NLC_AGENTMAIL_PHASE1_ENABLED: '1', NLC_AGENTMAIL_PHASE1_CLAUDE_ENABLED: '0' }); assert.deepEqual(ids(), [A, B].sort(), 'off for Claude: every Claude agent');
   write({ NLC_AGENTMAIL_PHASE1_ENABLED: '1', NLC_AGENTMAIL_PHASE1_CLAUDE_ENABLED: '1' }); assert.deepEqual(ids(), [], 'explicitly on for Claude');
 });
+
+test('wake recovers on the same attempt when legacy binding points to a dead session: awaits live resolution, heals caches, and delivers', async t => {
+  const net = require('node:net'), crypto = require('node:crypto');
+  const dir = home(t), hooks = path.join(dir, 'hooks'), state = path.join(dir, 'state');
+  fs.mkdirSync(hooks, { recursive: true });
+  fs.mkdirSync(state, { recursive: true });
+  const DEAD = '81d6f0b2-c3b2-4147-b0e7-c1a947c9f54e';
+  const LIVE = '56cb5276-3dbe-44eb-8d48-19f19a8a4ebf';
+  const AGENT = '18c85f3a-17d9-473f-a61f-ad3cfdb65aaf';
+  const HOST = 'local_985f2b6b-a08b-4b3a-b117-03e73845f83a';
+  const TOKEN = 'peer-token-0123456789abcdef';
+  const socketPath = process.platform === 'win32'
+    ? '\\\\.\\pipe\\LOCAL\\cc-msg-' + crypto.randomBytes(8).toString('hex')
+    : path.join(dir, 'cc-msg-' + crypto.randomBytes(4).toString('hex') + '.sock');
+
+  // Legacy binding points to DEAD session, doorbell.json points to DEAD session, claude-session-agents.json has sticky self-UUID.
+  const bindDir = path.join(dir, '.codex', 'gateway-runtime', 'claude-agent-bindings');
+  fs.mkdirSync(bindDir, { recursive: true });
+  fs.writeFileSync(path.join(bindDir, AGENT + '.json'), JSON.stringify({ provider: 'claude-desktop', agentId: AGENT, sessionId: DEAD, name: 'Overseer', enabled: true }));
+  fs.writeFileSync(path.join(dir, '.codex', 'gateway-runtime', 'claude-agent-links.json'), JSON.stringify({ [AGENT]: { sessionId: DEAD, at: 1 } }));
+  fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({ agents: { [AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: DEAD, registeredAt: '2026-12-15T00:00:00.000Z' } } }));
+  const doorbellDir = path.join(state, 'doorbell');
+  fs.mkdirSync(doorbellDir, { recursive: true });
+  fs.writeFileSync(path.join(doorbellDir, 'claude-session-agents.json'), JSON.stringify({ [LIVE]: { agentId: LIVE, at: Date.now() } }));
+
+  // Live Claude Desktop session file & key for LIVE.
+  const sessionsDir = path.join(dir, '.claude', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const procStart = '134424937293696417', pidDomain = (process.platform === 'win32' ? 'win32' : process.platform) + ':desktop-test';
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
+    pid: process.pid, sessionId: LIVE, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',
+    peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: HOST, pidDomain,
+    messagingSocketPath: socketPath, name: 'Claude Overseer NLC UI', status: 'idle',
+  }));
+  const digest = crypto.createHash('sha256').update(socketPath.toLowerCase()).digest('hex');
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.' + digest + '.key'), JSON.stringify({ peerToken: TOKEN, procStartFt: procStart, pidDomain }));
+
+  // agent-records.json has continue_agent's linkedSessionId -> LIVE.
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: { [AGENT]: { id: AGENT, name: 'Claude Overseer - NLC UI', runtime: 'claude', linkedSessionId: LIVE, updatedAt: new Date().toISOString() } },
+  }));
+
+  // Legacy hook returns DEAD binding synchronously; legacy adapter refuses DEAD with notSubmitted=true, accepts LIVE.
+  const attempts = path.join(dir, 'attempts.json');
+  fs.writeFileSync(path.join(hooks, 'claude-agent-link.cjs'),
+    'module.exports={resolve:id=>({agentId:id,sessionId:' + JSON.stringify(DEAD) + ',enabled:true})};');
+  fs.writeFileSync(path.join(hooks, 'claude-desktop-agentmail.cjs'),
+    'const fs=require("node:fs");module.exports={deliver:async(b,m)=>{const prev=fs.existsSync(' + JSON.stringify(attempts) + ')?JSON.parse(fs.readFileSync(' + JSON.stringify(attempts) + ',"utf8")):[];prev.push(b.sessionId);fs.writeFileSync(' + JSON.stringify(attempts) + ',JSON.stringify(prev));if(b.sessionId===' + JSON.stringify(DEAD) + '){const e=new Error("Live Claude process evidence unavailable");e.notSubmitted=true;throw e;}return {submitted:true,sessionId:b.sessionId};}};');
+
+  // Also verify listAgents prefers the live session over the stale legacy binding.
+  const listed = wakeModule.listAgents({ homeDir: dir, env: {}, stateRoot: state });
+  const row = listed.find(r => r.agentId === AGENT);
+  assert.ok(row);
+  assert.equal(row.sessionId, LIVE, 'listAgents prefers live session over stale legacy binding');
+
+  // Wake arrives for AGENT: legacy DEAD fails with notSubmitted=true -> wake awaits live resolution -> heals & delivers to LIVE!
+  const done = await wakeModule.wake({ packet: { agentId: AGENT, message: 'mail 9d9c082c' }, hooksDir: hooks, homeDir: dir, env: {}, stateRoot: state });
+  assert.equal(done.submitted, true);
+  assert.equal(done.sessionId, LIVE);
+  assert.deepEqual(JSON.parse(fs.readFileSync(attempts, 'utf8')), [DEAD, LIVE]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(bindDir, AGENT + '.json'), 'utf8')).sessionId, LIVE, 'legacy binding file healed');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '.codex', 'gateway-runtime', 'claude-agent-links.json'), 'utf8'))[AGENT].sessionId, LIVE, 'legacy link file healed');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8')).agents[AGENT].sessionId, LIVE, 'doorbell.json healed');
+
+  // Safety invariant: if legacy adapter fails with notSubmitted=false (unknown outcome after socket connect), wake must NOT retry or fall back.
+  const hooks2 = path.join(dir, 'hooks-unknown'); fs.mkdirSync(hooks2, { recursive: true });
+  let serverConnections = 0;
+  const server = net.createServer((s) => { serverConnections++; s.end(); });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  fs.writeFileSync(path.join(hooks2, 'claude-agent-link.cjs'),
+    'module.exports={resolve:id=>({agentId:id,sessionId:' + JSON.stringify(DEAD) + ',enabled:true})};');
+  fs.writeFileSync(path.join(hooks2, 'claude-desktop-agentmail.cjs'),
+    'module.exports={deliver:async()=>{const e=new Error("Claude submission outcome unknown");e.notSubmitted=false;throw e;}};');
+  await assert.rejects(
+    wakeModule.wake({ packet: { agentId: AGENT, message: 'must not double-send' }, hooksDir: hooks2, homeDir: dir, env: {}, stateRoot: state }),
+    error => error.notSubmitted === false,
+  );
+  assert.equal(serverConnections, 0, 'unknown submission outcome must never fall through to a second send');
+});

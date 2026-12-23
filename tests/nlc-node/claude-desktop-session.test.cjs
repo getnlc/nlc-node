@@ -156,3 +156,70 @@ test('the agent is offered with its conversation record, so mail the agent reads
   const elsewhere = path.join(dir, '.claude', 'projects', 'some-other-folder'); fs.mkdirSync(elsewhere, { recursive: true }); fs.renameSync(path.join(folder, SESSION + '.jsonl'), path.join(elsewhere, SESSION + '.jsonl'));
   assert.equal(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state })[0].receiptFile, path.join(elsewhere, SESSION + '.jsonl'), 'found by its session id when the folder name differs');
 });
+
+test('a raw self-UUID cached before continue_agent is never permanent: refreshAnswers re-queries Central and upgrades to the permanent agent id', async (t) => {
+  const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
+  const state = path.join(dir, 'state');
+  let clock = 2e12;
+  let asked = 0;
+  // First poll before continue_agent: Central returns the session's own raw UUID.
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => clock, ask: async () => { asked++; return SESSION; } }), true);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(asked, 1);
+  assert.equal(session.readAnswers(state)[SESSION].agentId, SESSION);
+  // Immediately after (within 15s TTL), do not spam Central.
+  clock += 11000;
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => clock, ask: async () => { asked++; return AGENT; } }), false);
+  // Once past the self-UUID TTL, refreshAnswers re-queries Central and picks up the continue_agent binding.
+  clock += 10000;
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => clock, ask: async () => { asked++; return AGENT; } }), true);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(asked, 2);
+  assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
+  assert.deepEqual(session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state }).map((row) => row.agentId), [AGENT]);
+});
+
+test('agent-records.json linkedSessionId immediately overrides a stale self-UUID cache without waiting for Central', (t) => {
+  const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
+  const state = answers(dir, { [SESSION]: SESSION });
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: {
+      [AGENT]: { id: AGENT, name: 'Overseer', runtime: 'claude', linkedSessionId: SESSION, updatedAt: new Date().toISOString() },
+    },
+  }));
+  const rows = session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].agentId, AGENT);
+  assert.equal(rows[0].sessionId, SESSION);
+  // refreshAnswers syncs the local record into claude-session-agents.json without needing Central.
+  let asked = 0;
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 3e12, ask: async () => { asked++; return null; } }), false);
+  assert.equal(asked, 0);
+  assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
+});
+
+test('wakeAgent awaits fresh Central resolution on a stale self-UUID cache and delivers to the live session on the first attempt', async (t) => {
+  const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
+  const claude = await claudeSocket(t, socketPath);
+  const state = answers(dir, { [SESSION]: SESSION });
+  fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({
+    agents: {
+      [AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },
+    },
+  }));
+  let asked = 0;
+  const done = await session.wakeAgent(
+    { agentId: AGENT, message: 'wake after continue_agent' },
+    { homeDir: dir, env: {}, stateRoot: state },
+    { ask: async (sid) => { asked++; await new Promise((r) => setTimeout(r, 25)); return sid === SESSION ? AGENT : null; } },
+  );
+  assert.equal(done.submitted, true);
+  assert.equal(asked, 1);
+  assert.equal((await claude.next).message.content, 'wake after continue_agent');
+  assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT, 'answer cache healed');
+  const doorbell = JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8'));
+  assert.equal(doorbell.agents[AGENT].sessionId, SESSION, 'doorbell.json healed to live session');
+});

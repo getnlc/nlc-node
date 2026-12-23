@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 function bindingsDir({ homeDir = os.homedir(), env = process.env } = {}) {
@@ -26,7 +27,19 @@ function listAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {
   const own = sessionModule();
   if (own) {
     if (stateRoot) own.refreshAnswers({ homeDir, env, stateRoot });
-    for (const row of own.sessionAgents({ homeDir, env, stateRoot })) if (!rows.has(row.agentId)) rows.set(row.agentId, row);
+    for (const row of own.sessionAgents({ homeDir, env, stateRoot })) {
+      const prev = rows.get(row.agentId);
+      if (!prev) {
+        rows.set(row.agentId, row);
+      } else {
+        // A live Claude Desktop session supersedes a stale legacy binding's sessionId and receiptFile.
+        rows.set(row.agentId, {
+          ...prev,
+          ...row,
+          ...(prev.displayName && !row.displayName ? { displayName: prev.displayName } : {}),
+        });
+      }
+    }
   }
   return [...rows.values()];
 }
@@ -52,26 +65,132 @@ function bindingRows({ homeDir = os.homedir(), env = process.env } = {}) {
 
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
 
-async function wake({ packet, hooksDir = hooksDirOf() } = {}) {
-  if (!packet || typeof packet.agentId !== 'string' || typeof packet.message !== 'string' || !packet.message) throw refuse('The wake packet needs the agent id and the message.');
-  let link, adapter;
+function writeJsonAtomic(file, value, pretty = false) {
+  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  fs.writeFileSync(tmp, pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+// Updates legacy claude-agent-bindings/<agentId>.json and claude-agent-links.json when a wake resolves a fresher live session.
+function syncLegacyBinding(agentId, liveRecord, liveTranscript, where = {}) {
+  if (!UUID.test(String(agentId || '')) || !liveRecord || !UUID.test(String(liveRecord.sessionId || ''))) return null;
+  const dir = bindingsDir(where);
+  let updatedBinding = null;
   try {
-    link = require(path.join(hooksDir, 'claude-agent-link.cjs'));
-    adapter = require(path.join(hooksDir, 'claude-desktop-agentmail.cjs'));
+    const file = path.join(dir, agentId + '.json');
+    if (fs.existsSync(file)) {
+      const prev = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (prev && prev.enabled === true && prev.agentId === agentId) {
+        const next = {
+          ...prev,
+          agentId,
+          sessionId: liveRecord.sessionId,
+          ...(liveRecord.hostSessionId ? { hostSessionId: liveRecord.hostSessionId } : {}),
+          ...(liveTranscript ? { transcriptPath: liveTranscript } : {}),
+          ...(liveRecord.cwd ? { cwd: liveRecord.cwd } : {}),
+          ...(Number.isSafeInteger(liveRecord.pid) ? { pid: liveRecord.pid } : {}),
+          name: prev.name || liveRecord.name,
+          lastError: null,
+        };
+        if (prev.sessionId !== next.sessionId || prev.hostSessionId !== next.hostSessionId || prev.transcriptPath !== next.transcriptPath || prev.lastError !== next.lastError) {
+          writeJsonAtomic(file, next, true);
+        }
+        updatedBinding = next;
+      }
+    }
+  } catch { /* best-effort legacy sync */ }
+  try {
+    const runtimeDir = path.dirname(dir);
+    const linkFile = path.join(runtimeDir, 'claude-agent-links.json');
+    if (fs.existsSync(linkFile) || fs.existsSync(dir)) {
+      let links = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(linkFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) links = parsed;
+      } catch { links = {}; }
+      if (!links[agentId] || links[agentId].sessionId !== liveRecord.sessionId) {
+        links[agentId] = { sessionId: liveRecord.sessionId, at: Date.now() };
+        fs.mkdirSync(runtimeDir, { recursive: true });
+        writeJsonAtomic(linkFile, links, false);
+      }
+    }
+  } catch { /* best-effort legacy link sync */ }
+  return updatedBinding;
+}
+
+async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.env, stateRoot, ask, isAlive, connect, askTimeoutMs, resolveTimeoutMs } = {}) {
+  if (!packet || typeof packet.agentId !== 'string' || typeof packet.message !== 'string' || !packet.message) throw refuse('The wake packet needs the agent id and the message.');
+  const effectiveHooksDir = hooksDir !== undefined ? hooksDir : hooksDirOf({ homeDir, env });
+  const where = { homeDir, env, stateRoot: stateRoot !== undefined ? stateRoot : env.NLC_NODE_STATE_ROOT };
+  const sessionOpts = {
+    ...(ask ? { ask } : {}),
+    ...(isAlive ? { isAlive } : {}),
+    ...(connect ? { connect } : {}),
+    ...(askTimeoutMs !== undefined ? { askTimeoutMs } : {}),
+    ...(resolveTimeoutMs !== undefined ? { resolveTimeoutMs } : {}),
+  };
+  let link = null, adapter = null;
+  try {
+    link = require(path.join(effectiveHooksDir, 'claude-agent-link.cjs'));
+    adapter = require(path.join(effectiveHooksDir, 'claude-desktop-agentmail.cjs'));
   } catch { link = null; adapter = null; }
+  let legacyBinding = null;
+  let legacyError = null;
   if (link && adapter) {
-    let binding;
-    try { binding = link.resolve(packet.agentId); } catch { binding = null; }
-    if (binding && binding.enabled === true) {
-      try { return await adapter.deliver(binding, packet.message); }
-      catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+    try { legacyBinding = link.resolve(packet.agentId); } catch { legacyBinding = null; }
+    if (legacyBinding && legacyBinding.enabled === true) {
+      try { return await adapter.deliver(legacyBinding, packet.message); }
+      catch (error) {
+        // Only fall through to awaited re-resolution when NOTHING was submitted (e.g. dead/stale session).
+        if (!error || error.notSubmitted !== true) {
+          if (error && error.notSubmitted === undefined) error.notSubmitted = false;
+          throw error;
+        }
+        legacyError = error;
+      }
     }
   }
-  // No older host adapter here, or it does not know this agent: the bundled link and adapter deliver to the live session itself.
+  // No older host adapter here, or it does not know this agent, OR its cached binding failed before submission (e.g. dead old session):
+  // synchronously/awaitedly resolve the live session via agent-records.json + live sessions + Central, heal caches, and deliver on this attempt.
   const own = sessionModule();
-  if (!own) throw refuse('This computer has no Claude desktop host adapter to wake the agent with.');
-  try { return await own.wakeAgent({ agentId: packet.agentId, message: packet.message }, { homeDir: os.homedir(), env: process.env, stateRoot: process.env.NLC_NODE_STATE_ROOT }); }
-  catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+  if (!own) {
+    if (legacyError) throw legacyError;
+    throw refuse('This computer has no Claude desktop host adapter to wake the agent with.');
+  }
+  const resolved = await own.resolveLiveSession(packet.agentId, where, sessionOpts);
+  if (resolved.ambiguous) throw refuse('More than one live Claude session is linked to this agent; nothing was sent.');
+  if (resolved.record) {
+    const liveRecord = resolved.record;
+    const liveTranscript = (typeof liveRecord.transcriptPath === 'string' && path.isAbsolute(liveRecord.transcriptPath) && liveRecord.transcriptPath.endsWith('.jsonl'))
+      ? liveRecord.transcriptPath
+      : own.transcriptOf(liveRecord, where);
+    const updatedBinding = syncLegacyBinding(packet.agentId, liveRecord, liveTranscript, where);
+    if (where.stateRoot) own.syncDoorbellEntry(where.stateRoot, packet.agentId, liveRecord, where);
+    if (adapter && (!legacyBinding || legacyBinding.sessionId !== liveRecord.sessionId)) {
+      const targetBinding = updatedBinding || {
+        provider: 'claude-desktop',
+        agentId: packet.agentId,
+        sessionId: liveRecord.sessionId,
+        hostSessionId: liveRecord.hostSessionId,
+        ...(liveTranscript ? { transcriptPath: liveTranscript } : {}),
+        ...(liveRecord.cwd ? { cwd: liveRecord.cwd } : {}),
+        pid: liveRecord.pid,
+        name: (legacyBinding && legacyBinding.name) || liveRecord.name || '',
+        enabled: true,
+      };
+      try { return await adapter.deliver(targetBinding, packet.message); }
+      catch (error) {
+        if (!error || error.notSubmitted !== true) {
+          if (error && error.notSubmitted === undefined) error.notSubmitted = false;
+          throw error;
+        }
+      }
+    }
+    try { return await own.deliverToSession(liveRecord, packet.message, where, sessionOpts); }
+    catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+  }
+  if (legacyError) throw legacyError;
+  throw refuse('The agent has no live Claude desktop session.');
 }
 
 async function main() {

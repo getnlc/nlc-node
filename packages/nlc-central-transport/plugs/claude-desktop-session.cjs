@@ -17,6 +17,10 @@ const crypto = require('node:crypto');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ANSWER_FILE = 'claude-session-agents.json';
 const ASK_EVERY_MS = 10000;
+const NEGATIVE_TTL_MS = 15000;
+const SELF_UUID_TTL_MS = 15000;
+const DEFAULT_ASK_TIMEOUT_MS = 5000;
+const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
 
 function configDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
@@ -96,7 +100,66 @@ function credentialFiles({ homeDir = os.homedir(), env = process.env } = {}) {
   return [path.join(configDirOf({ homeDir, env }), 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'),
     path.join(homeDir, '.codex', 'nlc-central-v2', 'credentials', 'nlc-central-installation.json')];
 }
-async function askCentral(sessionId, where = {}, fetchImpl = globalThis.fetch) {
+function agentRecordFiles({ homeDir = os.homedir(), env = process.env } = {}) {
+  return [path.join(configDirOf({ homeDir, env }), 'nlc-central-v2', 'credentials', 'agent-records.json'),
+    path.join(homeDir, '.codex', 'nlc-central-v2', 'credentials', 'agent-records.json')];
+}
+// Fast authoritative local signal written by continue_agent (<claude>/nlc-central-v2/credentials/agent-records.json).
+// Maps live sessionId -> { agentId, updatedAtMs } for unambiguous permanent bindings (agentId !== sessionId).
+function localSessionAgents(where = {}) {
+  const bySession = new Map();
+  for (const file of agentRecordFiles(where)) {
+    const doc = readJson(file);
+    if (!doc || !doc.agents || typeof doc.agents !== 'object' || Array.isArray(doc.agents)) continue;
+    for (const [key, entry] of Object.entries(doc.agents)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.runtime && entry.runtime !== 'claude') continue;
+      const agentId = typeof entry.id === 'string' && UUID.test(entry.id) ? entry.id : (UUID.test(key) ? key : null);
+      const linkedSessionId = typeof entry.linkedSessionId === 'string' && UUID.test(entry.linkedSessionId) ? entry.linkedSessionId : null;
+      if (!agentId || !linkedSessionId || agentId === linkedSessionId) continue;
+      const parsedTs = typeof entry.updatedAt === 'string' ? Date.parse(entry.updatedAt) : (Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0);
+      const updatedAtMs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+      const prev = bySession.get(linkedSessionId);
+      if (!prev) {
+        bySession.set(linkedSessionId, { agentId, updatedAtMs, ambiguous: false });
+      } else if (prev.agentId === agentId) {
+        if (updatedAtMs > prev.updatedAtMs) prev.updatedAtMs = updatedAtMs;
+      } else if (updatedAtMs > prev.updatedAtMs) {
+        bySession.set(linkedSessionId, { agentId, updatedAtMs, ambiguous: false });
+      } else if (updatedAtMs === prev.updatedAtMs) {
+        prev.ambiguous = true;
+      }
+    }
+  }
+  const out = new Map();
+  for (const [sid, info] of bySession) {
+    if (!info.ambiguous) out.set(sid, { agentId: info.agentId, updatedAtMs: info.updatedAtMs });
+  }
+  return out;
+}
+function resolvedAgentForSession(sessionId, answers, localMap) {
+  const cached = answers && answers[sessionId];
+  const cachedId = cached && UUID.test(String(cached.agentId || '')) ? cached.agentId : null;
+  const local = localMap && localMap.get(sessionId);
+  if (local && UUID.test(local.agentId)) {
+    // Local continue_agent record immediately supersedes missing, null, or unbound self-UUID answers,
+    // and also supersedes an older permanent binding if agent-records.json was updated more recently.
+    if (!cachedId || cachedId === sessionId) return local.agentId;
+    if (cachedId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(cached.at) || local.updatedAtMs >= cached.at)) {
+      return local.agentId;
+    }
+  }
+  return cachedId;
+}
+function needsRefreshForSession(sessionId, entry, nowMs) {
+  if (!entry) return true;
+  const age = nowMs - (entry.at || 0);
+  if (entry.agentId === null && age > NEGATIVE_TTL_MS) return true;
+  // Never permanently cache a raw self-UUID (agentId === sessionId): continue_agent can bind the session later.
+  if (entry.agentId === sessionId && age > SELF_UUID_TTL_MS) return true;
+  return false;
+}
+async function askCentral(sessionId, where = {}, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_ASK_TIMEOUT_MS) {
   try {
     let credential = null;
     for (const file of credentialFiles(where)) { credential = readJson(file); if (credential && credential.runtimeExchangeUrl && credential.runtimeInstallationToken) break; credential = null; }
@@ -104,7 +167,7 @@ async function askCentral(sessionId, where = {}, fetchImpl = globalThis.fetch) {
     const url = String(credential.runtimeExchangeUrl).replace(/\/(?:hook|event)$/, '/mcp');
     const host = { NLC_RUNTIME_ID: 'claude', NLC_AGENT_ID: sessionId, NLC_CENTRAL_INSTALLATION_PRINCIPAL_DIGEST: credential.localPrincipalDigest };
     const response = await fetchImpl(url, {
-      method: 'POST', signal: AbortSignal.timeout(6000),
+      method: 'POST', signal: AbortSignal.timeout(timeoutMs),
       headers: { authorization: 'Bearer ' + credential.runtimeInstallationToken, 'content-type': 'application/json', 'x-nlc-host': Buffer.from(JSON.stringify(host)).toString('base64url') },
       body: JSON.stringify({ method: 'tools/call', params: { name: 'central', arguments: { product: 'memory-loom', action: 'memory_open', arguments: { scope: 'agent', limit: 1 } } }, sessionId }),
     });
@@ -119,22 +182,49 @@ function readAnswers(stateRoot) { const value = readJson(answersFile(stateRoot))
 function writeAnswers(stateRoot, value) {
   const file = answersFile(stateRoot);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file + '.tmp', JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(file + '.tmp', file);
+  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(tmp, file);
 }
 
 let lastAsk = 0, asking = false;
-// Starts one background question to Central for each live session it has no answer for; the next look at the sessions finds the answer. Never blocks.
+// Starts one background question to Central for each live session it has no permanent answer for; the next look at the sessions finds the answer. Never blocks.
 function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, now = Date.now, ask = askCentral, isAlive = alive } = {}) {
-  if (!stateRoot || asking || now() - lastAsk < ASK_EVERY_MS) return false;
+  if (!stateRoot) return false;
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   const known = readAnswers(stateRoot);
-  const missing = sessions.filter((record) => !known[record.sessionId] || (known[record.sessionId].agentId === null && now() - known[record.sessionId].at > 15000));
+  const localMap = localSessionAgents({ homeDir, env });
+  const nowMs = now();
+  let localChanged = false;
+  for (const record of sessions) {
+    const local = localMap.get(record.sessionId);
+    if (!local) continue;
+    const prev = known[record.sessionId];
+    const prevId = prev && UUID.test(String(prev.agentId || '')) ? prev.agentId : null;
+    if (!prevId || prevId === record.sessionId || (prevId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(prev.at) || local.updatedAtMs >= prev.at))) {
+      known[record.sessionId] = { agentId: local.agentId, at: Math.max(nowMs, local.updatedAtMs || 0) };
+      localChanged = true;
+    }
+  }
+  if (localChanged) {
+    try { writeAnswers(stateRoot, known); } catch { /* best-effort local sync */ }
+  }
+  if (asking || nowMs - lastAsk < ASK_EVERY_MS) return false;
+  const missing = sessions.filter((record) => needsRefreshForSession(record.sessionId, known[record.sessionId], nowMs));
   if (!missing.length) return false;
-  lastAsk = now(); asking = true;
+  lastAsk = nowMs; asking = true;
   (async () => {
     const next = { ...readAnswers(stateRoot) };
-    for (const record of missing) next[record.sessionId] = { agentId: await ask(record.sessionId, { homeDir, env }), at: now() };
+    for (const record of missing) {
+      const answer = await ask(record.sessionId, { homeDir, env });
+      const prev = next[record.sessionId];
+      const valid = typeof answer === 'string' && UUID.test(answer) ? answer : null;
+      if (valid !== null || !prev || prev.agentId === null) {
+        next[record.sessionId] = { agentId: valid, at: now() };
+      } else {
+        next[record.sessionId] = { agentId: prev.agentId, at: now() };
+      }
+    }
     for (const id of Object.keys(next)) if (!sessions.some((record) => record.sessionId === id) && now() - (next[id].at || 0) > 24 * 3600 * 1000) delete next[id];
     writeAnswers(stateRoot, next);
   })().catch(() => { /* asked again later */ }).finally(() => { asking = false; });
@@ -162,9 +252,10 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
+  const localMap = localSessionAgents({ homeDir, env });
   const byAgent = new Map();
   for (const record of sessions) {
-    const agentId = answers[record.sessionId] && answers[record.sessionId].agentId;
+    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap);
     if (!UUID.test(String(agentId || ''))) continue;
     byAgent.set(agentId, [...(byAgent.get(agentId) || []), record]);
   }
@@ -178,14 +269,110 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
   return rows;
 }
 
+// Updates an existing doorbell.json entry in place when a wake resolves a fresher live session for the agent.
+function syncDoorbellEntry(stateRoot, agentId, record, where = {}) {
+  if (!stateRoot || !UUID.test(String(agentId || '')) || !record || !UUID.test(String(record.sessionId || ''))) return false;
+  const file = path.join(stateRoot, 'doorbell.json');
+  const state = readJson(file);
+  if (!state || !state.agents || typeof state.agents !== 'object' || Array.isArray(state.agents)) return false;
+  const entry = state.agents[agentId];
+  if (!entry || typeof entry !== 'object') return false;
+  const transcript = typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl')
+    ? record.transcriptPath
+    : transcriptOf(record, where);
+  const nextReceipt = transcript || entry.receiptFile;
+  if (entry.sessionId === record.sessionId && entry.receiptFile === nextReceipt) return false;
+  state.agents[agentId] = {
+    ...entry,
+    sessionId: record.sessionId,
+    ...(nextReceipt ? { receiptFile: nextReceipt } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Synchronously/awaitedly resolves a target agentId to its single live Claude Desktop session:
+//   1. Fast local lookup: agent-records.json (linkedSessionId) + cached claude-session-agents.json
+//   2. On miss: awaited Central askCentral() for every live session without a permanent binding (including raw self-UUIDs),
+//      bounded by resolveTimeoutMs so short-lived wake scripts finish cleanly before exiting.
+async function resolveLiveSession(agentId, where = {}, options = {}) {
+  const env = where.env || process.env;
+  const homeDir = where.homeDir || os.homedir();
+  const stateRoot = where.stateRoot !== undefined ? where.stateRoot : env.NLC_NODE_STATE_ROOT;
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const ask = typeof options.ask === 'function'
+    ? options.ask
+    : (sid, loc) => askCentral(sid, loc, options.fetchImpl || globalThis.fetch, options.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS);
+  const resolveTimeoutMs = Number.isFinite(options.resolveTimeoutMs) && options.resolveTimeoutMs > 0 ? options.resolveTimeoutMs : DEFAULT_RESOLVE_TIMEOUT_MS;
+  const sessions = liveSessions({ homeDir, env }, options);
+  if (!sessions.length) return { record: null, ambiguous: false, sessions };
+
+  const answers = stateRoot ? readAnswers(stateRoot) : {};
+  const localMap = localSessionAgents({ homeDir, env });
+  const matchAll = (ans) => sessions.filter((record) => resolvedAgentForSession(record.sessionId, ans, localMap) === agentId);
+
+  let matched = matchAll(answers);
+  if (matched.length === 1) {
+    if (stateRoot && (!answers[matched[0].sessionId] || answers[matched[0].sessionId].agentId !== agentId)) {
+      const next = { ...answers, [matched[0].sessionId]: { agentId, at: now() } };
+      try { writeAnswers(stateRoot, next); } catch { /* best-effort */ }
+    }
+    return { record: matched[0], ambiguous: false, sessions };
+  }
+  if (matched.length > 1) return { record: null, ambiguous: true, sessions };
+
+  // Not found locally: ask Central (awaited, bounded) for every live session that is uncached, null, or only bound to its own self-UUID.
+  const candidates = sessions.filter((record) => {
+    const current = resolvedAgentForSession(record.sessionId, answers, localMap);
+    return !current || current === record.sessionId || options.forceAsk === true;
+  });
+  if (!candidates.length) return { record: null, ambiguous: false, sessions };
+
+  const next = { ...answers };
+  let changed = false;
+  let timer = null;
+  const lookupAll = Promise.all(candidates.map(async (record) => {
+    let raw = null;
+    try { raw = await ask(record.sessionId, { homeDir, env }); } catch { raw = null; }
+    const valid = typeof raw === 'string' && UUID.test(raw) ? raw : null;
+    const prev = next[record.sessionId];
+    if (valid !== null || !prev || prev.agentId === null) {
+      next[record.sessionId] = { agentId: valid, at: now() };
+      changed = true;
+    }
+  }));
+  const bounded = new Promise((resolve) => {
+    timer = setTimeout(resolve, resolveTimeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  await Promise.race([lookupAll, bounded]);
+  if (timer) clearTimeout(timer);
+
+  if (stateRoot && changed) {
+    try { writeAnswers(stateRoot, next); } catch { /* best-effort */ }
+  }
+  matched = matchAll(next);
+  if (matched.length === 1) return { record: matched[0], ambiguous: false, sessions };
+  if (matched.length > 1) return { record: null, ambiguous: true, sessions };
+  return { record: null, ambiguous: false, sessions };
+}
+
 // Wakes one agent: the live session it is linked to now gets the message.
 async function wakeAgent({ agentId, message }, where = {}, options = {}) {
-  const stateRoot = where.stateRoot || process.env.NLC_NODE_STATE_ROOT;
-  const answers = stateRoot ? readAnswers(stateRoot) : {};
-  const sessions = liveSessions(where, options).filter((record) => answers[record.sessionId] && answers[record.sessionId].agentId === agentId);
-  if (!sessions.length) throw refuse('The agent has no live Claude desktop session.');
-  if (sessions.length > 1) throw refuse('More than one live Claude session is linked to this agent; nothing was sent.');
-  return deliverToSession(sessions[0], message, where, options);
+  const env = where.env || process.env;
+  const stateRoot = where.stateRoot !== undefined ? where.stateRoot : env.NLC_NODE_STATE_ROOT;
+  const resolved = await resolveLiveSession(agentId, where, options);
+  if (resolved.ambiguous) throw refuse('More than one live Claude session is linked to this agent; nothing was sent.');
+  if (!resolved.record) throw refuse('The agent has no live Claude desktop session.');
+  if (stateRoot) syncDoorbellEntry(stateRoot, agentId, resolved.record, where);
+  return deliverToSession(resolved.record, message, where, options);
 }
 
 // ---- NN2-2026-12-21-01: Bounded telemetry inspection for the Dead-Loop Watchdog ----
@@ -418,12 +605,11 @@ function inspectSessions({
   const sessions = listInspectableSessions({ homeDir, env }, { isAlive });
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
+  const localMap = localSessionAgents({ homeDir, env });
   const results = [];
 
   for (const record of sessions) {
-    const agentId = (answers[record.sessionId] && UUID.test(String(answers[record.sessionId].agentId || '')))
-      ? answers[record.sessionId].agentId
-      : record.sessionId;
+    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap) || record.sessionId;
     const mainTranscript = (typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl'))
       ? record.transcriptPath
       : transcriptOf(record, { homeDir, env });
@@ -539,4 +725,4 @@ function inspectSessions({
 
 function _clearInspectCache() { transcriptCache.clear(); }
 
-module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
+module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, deliverToSession, askCentral, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
