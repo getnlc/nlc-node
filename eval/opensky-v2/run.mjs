@@ -2077,7 +2077,7 @@ async function runSuiteT4({ mode, liveTargetResolved = 'offline', skydiveRepo, s
 async function runSuiteT5({ mode, skydiveRepo, sidecar, caseMap }) {
   const mainJs = readSidecarSource(skydiveRepo, 'main.js');
 
-  // t5-stop-escape-cutoff-100ms
+  // t5-stop-cutoff-100ms
   {
     await sidecar.inst.tools.skydive_draw({ shapes: [{ kind: 'circle', x: 500, y: 500, r: 30, ttlMs: 4000 }] });
     const t0 = performance.now();
@@ -2086,7 +2086,7 @@ async function runSuiteT5({ mode, skydiveRepo, sidecar, caseMap }) {
     const pass = res?.stopped === true && ms < 100;
     recordCase(
       caseMap,
-      't5-stop-escape-cutoff-100ms',
+      't5-stop-cutoff-100ms',
       pass,
       ms,
       pass ? `skydive_stop cutoff completed in ${round2(ms)}ms (<100ms)` : `FAIL: skydive_stop took ${round2(ms)}ms (budget <100ms, stopped=${res?.stopped})`,

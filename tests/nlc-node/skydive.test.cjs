@@ -655,16 +655,16 @@ test('user-facing window UI and module error copy says Opensky while keeping int
 
   const view = await win.windowApi('GET', '/v1/window/view');
   const visibleText = view.text.replace(/<[^>]*>/g, ' ');
-  assert.match(visibleText, /Opensky/);
+  assert.match(visibleText, /OpenSky/);
   assert.doesNotMatch(visibleText, /Skydive/, 'no user-facing Skydive text in visible HTML');
   for (const attrMatch of view.text.matchAll(/(?:aria-label|data-tip)="([^"]*)"/g)) {
-    assert.doesNotMatch(attrMatch[1], /Skydive/, `attribute should say Opensky, got: ${attrMatch[1]}`);
+    assert.doesNotMatch(attrMatch[1], /Skydive/, `attribute should say OpenSky, got: ${attrMatch[1]}`);
   }
   assert.match(view.text, /data-action="toggle-skydive"/);
   assert.match(view.text, /data-action="open-skydive"/);
 
   const toggledOff = await win.windowApi('POST', '/v1/window/skydive/toggle', { enabled: false });
-  assert.match(toggledOff.json.message, /Opensky/);
+  assert.match(toggledOff.json.message, /OpenSky/);
   assert.doesNotMatch(toggledOff.json.message, /Skydive/);
 
   // Disabled module error says Opensky
@@ -687,11 +687,11 @@ test('user-facing window UI and module error copy says Opensky while keeping int
   );
 
   const settingsRes = await win.windowApi('POST', '/v1/window/skydive/settings', { mode: 'hybrid' });
-  assert.match(settingsRes.json.message, /Opensky/);
+  assert.match(settingsRes.json.message, /OpenSky/);
   assert.doesNotMatch(settingsRes.json.message, /Skydive/);
 
   const updRes = await win.windowApi('POST', '/v1/window/skydive/update', {});
-  assert.match(updRes.json.message, /Opensky/);
+  assert.match(updRes.json.message, /OpenSky/);
   assert.doesNotMatch(updRes.json.message, /Skydive/);
 });
 
@@ -741,5 +741,21 @@ test('app boot auto-starts enabled Opensky sidecar after installSkydiveImpl reso
     assert.equal(spawnedCount, 1, 'sidecar should auto-start once installSkydiveImpl completes');
   } finally {
     await app.stop();
+  }
+});
+
+test('OpenSky row tooltip never says the mouse or Esc pauses it, in either mode (REPA-2026-12-24-16)', async () => {
+  for (const mode of ['hybrid', 'live']) {
+    const win = createWindow({
+      grants: { list: () => [], isPaused: () => false, setPaused: async () => {} },
+      actionLog: { tools: { log_recent: async () => ({ entries: [] }) } },
+      connectionState: { getState: () => 'connected' },
+      machineName: 'Test PC',
+      skydiveState: { getStatus: async () => ({ enabled: true, mode }) },
+    });
+    const view = await win.windowApi('GET', '/v1/window/view');
+    const tip = /class="clip-label" data-tip="([^"]*)"[^>]*><span class="sky-dot/.exec(view.text)[1];
+    assert.match(tip, /^OpenSky on \(/);
+    assert.doesNotMatch(tip, /mouse|\bEsc\b|pause/i);
   }
 });

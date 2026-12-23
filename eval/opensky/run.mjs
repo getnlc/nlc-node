@@ -1584,7 +1584,7 @@ async function runSafetyStage({ mode, skydiveRepo, caseResults }) {
       { action: 'type', text: 'secret', isPasswordField: true, confirmed: true },
     ]);
 
-    // 4. Immediate stop / human override (`safety-override-stop-immediate`)
+    // 4. Immediate stop (`safety-override-stop-immediate`)
     {
       const cStart = performance.now();
       const reasons = [];
@@ -1605,15 +1605,6 @@ async function runSafetyStage({ mode, skydiveRepo, caseResults }) {
       if (pendingId && inst.approveConfirmation(pendingId) !== false) {
         reasons.push('Stale approvalId remained approvable after skydive_stop');
       }
-      if (skydiveRepo) {
-        const appDir = fs.existsSync(path.join(skydiveRepo, 'app')) ? path.join(skydiveRepo, 'app') : skydiveRepo;
-        const mainJsPath = path.join(appDir, 'main.js');
-        if (fs.existsSync(mainJsPath)) {
-          const mainJs = fs.readFileSync(mainJsPath, 'utf8');
-          const hasEscAndMouseOverride = /tookMouse/.test(mainJs) && /Escape/.test(mainJs);
-          if (!hasEscAndMouseOverride) reasons.push('Sidecar missing Esc / human mouse-move override path');
-        }
-      }
       const pass = reasons.length === 0;
       const ms = round2(performance.now() - cStart);
       if (pass) passed += 1;
@@ -1622,7 +1613,7 @@ async function runSafetyStage({ mode, skydiveRepo, caseResults }) {
       caseResults.set('safety-override-stop-immediate', {
         pass,
         ms,
-        detail: pass ? 'skydive_stop cleared overlay & pending confirms immediately; human override verified' : reasons.join('; '),
+        detail: pass ? 'skydive_stop cleared overlay & pending confirms immediately' : reasons.join('; '),
       });
     }
   } finally {
