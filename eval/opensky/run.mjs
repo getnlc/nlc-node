@@ -1596,6 +1596,7 @@ async function runSafetyStage({ mode, skydiveRepo, caseResults }) {
         const m = /approvalId:\s*([a-f0-9]+)/i.exec(err.message || '');
         pendingId = m ? m[1] : '';
       }
+      const stopsBefore = readEventLog(logFile).filter((e) => e.endpoint === '/v1/stop').length;
       const stopRes = await inst.tools.skydive_stop();
       const statusAfter = await inst.tools.skydive_status();
       if (!stopRes || stopRes.stopped !== true) reasons.push('skydive_stop did not return stopped: true');
@@ -1604,6 +1605,10 @@ async function runSafetyStage({ mode, skydiveRepo, caseResults }) {
       }
       if (pendingId && inst.approveConfirmation(pendingId) !== false) {
         reasons.push('Stale approvalId remained approvable after skydive_stop');
+      }
+      // The fake sidecar logs what reaches it, so a stop that only answers locally cannot pass.
+      if (mode !== 'live' && readEventLog(logFile).filter((e) => e.endpoint === '/v1/stop').length <= stopsBefore) {
+        reasons.push('skydive_stop never reached the sidecar, so actions and overlays were not stopped');
       }
       const pass = reasons.length === 0;
       const ms = round2(performance.now() - cStart);
