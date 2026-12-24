@@ -21,8 +21,14 @@ function isValidAgentId(value) {
   return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
 }
 const CLAUDE_FAMILY_RUNTIMES = new Set(['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link']);
+const SAFE_CUSTOM_CLAUDE_RUNTIME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const CLAUDE_SEGMENT_RE = /(?:^|[-_])claude(?:$|[-_])/;
 function isClaudeFamilyRuntime(value) {
-  return typeof value === 'string' && CLAUDE_FAMILY_RUNTIMES.has(value.trim().toLowerCase());
+  if (typeof value !== 'string') return false;
+  const norm = value.trim().toLowerCase();
+  if (!norm) return false;
+  if (CLAUDE_FAMILY_RUNTIMES.has(norm)) return true;
+  return SAFE_CUSTOM_CLAUDE_RUNTIME.test(norm) && CLAUDE_SEGMENT_RE.test(norm);
 }
 const ANSWER_FILE = 'claude-session-agents.json';
 const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
@@ -207,7 +213,49 @@ function localSessionAgents(where = {}) {
   }
   return out;
 }
-function resolvedAgentForSession(sessionId, answers, localMap) {
+// Pure-local fallback: reads existing <stateRoot>/doorbell.json entries whose plug is absent or Claude-compatible
+// (e.g. custom wrapper plugs like 'atlas-claude') and maps their sessionId or <UUID>.jsonl receiptFile -> { agentId, updatedAtMs, displayName }.
+// Always lower priority than explicit agent-records.json (continue_agent) and Central claude-session-agents.json.
+function doorbellSessionAgents(stateRoot) {
+  const out = new Map();
+  if (!stateRoot) return out;
+  const doc = readJson(path.join(stateRoot, 'doorbell.json'));
+  if (!doc || !doc.agents || typeof doc.agents !== 'object' || Array.isArray(doc.agents)) return out;
+  const bySession = new Map();
+  for (const [key, entry] of Object.entries(doc.agents)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (!isValidAgentId(key)) continue;
+    if (entry.plug && !isClaudeFamilyRuntime(entry.plug)) continue;
+    let linkedSessionId = typeof entry.sessionId === 'string' && UUID.test(entry.sessionId) && entry.sessionId !== key
+      ? entry.sessionId
+      : null;
+    if (!linkedSessionId && typeof entry.receiptFile === 'string' && entry.receiptFile.endsWith('.jsonl')) {
+      const base = path.basename(entry.receiptFile, '.jsonl');
+      if (UUID.test(base) && base !== key) linkedSessionId = base;
+    }
+    if (!linkedSessionId) continue;
+    const rawTs = entry.updatedAt || entry.registeredAt || 0;
+    const parsedTs = typeof rawTs === 'string' ? Date.parse(rawTs) : (Number.isFinite(rawTs) ? rawTs : 0);
+    const updatedAtMs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
+    const displayName = typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim().slice(0, 200) : null;
+    const prev = bySession.get(linkedSessionId);
+    if (!prev) {
+      bySession.set(linkedSessionId, { agentId: key, updatedAtMs, displayName, ambiguous: false });
+    } else if (prev.agentId === key) {
+      if (updatedAtMs > prev.updatedAtMs) prev.updatedAtMs = updatedAtMs;
+      if (!prev.displayName && displayName) prev.displayName = displayName;
+    } else if (updatedAtMs > prev.updatedAtMs) {
+      bySession.set(linkedSessionId, { agentId: key, updatedAtMs, displayName, ambiguous: false });
+    } else if (updatedAtMs === prev.updatedAtMs) {
+      prev.ambiguous = true;
+    }
+  }
+  for (const [sid, info] of bySession) {
+    if (!info.ambiguous) out.set(sid, { agentId: info.agentId, updatedAtMs: info.updatedAtMs, ...(info.displayName ? { displayName: info.displayName } : {}) });
+  }
+  return out;
+}
+function resolvedAgentForSession(sessionId, answers, localMap, doorbellMap = null) {
   const cached = answers && answers[sessionId];
   const cachedId = cached && isValidAgentId(cached.agentId) ? cached.agentId : null;
   const local = localMap && localMap.get(sessionId);
@@ -219,6 +267,9 @@ function resolvedAgentForSession(sessionId, answers, localMap) {
       return local.agentId;
     }
   }
+  if (cachedId && cachedId !== sessionId) return cachedId;
+  const fromDoorbell = doorbellMap && doorbellMap.get(sessionId);
+  if (fromDoorbell && isValidAgentId(fromDoorbell.agentId)) return fromDoorbell.agentId;
   return cachedId;
 }
 function answersFile(stateRoot) { return path.join(stateRoot, 'doorbell', ANSWER_FILE); }
@@ -238,15 +289,23 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   const known = readAnswers(stateRoot);
   const localMap = localSessionAgents({ homeDir, env });
+  const doorbellMap = doorbellSessionAgents(stateRoot);
   const nowMs = now();
   let changed = false;
   for (const record of sessions) {
     const local = localMap.get(record.sessionId);
-    if (!local) continue;
     const prev = known[record.sessionId];
     const prevId = prev && isValidAgentId(prev.agentId) ? prev.agentId : null;
-    if (!prevId || prevId === record.sessionId || (prevId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(prev.at) || local.updatedAtMs >= prev.at))) {
-      known[record.sessionId] = { agentId: local.agentId, at: Math.max(nowMs, local.updatedAtMs || 0) };
+    if (local) {
+      if (!prevId || prevId === record.sessionId || (prevId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(prev.at) || local.updatedAtMs >= prev.at))) {
+        known[record.sessionId] = { agentId: local.agentId, at: Math.max(nowMs, local.updatedAtMs || 0) };
+        changed = true;
+      }
+      continue;
+    }
+    const dbEntry = doorbellMap.get(record.sessionId);
+    if (dbEntry && (!prevId || prevId === record.sessionId)) {
+      known[record.sessionId] = { agentId: dbEntry.agentId, at: Math.max(nowMs, dbEntry.updatedAtMs || 0) };
       changed = true;
     }
   }
@@ -383,9 +442,10 @@ function unboundSessionIds({ homeDir = os.homedir(), env = process.env, stateRoo
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
   const localMap = localSessionAgents({ homeDir, env });
+  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
   const out = [];
   for (const record of sessions) {
-    const resolved = resolvedAgentForSession(record.sessionId, answers, localMap);
+    const resolved = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap);
     if (!resolved || resolved === record.sessionId) out.push(record.sessionId);
   }
   return out;
@@ -486,9 +546,10 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
   const localMap = localSessionAgents({ homeDir, env });
+  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
   const byAgent = new Map();
   for (const record of sessions) {
-    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap);
+    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap);
     if (!isValidAgentId(agentId)) continue;
     byAgent.set(agentId, [...(byAgent.get(agentId) || []), record]);
   }
@@ -497,7 +558,9 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
     if (records.length !== 1) continue;
     const record = records[0];
     const transcript = typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl') ? record.transcriptPath : transcriptOf(record, { homeDir, env });
-    rows.push({ agentId, sessionId: record.sessionId, ...(Number.isFinite(record.updatedAt) ? { updatedAt: record.updatedAt } : {}), ...(transcript ? { receiptFile: transcript } : {}), ...(typeof record.name === 'string' && record.name.trim() ? { displayName: record.name.trim().slice(0, 200) } : {}) });
+    const fallbackName = doorbellMap && doorbellMap.get(record.sessionId)?.agentId === agentId ? doorbellMap.get(record.sessionId).displayName : null;
+    const displayName = (typeof record.name === 'string' && record.name.trim()) ? record.name.trim().slice(0, 200) : fallbackName;
+    rows.push({ agentId, sessionId: record.sessionId, ...(Number.isFinite(record.updatedAt) ? { updatedAt: record.updatedAt } : {}), ...(transcript ? { receiptFile: transcript } : {}), ...(displayName ? { displayName } : {}) });
   }
   return rows;
 }
@@ -550,7 +613,8 @@ async function resolveLiveSession(agentId, where = {}, options = {}) {
 
   const answers = stateRoot ? readAnswers(stateRoot) : {};
   const localMap = localSessionAgents({ homeDir, env });
-  const matchAll = (ans) => sessions.filter((record) => resolvedAgentForSession(record.sessionId, ans, localMap) === agentId);
+  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
+  const matchAll = (ans) => sessions.filter((record) => resolvedAgentForSession(record.sessionId, ans, localMap, doorbellMap) === agentId);
 
   let matched = matchAll(answers);
   if (matched.length === 1) {
@@ -842,10 +906,11 @@ function inspectSessions({
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
   const localMap = localSessionAgents({ homeDir, env });
+  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
   const results = [];
 
   for (const record of sessions) {
-    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap) || record.sessionId;
+    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap) || record.sessionId;
     const mainTranscript = (typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl'))
       ? record.transcriptPath
       : transcriptOf(record, { homeDir, env });
@@ -962,4 +1027,4 @@ function inspectSessions({
 
 function _clearInspectCache() { transcriptCache.clear(); }
 
-module.exports = { isValidAgentId, transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
+module.exports = { isValidAgentId, isClaudeFamilyRuntime, doorbellSessionAgents, transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
