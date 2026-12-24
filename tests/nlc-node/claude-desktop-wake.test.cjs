@@ -152,3 +152,119 @@ test('wake recovers on the same attempt when legacy binding points to a dead ses
   );
   assert.equal(serverConnections, 0, 'unknown submission outcome must never fall through to a second send');
 });
+
+test('REPA-2026-12-23-44: legacy connection-source_<uuid>.json binding is listed by listAgents, synced by syncLegacyBinding, and mailAuthentication fallback wakes via own.deliverToSession', async t => {
+  const net = require('node:net'), crypto = require('node:crypto');
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const DEAD = '81d6f0b2-c3b2-4147-b0e7-c1a947c9f54e';
+  const LIVE = '56cb5276-3dbe-44eb-8d48-19f19a8a4ebf';
+  const HOST = 'local_985f2b6b-a08b-4b3a-b117-03e73845f83a';
+  const TOKEN = 'peer-token-0123456789abcdef';
+
+  const dir = home(t), hooks = path.join(dir, 'hooks'), state = path.join(dir, 'state');
+  fs.mkdirSync(hooks, { recursive: true });
+  fs.mkdirSync(state, { recursive: true });
+
+  // 1) Legacy claude-agent-bindings/connection-source_<uuid>.json is listed by listAgents()
+  const bindDir = path.join(dir, '.codex', 'gateway-runtime', 'claude-agent-bindings');
+  fs.mkdirSync(bindDir, { recursive: true });
+  fs.writeFileSync(path.join(bindDir, CONN_AGENT + '.json'), JSON.stringify({
+    provider: 'claude-desktop',
+    agentId: CONN_AGENT,
+    sessionId: DEAD,
+    name: 'Connected Desktop',
+    enabled: true,
+  }));
+  // Invalid/path-traversal or non-UUID sessionId bindings must still be ignored.
+  fs.writeFileSync(path.join(bindDir, 'bad-session.json'), JSON.stringify({
+    agentId: 'bad-session',
+    sessionId: 'not-a-uuid',
+    enabled: true,
+  }));
+  const listedBefore = wakeModule.listAgents({ homeDir: dir, env: {}, stateRoot: state });
+  assert.deepEqual(listedBefore, [{ agentId: CONN_AGENT, sessionId: DEAD, displayName: 'Connected Desktop' }]);
+
+  // 2) Live Claude Desktop session + socket + agent-records.json linking CONN_AGENT -> LIVE
+  const socketPath = process.platform === 'win32'
+    ? '\\\\.\\pipe\\LOCAL\\cc-msg-' + crypto.randomBytes(8).toString('hex')
+    : path.join(dir, 'cc-msg-' + crypto.randomBytes(4).toString('hex') + '.sock');
+  const sessionsDir = path.join(dir, '.claude', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const procStart = '134424937293696417', pidDomain = (process.platform === 'win32' ? 'win32' : process.platform) + ':desktop-test';
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
+    pid: process.pid, sessionId: LIVE, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',
+    peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: HOST, pidDomain,
+    messagingSocketPath: socketPath, name: 'Connected Desktop', status: 'idle',
+  }));
+  const digest = crypto.createHash('sha256').update(socketPath.toLowerCase()).digest('hex');
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.' + digest + '.key'), JSON.stringify({ peerToken: TOKEN, procStartFt: procStart, pidDomain }));
+
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: { [CONN_AGENT]: { id: CONN_AGENT, name: 'Connected Desktop', runtime: 'claude', linkedSessionId: LIVE, updatedAt: new Date().toISOString() } },
+  }));
+
+  const received = [];
+  const server = net.createServer((socket) => {
+    let text = '';
+    socket.on('data', (chunk) => { text += chunk; });
+    socket.on('end', () => {
+      const [auth, frame] = text.split('\n');
+      if (JSON.parse(auth).token === TOKEN) received.push(JSON.parse(frame));
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  // 3) Legacy adapter throws mailAuthentication: true (binding_refused, NO notSubmitted field) on connection-source_*
+  //    both on initial legacyBinding (L146) and post-resolution targetBinding (L184) -> falls through to own.deliverToSession!
+  const adapterCalls = path.join(dir, 'adapter-calls.json');
+  fs.writeFileSync(path.join(hooks, 'claude-agent-link.cjs'),
+    'module.exports={resolve:id=>({agentId:id,sessionId:' + JSON.stringify(DEAD) + ',enabled:true})};');
+  fs.writeFileSync(path.join(hooks, 'claude-desktop-agentmail.cjs'),
+    'const fs=require("node:fs");module.exports={deliver:async(b)=>{const prev=fs.existsSync(' + JSON.stringify(adapterCalls) + ')?JSON.parse(fs.readFileSync(' + JSON.stringify(adapterCalls) + ',"utf8")):[];prev.push({agentId:b.agentId,sessionId:b.sessionId});fs.writeFileSync(' + JSON.stringify(adapterCalls) + ',JSON.stringify(prev));throw Object.assign(new Error("binding_refused"),{mailAuthentication:true});}};');
+
+  const done = await wakeModule.wake({ packet: { agentId: CONN_AGENT, message: 'hello connection-source' }, hooksDir: hooks, homeDir: dir, env: {}, stateRoot: state });
+  assert.equal(done.submitted, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].message.content, 'hello connection-source');
+  assert.equal(received[0].priority, 'now');
+  assert.deepEqual(JSON.parse(fs.readFileSync(adapterCalls, 'utf8')), [
+    { agentId: CONN_AGENT, sessionId: DEAD },
+    { agentId: CONN_AGENT, sessionId: LIVE },
+  ]);
+  // Verify syncLegacyBinding healed the legacy connection-source_<uuid>.json and claude-agent-links.json
+  assert.equal(JSON.parse(fs.readFileSync(path.join(bindDir, CONN_AGENT + '.json'), 'utf8')).sessionId, LIVE, 'legacy connection-source_<uuid>.json healed by syncLegacyBinding');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '.codex', 'gateway-runtime', 'claude-agent-links.json'), 'utf8'))[CONN_AGENT].sessionId, LIVE, 'legacy claude-agent-links.json healed');
+
+  // 4) Also verify when legacyBinding ALREADY had LIVE sessionId and adapter throws mailAuthentication: true -> falls through directly to own.deliverToSession
+  const hooksSame = path.join(dir, 'hooks-same'); fs.mkdirSync(hooksSame, { recursive: true });
+  fs.writeFileSync(path.join(hooksSame, 'claude-agent-link.cjs'),
+    'module.exports={resolve:id=>({agentId:id,sessionId:' + JSON.stringify(LIVE) + ',enabled:true})};');
+  fs.writeFileSync(path.join(hooksSame, 'claude-desktop-agentmail.cjs'),
+    'module.exports={deliver:async()=>{throw Object.assign(new Error("binding_refused"),{mailAuthentication:true});}};');
+  const done2 = await wakeModule.wake({ packet: { agentId: CONN_AGENT, message: 'second wake' }, hooksDir: hooksSame, homeDir: dir, env: {}, stateRoot: state });
+  assert.equal(done2.submitted, true);
+  assert.equal(received.length, 2);
+  assert.equal(received[1].message.content, 'second wake');
+
+  // 5) Finding 3: explicit notSubmitted: false MUST NEVER be overridden even if mailAuthentication: true!
+  const hooksUnsafe = path.join(dir, 'hooks-unsafe'); fs.mkdirSync(hooksUnsafe, { recursive: true });
+  fs.writeFileSync(path.join(hooksUnsafe, 'claude-agent-link.cjs'),
+    'module.exports={resolve:id=>({agentId:id,sessionId:' + JSON.stringify(LIVE) + ',enabled:true})};');
+  fs.writeFileSync(path.join(hooksUnsafe, 'claude-desktop-agentmail.cjs'),
+    'module.exports={deliver:async()=>{throw Object.assign(new Error("unknown_after_send"),{notSubmitted:false,mailAuthentication:true});}};');
+  await assert.rejects(
+    wakeModule.wake({ packet: { agentId: CONN_AGENT, message: 'must not double-send' }, hooksDir: hooksUnsafe, homeDir: dir, env: {}, stateRoot: state }),
+    error => error.notSubmitted === false,
+  );
+  assert.equal(received.length, 2, 'explicit notSubmitted:false must not fall through to own.deliverToSession');
+
+  // 6) Finding 6: syncLegacyBinding rejects trailing dots and Windows reserved device names
+  for (const badId of ['trailing.', 'CON', 'nul', 'NUL.txt', 'com1', 'lpt9']) {
+    assert.equal(wakeModule.syncLegacyBinding(badId, { sessionId: LIVE }, null, { homeDir: dir, env: {} }), null);
+  }
+});

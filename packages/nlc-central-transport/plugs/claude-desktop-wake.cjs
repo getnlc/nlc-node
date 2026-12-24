@@ -8,6 +8,14 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+function isValidAgentId(value) {
+  return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
+}
+function isPreSubmissionError(error) {
+  return Boolean(error && (error.notSubmitted === true || (error.notSubmitted !== false && error.mailAuthentication === true)));
+}
 
 function bindingsDir({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_CLAUDE_BINDINGS_DIR || path.join(homeDir, '.codex', 'gateway-runtime', 'claude-agent-bindings');
@@ -49,12 +57,12 @@ function bindingRows({ homeDir = os.homedir(), env = process.env } = {}) {
   try { names = fs.readdirSync(bindingsDir({ homeDir, env })); } catch { return []; }
   const rows = new Map();
   for (const name of names.sort()) {
-    if (!name.endsWith('.json') || !UUID.test(name.slice(0, -5))) continue;
+    if (!name.endsWith('.json') || !isValidAgentId(name.slice(0, -5))) continue;
     let binding;
     try { binding = JSON.parse(fs.readFileSync(path.join(bindingsDir({ homeDir, env }), name), 'utf8')); } catch { continue; }
     // A file is named by a session (its own agent) or by a permanent agent id (it then names the live session now linked to that agent).
     const named = name.slice(0, -5);
-    if (!binding || binding.enabled !== true || !UUID.test(String(binding.sessionId || '')) || !UUID.test(String(binding.agentId || '')) || (binding.sessionId !== named && binding.agentId !== named)) continue;
+    if (!binding || binding.enabled !== true || !UUID.test(String(binding.sessionId || '')) || !isValidAgentId(binding.agentId) || (binding.sessionId !== named && binding.agentId !== named)) continue;
     if (rows.has(binding.agentId)) continue;
     // The agent's own conversation record: the Node signs for a post when its marker is written there.
     const receiptFile = typeof binding.transcriptPath === 'string' && path.isAbsolute(binding.transcriptPath) && binding.transcriptPath.endsWith('.jsonl') ? binding.transcriptPath : null;
@@ -73,7 +81,7 @@ function writeJsonAtomic(file, value, pretty = false) {
 
 // Updates legacy claude-agent-bindings/<agentId>.json and claude-agent-links.json when a wake resolves a fresher live session.
 function syncLegacyBinding(agentId, liveRecord, liveTranscript, where = {}) {
-  if (!UUID.test(String(agentId || '')) || !liveRecord || !UUID.test(String(liveRecord.sessionId || ''))) return null;
+  if (!isValidAgentId(agentId) || !liveRecord || !UUID.test(String(liveRecord.sessionId || ''))) return null;
   const dir = bindingsDir(where);
   let updatedBinding = null;
   try {
@@ -142,11 +150,12 @@ async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.en
     if (legacyBinding && legacyBinding.enabled === true) {
       try { return await adapter.deliver(legacyBinding, packet.message); }
       catch (error) {
-        // Only fall through to awaited re-resolution when NOTHING was submitted (e.g. dead/stale session).
-        if (!error || error.notSubmitted !== true) {
+        // Only fall through to awaited re-resolution when NOTHING was submitted (e.g. dead/stale session or pre-submission auth/binding refusal).
+        if (!isPreSubmissionError(error)) {
           if (error && error.notSubmitted === undefined) error.notSubmitted = false;
           throw error;
         }
+        if (error.notSubmitted !== true) error.notSubmitted = true;
         legacyError = error;
       }
     }
@@ -181,7 +190,7 @@ async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.en
       };
       try { return await adapter.deliver(targetBinding, packet.message); }
       catch (error) {
-        if (!error || error.notSubmitted !== true) {
+        if (!isPreSubmissionError(error)) {
           if (error && error.notSubmitted === undefined) error.notSubmitted = false;
           throw error;
         }
@@ -203,5 +212,5 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
 }
 
-module.exports = { listAgents, wake, main, bindingsDir, hooksDirOf };
+module.exports = { listAgents, wake, main, bindingsDir, hooksDirOf, syncLegacyBinding };
 if (require.main === module) main();

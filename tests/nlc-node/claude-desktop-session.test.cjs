@@ -402,3 +402,113 @@ test('wakeAgent performs at most 1 read-only session-bindings lookup on a stale 
   const doorbell = JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8'));
   assert.equal(doorbell.agents[AGENT].sessionId, SESSION, 'doorbell.json healed to live session');
 });
+
+test('REPA-2026-12-23-44: non-UUID connection-source_<uuid> agentId resolves across agent-records, SSE, session-bindings, roster, doorbell sync, and wakes idle session with priority now', async (t) => {
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const dir = workspace(t);
+  const socketPath = socketPathIn(dir);
+  liveSession(dir, { socketPath, sessionId: SESSION, status: 'idle' });
+  const claude = await claudeSocket(t, socketPath);
+  const state = path.join(dir, 'state');
+
+  // 1) Local agent-records.json resolution + refreshAnswers + sessionAgents
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: {
+      [CONN_AGENT]: { id: CONN_AGENT, name: 'Connected Claude', runtime: 'claude', linkedSessionId: SESSION, updatedAt: new Date(2_000_000).toISOString() },
+    },
+  }));
+  const localMap = session.localSessionAgents({ homeDir: dir, env: {} });
+  assert.equal(localMap.get(SESSION)?.agentId, CONN_AGENT, 'localSessionAgents resolves connection-source_*');
+  assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 2_000_000 }), true);
+  assert.equal(session.readAnswers(state)[SESSION]?.agentId, CONN_AGENT, 'refreshAnswers stores connection-source_*');
+  const listedLocal = session.sessionAgents({ homeDir: dir, env: {}, stateRoot: state });
+  assert.equal(listedLocal.length, 1);
+  assert.equal(listedLocal[0].agentId, CONN_AGENT);
+  assert.equal(listedLocal[0].sessionId, SESSION);
+
+  // Remove agent-records.json and clear cache to verify SSE, /roster, and session-bindings independently.
+  fs.rmSync(path.join(credsDir, 'agent-records.json'));
+  session.writeAnswers(state, {});
+
+  // 2) SSE agent_binding_updated + doorbell.json sync + unbind
+  fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({
+    agents: {
+      [CONN_AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },
+    },
+  }));
+  const sseRes = session.applyBindingUpdates(state, { sessionId: SESSION, agentId: CONN_AGENT, agentName: 'Connected Claude' }, { homeDir: dir, env: {} });
+  assert.equal(sseRes.changed, true);
+  assert.deepEqual(sseRes.updatedAgentIds, [CONN_AGENT]);
+  assert.equal(session.readAnswers(state)[SESSION]?.agentId, CONN_AGENT);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8')).agents[CONN_AGENT].sessionId, SESSION, 'syncDoorbellEntry heals connection-source_* entry');
+
+  const unbindRes = session.applyBindingUpdates(state, { sessionId: SESSION, agentId: null, action: 'unbind' }, { homeDir: dir, env: {} });
+  assert.equal(unbindRes.changed, true);
+  assert.deepEqual(unbindRes.updatedAgentIds, [CONN_AGENT], 'unbind reports connection-source_* in updatedAgentIds');
+  assert.equal(session.readAnswers(state)[SESSION], undefined);
+
+  // 3) /roster fallback
+  const rosterRes = session.applyBindingUpdates(state, {
+    recipients: [{ id: CONN_AGENT, runtime: 'claude', localHandles: [SESSION] }],
+  }, { homeDir: dir, env: {} });
+  assert.equal(rosterRes.changed, true);
+  assert.equal(session.readAnswers(state)[SESSION]?.agentId, CONN_AGENT);
+
+  // 4) GET /runtime/agentmail/session-bindings via wakeAgent on cache miss -> wakes idle socket with priority: 'now'
+  session.writeAnswers(state, {});
+  fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({
+    agents: {
+      [CONN_AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },
+    },
+  }));
+  let fetched = 0;
+  const done = await session.wakeAgent(
+    { agentId: CONN_AGENT, message: 'wake connection-source agent' },
+    { homeDir: dir, env: {}, stateRoot: state },
+    { fetchBindings: async (ids) => { fetched++; assert.deepEqual(ids, [SESSION]); return { bindings: [{ sessionId: SESSION, agentId: CONN_AGENT }] }; } },
+  );
+  assert.equal(done.submitted, true);
+  assert.equal(fetched, 1);
+  const frame = await claude.next;
+  assert.equal(frame.message.content, 'wake connection-source agent');
+  assert.equal(frame.priority, 'now');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8')).agents[CONN_AGENT].sessionId, SESSION);
+});
+
+test('REPA-2026-12-23-44: still rejects non-UUID sessionId and invalid/path-traversal agentIds', (t) => {
+  const dir = workspace(t);
+  const socketPath = socketPathIn(dir);
+  liveSession(dir, { socketPath, sessionId: SESSION });
+  const state = path.join(dir, 'state');
+
+  const badAgents = ['../bad', 'a/b', 'a\\b', 'foo..bar', '', '.hidden', '-dash', 'has space', 'trailing.', 'CON', 'con', 'prn', 'aux', 'nul', 'NUL.txt', 'com1', 'COM9.json', 'lpt1'];
+  const updates = [
+    ...badAgents.map((agentId) => ({ sessionId: SESSION, agentId })),
+    { sessionId: 'not-a-uuid-session', agentId: 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0' },
+  ];
+  const res = session.applyBindingUpdates(state, updates, { homeDir: dir, env: {} });
+  assert.equal(res.changed, false);
+  assert.deepEqual(res.updatedAgentIds, []);
+  assert.deepEqual(session.readAnswers(state), {});
+
+  // Also rejected in localSessionAgents and syncDoorbellEntry
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: {
+      '../bad': { id: '../bad', runtime: 'claude', linkedSessionId: SESSION },
+      'a/b': { id: 'a/b', runtime: 'claude', linkedSessionId: SESSION },
+      'connection-source_42896fdf-48ce-4087-befd-b398a37934d0': { id: 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0', runtime: 'claude', linkedSessionId: 'not-a-uuid' },
+    },
+  }));
+  assert.equal(session.localSessionAgents({ homeDir: dir, env: {} }).size, 0);
+  const record = session.liveSessions({ homeDir: dir, env: {} })[0];
+  for (const bad of badAgents) {
+    assert.equal(session.syncDoorbellEntry(state, bad, record, { homeDir: dir, env: {} }), false);
+  }
+  assert.equal(session.syncDoorbellEntry(state, 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0', { ...record, sessionId: 'not-a-uuid' }, { homeDir: dir, env: {} }), false);
+});

@@ -475,3 +475,407 @@ test('central.cjs cold-start sessionWatchDirs watches session directory with zer
     await mod.stop();
   }
 });
+
+test('REPA-2026-12-23-44: end-to-end SSE agent_binding_updated for connection-source_<uuid> registers on Doorbell, advertises in /catchup capabilities, and wakes idle session', async (t) => {
+  const net = require('node:net');
+  const crypto = require('node:crypto');
+  const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
+  const PLUGS = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transport', 'plugs');
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const HOST = 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7';
+  const TOKEN = 'peer-token-0123456789abcdef';
+
+  const dir = tmpDir(t, 'nlc-conn-e2e-');
+  const stateRoot = path.join(dir, 'state');
+  const socketPath = process.platform === 'win32'
+    ? '\\\\.\\pipe\\LOCAL\\cc-msg-' + crypto.randomBytes(8).toString('hex')
+    : path.join(dir, 'cc-msg-' + crypto.randomBytes(4).toString('hex') + '.sock');
+  const sessionsDir = path.join(dir, '.claude', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const procStart = '134419391583791121';
+  const pidDomain = process.platform + ':conn-e2e';
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
+    pid: process.pid, sessionId: S1, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',
+    peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: HOST, pidDomain,
+    messagingSocketPath: socketPath, name: 'Connected Atlas', status: 'idle',
+  }));
+  const digest = crypto.createHash('sha256').update(socketPath.toLowerCase()).digest('hex');
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.' + digest + '.key'), JSON.stringify({
+    peerToken: TOKEN, procStartFt: procStart, pidDomain,
+  }));
+
+  const received = [];
+  const server = net.createServer((socket) => {
+    let text = '';
+    socket.on('data', (chunk) => { text += chunk; });
+    socket.on('end', () => {
+      const [auth, frame] = text.split('\n');
+      if (JSON.parse(auth).token === TOKEN) received.push(JSON.parse(frame));
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const env = { NLC_WAKE_NODE: process.execPath, HOME: dir, USERPROFILE: dir, NLC_DESKTOP_HOOKS_DIR: path.join(dir, 'no-hooks') };
+  const rawDoorbell = createDoorbell({ stateRoot });
+  const agentSync = createDesktopAgentSync({
+    doorbell: rawDoorbell,
+    homeDir: dir,
+    env,
+    plugsDirs: [PLUGS],
+    stateRoot,
+    windowMs: 0,
+  });
+  const doorbell = agentSync.wrap(rawDoorbell);
+
+  const catchUpCaps = [];
+  let mailOpts = null;
+  const mail = createNodeMail({
+    stateRoot,
+    credential: {
+      runtimeExchangeUrl: 'https://central.fixture/runtime/event',
+      runtimeInstallationToken: 'tok',
+      localPrincipalDigest: 'a'.repeat(64),
+    },
+    doorbell,
+    portBus: { subscribe: () => () => {} },
+    agentSync,
+    plugsDirs: [PLUGS],
+    refreshDebounceMs: 10,
+    install: (opts) => {
+      mailOpts = opts;
+      const provider = createProvider({
+        credential: opts.credential,
+        admit: () => true,
+        receiver: 'node',
+        capabilities: () => opts.directory().map((b) => ({ id: b.agentId, runtime: b.runtime, modes: b.mailCapabilities })),
+        onStreamEvent: opts.onStreamEvent,
+        onSessionBindings: opts.onSessionBindings,
+        onRoster: opts.onRoster,
+        unboundSessionIds: opts.unboundSessionIds,
+        fetchImpl: async (url, init = {}) => {
+          const u = new URL(String(url));
+          if (u.pathname.endsWith('/runtime/agentmail/stream')) {
+            const encoder = new TextEncoder();
+            const frames = [
+              'event: agent_binding_updated\ndata: ' + JSON.stringify({ sessionId: S1, agentId: CONN_AGENT, agentName: 'Connected Atlas' }) + '\n\n',
+              'event: mail\nid: cur-1\ndata: {"cursor":"cur-1","events":[]}\n\n',
+            ];
+            return { ok: true, status: 200, body: { async *[Symbol.asyncIterator]() { for (const f of frames) yield encoder.encode(f); } } };
+          }
+          if (u.pathname.endsWith('/runtime/agentmail/roster')) {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [{ id: CONN_AGENT, localHandles: [S1] }] }) };
+          }
+          if (u.pathname.endsWith('/runtime/agentmail/session-bindings')) {
+            return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, bindings: [{ sessionId: S1, agentId: CONN_AGENT }] }) };
+          }
+          if (u.pathname.endsWith('/runtime/agentmail/catchup')) {
+            catchUpCaps.push(JSON.parse(init.body).capabilities);
+            return { ok: true, status: 200, text: async () => JSON.stringify({ cursor: 'cur-1', events: [], hasMore: false, scanned: 0, mailReconcile: { hasMore: false, cursor: null } }) };
+          }
+          throw new Error('Unexpected fetch: ' + url);
+        },
+      });
+      return {
+        provider,
+        installation: { receiver: { recover: async () => {}, drain: async () => {}, refresh: () => {} } },
+        async stop() {},
+      };
+    },
+  });
+
+  try {
+    for await (const _page of mail.provider.stream({ cursor: 'cur-0' })) { /* consume */ }
+    const entry = rawDoorbell.list().find((e) => e.agentId === CONN_AGENT);
+    assert.ok(entry, 'connection-source_* registered on Doorbell after SSE agent_binding_updated');
+    assert.equal(entry.sessionId, S1);
+
+    await mail.provider.catchUp({ cursor: 'cur-1' });
+    assert.ok(catchUpCaps[0].some((c) => c.id === CONN_AGENT), '/catchup capabilities advertise connection-source_*');
+
+    // Ring Doorbell end-to-end -> wakes idle Claude Desktop socket with priority: 'now'
+    const rung = await doorbell.ring({ agentId: CONN_AGENT, message: 'wake via doorbell', metadata: {} });
+    assert.equal(rung.ok, true, rung.error);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].message.content, 'wake via doorbell');
+    assert.equal(received[0].priority, 'now');
+    assert.ok(mailOpts);
+  } finally {
+    await mail.stop();
+  }
+});
+
+test('REPA-2026-12-23-44: post-submit stall reports /runtime/agentmail/blocked (agent_cannot_start_turn / no_live_session), skips when busy, clears on receipt, canonicalizes recipientId, and retries after transient POST failure', async (t) => {
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const root = tmpDir(t, 'nlc-stall-blocked-');
+  const transcriptFile = path.join(root, S1 + '.jsonl');
+  fs.writeFileSync(transcriptFile, '');
+
+  const blockedCalls = [];
+  let failNextBlocked = null;
+  let doorbellEntries = [{ agentId: CONN_AGENT, plug: 'claude', sessionId: S1, receiptFile: transcriptFile, registeredAt: '2026-12-01T00:00:00.000Z' }];
+  let inspectedState = { alive: true, busy: false, idle: true };
+  let opts;
+
+  const mail = createNodeMail({
+    stateRoot: root,
+    credential: {},
+    doorbell: {
+      list: () => doorbellEntries,
+      listCached: () => doorbellEntries,
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+    blockedStallMs: 40,
+    inspectSessionState: async () => inspectedState,
+    install: (o) => {
+      opts = o;
+      return {
+        provider: {
+          blocked: async (payload) => {
+            blockedCalls.push(payload);
+            if (failNextBlocked) {
+              const err = failNextBlocked;
+              failNextBlocked = null;
+              throw err;
+            }
+            return { ok: true };
+          },
+        },
+        installation: { receiver: { recover: async () => {}, drain: async () => {} } },
+        async stop() {},
+      };
+    },
+  });
+
+  try {
+    // 1) Row addressed by session UUID S1 -> canonicalized to CONN_AGENT!
+    //    Transient 500 on first /blocked POST clears dedupe cache so next stall retry succeeds.
+    const row1 = makeRow(101, S1);
+    const marker1 = markerFor(S1, row1.filename, row1.digest);
+    failNextBlocked = Object.assign(new Error('HTTP 500'), { status: 500 });
+    await opts.submit({ row: row1, content: { marker: marker1, prompt: 'm1' }, binding: { agentId: S1 } });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.deepEqual(blockedCalls, [{ recipientId: CONN_AGENT, reason: 'agent_cannot_start_turn', clear: false }]);
+
+    // Because first POST failed transiently (500), dedupe entry must be cleared so a second stall reports again!
+    const row2 = makeRow(102, S1);
+    const marker2 = markerFor(S1, row2.filename, row2.digest);
+    await opts.submit({ row: row2, content: { marker: marker2, prompt: 'm2' }, binding: { agentId: S1 } });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(blockedCalls.length, 2, 'retry after transient 500 must not be suppressed by dedupe cache');
+    assert.deepEqual(blockedCalls[1], { recipientId: CONN_AGENT, reason: 'agent_cannot_start_turn', clear: false });
+
+    // 2) When receipt arrives -> clears blocked with canonical CONN_AGENT!
+    fs.appendFileSync(transcriptFile, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), text: marker2 }) + '\n');
+    const proof = await opts.observe({ row: row2, marker: marker2 });
+    assert.ok(proof, 'receipt observed');
+    assert.deepEqual(blockedCalls[2], { recipientId: CONN_AGENT, reason: 'other', clear: true });
+
+    // 3) When session is explicitly BUSY -> must NOT emit agent_cannot_start_turn!
+    inspectedState = { alive: true, busy: true, idle: false };
+    const row3 = makeRow(103, CONN_AGENT);
+    const marker3 = markerFor(CONN_AGENT, row3.filename, row3.digest);
+    await opts.submit({ row: row3, content: { marker: marker3, prompt: 'm3' }, binding: { agentId: CONN_AGENT } });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(blockedCalls.length, 3, 'busy session must NOT emit agent_cannot_start_turn');
+
+    // 4) When session is GONE (unregistered from doorbell) -> emits no_live_session!
+    inspectedState = { alive: true, busy: false, idle: true };
+    const row4 = makeRow(104, CONN_AGENT);
+    const marker4 = markerFor(CONN_AGENT, row4.filename, row4.digest);
+    await opts.submit({ row: row4, content: { marker: marker4, prompt: 'm4' }, binding: { agentId: CONN_AGENT } });
+    doorbellEntries = [];
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(blockedCalls.length, 4);
+    assert.deepEqual(blockedCalls[3], { recipientId: CONN_AGENT, reason: 'no_live_session', clear: false });
+  } finally {
+    await mail.stop();
+  }
+
+  // 5) Real agentSync + claude-plug inspectSessionState wiring: busy session (<pid>.json status:'busy') skips blocked; idle session reports agent_cannot_start_turn!
+  const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
+  const crypto = require('node:crypto');
+  const PLUGS = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transport', 'plugs');
+  const dir = tmpDir(t, 'nlc-stall-plug-');
+  const stateRoot2 = path.join(dir, 'state');
+  const sessionsDir = path.join(dir, '.claude', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const socketPath = process.platform === 'win32'
+    ? '\\\\.\\pipe\\LOCAL\\cc-msg-' + crypto.randomBytes(8).toString('hex')
+    : path.join(dir, 'cc-msg-' + crypto.randomBytes(4).toString('hex') + '.sock');
+  const procStart = '134419391583791121';
+  const pidDomain = process.platform + ':stall-plug';
+  const writeSessionStatus = (status) => {
+    fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
+      pid: process.pid, sessionId: S1, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',
+      peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7', pidDomain,
+      messagingSocketPath: socketPath, name: 'Connected Atlas', status,
+    }));
+  };
+  writeSessionStatus('busy');
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: { [CONN_AGENT]: { id: CONN_AGENT, runtime: 'claude', linkedSessionId: S1, updatedAt: new Date().toISOString() } },
+  }));
+  const rawBell = createDoorbell({ stateRoot: stateRoot2 });
+  const sync2 = createDesktopAgentSync({
+    doorbell: rawBell,
+    homeDir: dir,
+    env: { NLC_WAKE_NODE: process.execPath, HOME: dir, USERPROFILE: dir },
+    plugsDirs: [PLUGS],
+    stateRoot: stateRoot2,
+    windowMs: 0,
+  });
+  sync2.sync();
+  const realBlocked = [];
+  let opts2;
+  const mail2 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    doorbell: { ...sync2.wrap(rawBell), ring: async () => ({ ok: true }) },
+    portBus: { subscribe: () => () => {} },
+    agentSync: sync2,
+    plugsDirs: [PLUGS],
+    blockedStallMs: 40,
+    install: (o) => {
+      opts2 = o;
+      return {
+        provider: { blocked: async (p) => { realBlocked.push(p); return { ok: true }; } },
+        installation: { receiver: { recover: async () => {}, drain: async () => {} } },
+        async stop() {},
+      };
+    },
+  });
+  try {
+    const rBusy = makeRow(105, CONN_AGENT);
+    await opts2.submit({ row: rBusy, content: { marker: markerFor(CONN_AGENT, rBusy.filename, rBusy.digest), prompt: 'busy' }, binding: { agentId: CONN_AGENT } });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.deepEqual(realBlocked, [], 'real busy session inspected via agentSync must not report agent_cannot_start_turn');
+
+    writeSessionStatus('idle');
+    const rIdle = makeRow(106, CONN_AGENT);
+    await opts2.submit({ row: rIdle, content: { marker: markerFor(CONN_AGENT, rIdle.filename, rIdle.digest), prompt: 'idle' }, binding: { agentId: CONN_AGENT } });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.deepEqual(realBlocked, [{ recipientId: CONN_AGENT, reason: 'agent_cannot_start_turn', clear: false }]);
+  } finally {
+    await mail2.stop();
+  }
+});
+
+test('REPA-2026-12-23-44: busy session re-arms stall check until idle, submit() does not clear stall blocks without receipt, and transient clear failure retries', async (t) => {
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const root = tmpDir(t, 'nlc-stall-rearm-');
+  const transcriptFile = path.join(root, S1 + '.jsonl');
+  fs.writeFileSync(transcriptFile, '');
+
+  const blockedCalls = [];
+  let failNextClear = null;
+  let inspectedState = { alive: true, busy: true, idle: false };
+  let opts;
+
+  const mail = createNodeMail({
+    stateRoot: root,
+    credential: {},
+    doorbell: {
+      list: () => [{ agentId: CONN_AGENT, plug: 'claude', sessionId: S1, receiptFile: transcriptFile, registeredAt: '2026-12-01T00:00:00.000Z' }],
+      listCached: () => [{ agentId: CONN_AGENT, plug: 'claude', sessionId: S1, receiptFile: transcriptFile, registeredAt: '2026-12-01T00:00:00.000Z' }],
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+    blockedStallMs: 40,
+    inspectSessionState: async () => inspectedState,
+    install: (o) => {
+      opts = o;
+      return {
+        provider: {
+          blocked: async (payload) => {
+            blockedCalls.push(payload);
+            if (payload.clear === true && failNextClear) {
+              const err = failNextClear;
+              failNextClear = null;
+              throw err;
+            }
+            return { ok: true };
+          },
+        },
+        installation: { receiver: { recover: async () => {}, drain: async () => {} } },
+        async stop() {},
+      };
+    },
+  });
+
+  try {
+    // Finding 1: session is busy at first blockedStallMs -> 0 /blocked emitted -> transitions to idle without receipt -> re-armed timer emits agent_cannot_start_turn!
+    const row1 = makeRow(201, CONN_AGENT);
+    const marker1 = markerFor(CONN_AGENT, row1.filename, row1.digest);
+    await opts.submit({ row: row1, content: { marker: marker1, prompt: 'm1' }, binding: { agentId: CONN_AGENT } });
+    await new Promise((r) => setTimeout(r, 65));
+    assert.deepEqual(blockedCalls, [], 'busy at first blockedStallMs emits 0 blocked calls');
+
+    inspectedState = { alive: true, busy: false, idle: true };
+    await new Promise((r) => setTimeout(r, 90));
+    assert.deepEqual(blockedCalls, [{ recipientId: CONN_AGENT, reason: 'agent_cannot_start_turn', clear: false }], 're-armed stall emits agent_cannot_start_turn once session turns idle');
+
+    // Finding 2: a 2nd mail whose doorbell.ring() exits 0 must NOT emit clear:true for a stall-reported block!
+    const row2 = makeRow(202, CONN_AGENT);
+    const marker2 = markerFor(CONN_AGENT, row2.filename, row2.digest);
+    await opts.submit({ row: row2, content: { marker: marker2, prompt: 'm2' }, binding: { agentId: CONN_AGENT } });
+    assert.equal(blockedCalls.length, 1, 'submit() ring ok must not prematurely clear stall-reported block');
+
+    // Finding 5: when clear:true fails transiently (503), reportedBlocked restores entry so next receipt retries clear:true!
+    failNextClear = Object.assign(new Error('HTTP 503'), { status: 503 });
+    fs.appendFileSync(transcriptFile, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), text: marker1 }) + '\n');
+    const proof1 = await opts.observe({ row: row1, marker: marker1 });
+    assert.ok(proof1);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(blockedCalls.length, 2);
+    assert.deepEqual(blockedCalls[1], { recipientId: CONN_AGENT, reason: 'other', clear: true });
+
+    // Next receipt retries clear:true and succeeds!
+    fs.appendFileSync(transcriptFile, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), text: marker2 }) + '\n');
+    const proof2 = await opts.observe({ row: row2, marker: marker2 });
+    assert.ok(proof2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(blockedCalls.length, 3, 'transient clear failure restored reportedBlocked so next receipt retried clear:true');
+    assert.deepEqual(blockedCalls[2], { recipientId: CONN_AGENT, reason: 'other', clear: true });
+  } finally {
+    await mail.stop();
+  }
+});
+
+test('REPA-2026-12-23-44: agentSync.inspectSessionState prefers exact agentId match over stale sessionId and returns null when omitted from non-exhaustive scan', async (t) => {
+  const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const base = tmpDir(t, 'nlc-inspect-prio-');
+  const plugsDir = path.join(base, 'plugs');
+  const stateRoot = path.join(base, 'state');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.mkdirSync(stateRoot, { recursive: true });
+
+  // Mock plug returning S1 (busy, belongs to OTHER agent) BEFORE S2 (idle, belongs to CONN_AGENT)
+  fs.writeFileSync(path.join(plugsDir, 'mock-plug.cjs'), `
+    'use strict';
+    module.exports = {
+      desktop: {
+        inspectSessions: () => [
+          { agentId: 'other-agent', sessionId: ${JSON.stringify(S1)}, isSubagent: false, sessionAlive: true, isBusy: true, isIdle: false },
+          { agentId: ${JSON.stringify(CONN_AGENT)}, sessionId: ${JSON.stringify(S2)}, isSubagent: false, sessionAlive: true, isBusy: false, isIdle: true },
+        ],
+      },
+    };
+  `);
+  const bell = createDoorbell({ stateRoot });
+  const sync = createDesktopAgentSync({ doorbell: bell, homeDir: base, env: {}, plugsDirs: [plugsDir], stateRoot });
+
+  // Stale doorbell sessionId=S1 with agentId=CONN_AGENT must match CONN_AGENT (idle), NOT other-agent (busy)!
+  const st = await sync.inspectSessionState({ agentId: CONN_AGENT, sessionId: S1, plug: 'mock' });
+  assert.deepEqual(st, { alive: true, busy: false, idle: true });
+
+  // Omitted agent/session returns null (indeterminate on potentially non-exhaustive scan), NOT { alive: false }
+  const missing = await sync.inspectSessionState({ agentId: 'unseen-agent', sessionId: '99999999-9999-4999-8999-999999999999', plug: 'mock' });
+  assert.equal(missing, null);
+});

@@ -15,6 +15,11 @@ const net = require('node:net');
 const crypto = require('node:crypto');
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+function isValidAgentId(value) {
+  return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
+}
 const ANSWER_FILE = 'claude-session-agents.json';
 const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
 const MAX_BINDINGS_BYTES = 256 * 1024;
@@ -175,7 +180,7 @@ function localSessionAgents(where = {}) {
     for (const [key, entry] of Object.entries(doc.agents)) {
       if (!entry || typeof entry !== 'object') continue;
       if (entry.runtime && entry.runtime !== 'claude') continue;
-      const agentId = typeof entry.id === 'string' && UUID.test(entry.id) ? entry.id : (UUID.test(key) ? key : null);
+      const agentId = isValidAgentId(entry.id) ? entry.id : (isValidAgentId(key) ? key : null);
       const linkedSessionId = typeof entry.linkedSessionId === 'string' && UUID.test(entry.linkedSessionId) ? entry.linkedSessionId : null;
       if (!agentId || !linkedSessionId || agentId === linkedSessionId) continue;
       const parsedTs = typeof entry.updatedAt === 'string' ? Date.parse(entry.updatedAt) : (Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0);
@@ -200,9 +205,9 @@ function localSessionAgents(where = {}) {
 }
 function resolvedAgentForSession(sessionId, answers, localMap) {
   const cached = answers && answers[sessionId];
-  const cachedId = cached && UUID.test(String(cached.agentId || '')) ? cached.agentId : null;
+  const cachedId = cached && isValidAgentId(cached.agentId) ? cached.agentId : null;
   const local = localMap && localMap.get(sessionId);
-  if (local && UUID.test(local.agentId)) {
+  if (local && isValidAgentId(local.agentId)) {
     // Local continue_agent record immediately supersedes missing, null, or unbound self-UUID answers,
     // and also supersedes an older permanent binding if agent-records.json was updated more recently.
     if (!cachedId || cachedId === sessionId) return local.agentId;
@@ -235,7 +240,7 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
     const local = localMap.get(record.sessionId);
     if (!local) continue;
     const prev = known[record.sessionId];
-    const prevId = prev && UUID.test(String(prev.agentId || '')) ? prev.agentId : null;
+    const prevId = prev && isValidAgentId(prev.agentId) ? prev.agentId : null;
     if (!prevId || prevId === record.sessionId || (prevId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(prev.at) || local.updatedAtMs >= prev.at))) {
       known[record.sessionId] = { agentId: local.agentId, at: Math.max(nowMs, local.updatedAtMs || 0) };
       changed = true;
@@ -261,7 +266,7 @@ function normalizeBindingUpdates(updates, liveIds) {
     for (const row of updates.recipients) {
       if (!row || typeof row !== 'object' || row.retired === true) continue;
       if (row.runtime && row.runtime !== 'claude') continue;
-      const agentId = typeof row.id === 'string' && UUID.test(row.id) ? row.id : null;
+      const agentId = isValidAgentId(row.id) ? row.id : null;
       if (!agentId) continue;
       const explicitSid = typeof row.linkedSessionId === 'string' && UUID.test(row.linkedSessionId)
         ? row.linkedSessionId
@@ -293,7 +298,7 @@ function normalizeBindingUpdates(updates, liveIds) {
       items.push({ sessionId, agentId: null, unbound: true, at: null });
       continue;
     }
-    const agentId = typeof raw.agentId === 'string' && UUID.test(raw.agentId) ? raw.agentId : null;
+    const agentId = isValidAgentId(raw.agentId) ? raw.agentId : null;
     if (!agentId || agentId === sessionId) continue;
     const parsedAt = typeof raw.at === 'string' ? Date.parse(raw.at) : (Number.isFinite(raw.at) ? raw.at : NaN);
     items.push({ sessionId, agentId, unbound: false, at: Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : null });
@@ -316,7 +321,7 @@ function applyNormalizedBindingsToMap(known, items, nowMs) {
     if (item.unbound) {
       if (Object.prototype.hasOwnProperty.call(known, item.sessionId)) {
         const oldAgent = known[item.sessionId] && known[item.sessionId].agentId;
-        if (typeof oldAgent === 'string' && UUID.test(oldAgent)) updatedAgentIds.add(oldAgent);
+        if (isValidAgentId(oldAgent)) updatedAgentIds.add(oldAgent);
         delete known[item.sessionId];
         changed = true;
       }
@@ -480,7 +485,7 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
   const byAgent = new Map();
   for (const record of sessions) {
     const agentId = resolvedAgentForSession(record.sessionId, answers, localMap);
-    if (!UUID.test(String(agentId || ''))) continue;
+    if (!isValidAgentId(agentId)) continue;
     byAgent.set(agentId, [...(byAgent.get(agentId) || []), record]);
   }
   const rows = [];
@@ -495,7 +500,7 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
 
 // Updates an existing doorbell.json entry in place when a wake resolves a fresher live session for the agent.
 function syncDoorbellEntry(stateRoot, agentId, record, where = {}) {
-  if (!stateRoot || !UUID.test(String(agentId || '')) || !record || !UUID.test(String(record.sessionId || ''))) return false;
+  if (!stateRoot || !isValidAgentId(agentId) || !record || !UUID.test(String(record.sessionId || ''))) return false;
   const file = path.join(stateRoot, 'doorbell.json');
   const state = readJson(file);
   if (!state || !state.agents || typeof state.agents !== 'object' || Array.isArray(state.agents)) return false;
@@ -527,6 +532,7 @@ function syncDoorbellEntry(stateRoot, agentId, record, where = {}) {
 //   2. On miss: at most ONE read-only GET /runtime/agentmail/session-bindings (with 403/404 fallback to /roster),
 //      bounded by resolveTimeoutMs so short-lived wake scripts finish cleanly before exiting.
 async function resolveLiveSession(agentId, where = {}, options = {}) {
+  if (!isValidAgentId(agentId)) return { record: null, ambiguous: false, sessions: [] };
   const env = where.env || process.env;
   const homeDir = where.homeDir || os.homedir();
   const stateRoot = where.stateRoot !== undefined ? where.stateRoot : env.NLC_NODE_STATE_ROOT;
@@ -930,6 +936,7 @@ function inspectSessions({
       sessionAlive,
       isIdle: mainIdle,
       isBusy: mainBusy,
+      sessionStatus: typeof record.status === 'string' ? record.status : null,
       waitingOnActiveChildSubagent,
       workerPid: record.pid,
       workspaceDir: typeof record.cwd === 'string' && record.cwd ? record.cwd : null,
@@ -951,4 +958,4 @@ function inspectSessions({
 
 function _clearInspectCache() { transcriptCache.clear(); }
 
-module.exports = { transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
+module.exports = { isValidAgentId, transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
