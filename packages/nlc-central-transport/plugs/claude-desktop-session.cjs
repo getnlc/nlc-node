@@ -20,6 +20,10 @@ const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 function isValidAgentId(value) {
   return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
 }
+const CLAUDE_FAMILY_RUNTIMES = new Set(['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link']);
+function isClaudeFamilyRuntime(value) {
+  return typeof value === 'string' && CLAUDE_FAMILY_RUNTIMES.has(value.trim().toLowerCase());
+}
 const ANSWER_FILE = 'claude-session-agents.json';
 const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
 const MAX_BINDINGS_BYTES = 256 * 1024;
@@ -179,7 +183,7 @@ function localSessionAgents(where = {}) {
     if (!doc || !doc.agents || typeof doc.agents !== 'object' || Array.isArray(doc.agents)) continue;
     for (const [key, entry] of Object.entries(doc.agents)) {
       if (!entry || typeof entry !== 'object') continue;
-      if (entry.runtime && entry.runtime !== 'claude') continue;
+      if (entry.runtime && !isClaudeFamilyRuntime(entry.runtime)) continue;
       const agentId = isValidAgentId(entry.id) ? entry.id : (isValidAgentId(key) ? key : null);
       const linkedSessionId = typeof entry.linkedSessionId === 'string' && UUID.test(entry.linkedSessionId) ? entry.linkedSessionId : null;
       if (!agentId || !linkedSessionId || agentId === linkedSessionId) continue;
@@ -265,7 +269,7 @@ function normalizeBindingUpdates(updates, liveIds) {
   if (Array.isArray(updates.recipients)) {
     for (const row of updates.recipients) {
       if (!row || typeof row !== 'object' || row.retired === true) continue;
-      if (row.runtime && row.runtime !== 'claude') continue;
+      if (row.runtime && !isClaudeFamilyRuntime(row.runtime)) continue;
       const agentId = isValidAgentId(row.id) ? row.id : null;
       if (!agentId) continue;
       const explicitSid = typeof row.linkedSessionId === 'string' && UUID.test(row.linkedSessionId)
