@@ -340,6 +340,7 @@ test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics 
   let opts;
   const mail = createNodeMail({
     stateRoot: dir,
+    plugsDirs: [dir],
     credential: {},
     doorbell: {
       list: () => [{ agentId: CONN_ATLAS, plug: 'atlas-claude', sessionId: LIVE_SID, registeredAt: '2026-12-01T00:00:00.000Z' }],
@@ -367,11 +368,15 @@ test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics 
     assert.equal(blockedPayloads[0].runtime, 'atlas-claude');
     assert.equal(blockedPayloads[0].wakeMethod, 'stall-check');
     assert.match(String(blockedPayloads[0].detail || ''), /no_receipt/);
+    assert.match(blockedPayloads[0].detail, /session=linked receipt=none installed=no/);
+    assert.ok(!blockedPayloads[0].detail.includes(LIVE_SID));
 
+    fs.writeFileSync(path.join(dir,'atlas-claude-plug.cjs'), 'module.exports = {};');
     // Distinct later mail stalling MUST emit a fresh /blocked report (not swallowed forever by prev.reason === reason)!
     await opts.submit({ row: row2, content: { marker: markerFor(CONN_ATLAS, row2.filename, row2.digest), prompt: 'mail 2' }, binding: { agentId: CONN_ATLAS } });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(blockedPayloads.length, 2, 'distinct later mail stall must emit a fresh /blocked report');
+    assert.match(blockedPayloads[1].detail, /installed=yes/);
   } finally {
     await mail.stop();
   }
@@ -406,4 +411,37 @@ test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics 
   } finally {
     provider.close?.();
   }
+});
+test('installed custom wrapper sharing the live transcript cannot eclipse the idle socket wake or inspector', async t => {
+  const dir = tmpDir(t), stateRoot = path.join(dir, 'state'), custom = path.join(dir, 'plugs');
+  fs.mkdirSync(stateRoot);
+  fs.mkdirSync(custom);
+  const socketPath = socketPathIn(dir), transcript = path.join(dir, LIVE_SID + '.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({type:'assistant', message:{stop_reason:'end_turn',content:[]}}) + '\n');
+  writeLiveClaudeSession(dir, {socketPath, status:'idle', transcriptPath:transcript});
+  const socket = await startMockClaudeSocket(t, socketPath);
+  const wrapper = {agentId:CONN_ATLAS, command:process.execPath, args:['-e','process.exit(0)'], receiptFile:transcript, plug:'atlas-claude'};
+  fs.writeFileSync(path.join(custom,'atlas-claude-plug.cjs'), 'module.exports={desktop:{agents:()=>[' + JSON.stringify(wrapper) + ']}}');
+  const doorbell = createDoorbell({stateRoot});
+  doorbell.register(wrapper);
+  const sync = createDesktopAgentSync({doorbell, stateRoot, homeDir:dir, env:{NLC_WAKE_NODE:process.execPath, HOME:dir, USERPROFILE:dir}, plugsDirs:[custom, PLUGS]});
+  const wrapped = sync.wrap(doorbell);
+  const rung = await wrapped.ring({agentId:CONN_ATLAS,message:'idle wake probe'});
+  assert.equal(rung.ok, true);
+  assert.equal(socket.received.length, 1, 'a zero exit from a no-op wrapper is not a wake');
+  assert.equal(socket.received[0].session_id, LIVE_SID);
+  assert.equal(socket.received[0].priority, 'now');
+  assert.equal(doorbell.list().find(e=>e.agentId===CONN_ATLAS).plug, 'claude');
+  assert.deepEqual(await sync.inspectSessionState(wrapper), {alive:true,busy:false,idle:true});
+  assert.equal(await sync.inspectSessionState({...wrapper, agentId:'another-agent'}), null);
+  assert.equal(await sync.inspectSessionState({...wrapper, receiptFile:path.join(dir, OTHER_SID + '.jsonl')}), null);
+  const reversed = createDesktopAgentSync({doorbell,stateRoot,homeDir:dir,
+    env:{NLC_WAKE_NODE:process.execPath, HOME:dir, USERPROFILE:dir},plugsDirs:[PLUGS, custom]});
+  doorbell.register(wrapper);
+  reversed.sync();
+  assert.equal(doorbell.list().find(e=>e.agentId===CONN_ATLAS).plug, 'claude');
+  const noBinding = {...wrapper, receiptFile:path.join(dir,'not-a-session.jsonl')};
+  doorbell.register(noBinding);
+  assert.equal(session.doorbellSessionAgents(stateRoot).has(LIVE_SID), false);
+  assert.equal(await sync.inspectSessionState(noBinding), null);
 });
