@@ -512,3 +512,97 @@ test('REPA-2026-12-23-44: still rejects non-UUID sessionId and invalid/path-trav
   }
   assert.equal(session.syncDoorbellEntry(state, 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0', { ...record, sessionId: 'not-a-uuid' }, { homeDir: dir, env: {} }), false);
 });
+
+test('REPA-2026-12-24-50: localSessionAgents and normalizeBindingUpdates accept Claude-family runtimes for connection-source_* while still rejecting non-Claude runtimes', async (t) => {
+  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const claudeFamily = ['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link', 'Claude-Code-NLC-Link'];
+  const nonClaude = ['codex', 'kimi', 'hermes', 'openclaw', 'chatgpt'];
+
+  // 1) localSessionAgents + refreshAnswers + wakeAgent accept every Claude-family runtime and reject non-Claude runtimes.
+  for (const rt of claudeFamily) {
+    const dir = workspace(t);
+    const socketPath = socketPathIn(dir);
+    liveSession(dir, { socketPath, sessionId: SESSION, status: 'idle' });
+    const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+    fs.mkdirSync(credsDir, { recursive: true });
+    fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+      version: 1,
+      agents: {
+        [CONN_AGENT]: { id: CONN_AGENT, name: 'Atlas', runtime: rt, linkedSessionId: SESSION, updatedAt: new Date(3_000_000).toISOString() },
+        'codex-agent': { id: 'codex-agent', name: 'Codex', runtime: 'codex', linkedSessionId: '22222222-2222-4222-8222-222222222222', updatedAt: new Date(3_000_000).toISOString() },
+      },
+    }));
+    const localMap = session.localSessionAgents({ homeDir: dir, env: {} });
+    assert.equal(localMap.get(SESSION)?.agentId, CONN_AGENT, `localSessionAgents must accept runtime=${rt}`);
+    assert.equal(localMap.has('22222222-2222-4222-8222-222222222222'), false, 'localSessionAgents must still reject codex');
+  }
+
+  for (const rt of nonClaude) {
+    const dir = workspace(t);
+    const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+    fs.mkdirSync(credsDir, { recursive: true });
+    fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+      version: 1,
+      agents: {
+        [CONN_AGENT]: { id: CONN_AGENT, name: 'Other', runtime: rt, linkedSessionId: SESSION, updatedAt: new Date(3_000_000).toISOString() },
+      },
+    }));
+    const localMap = session.localSessionAgents({ homeDir: dir, env: {} });
+    assert.equal(localMap.size, 0, `localSessionAgents must reject non-Claude runtime=${rt}`);
+  }
+
+  // 2) normalizeBindingUpdates / applyBindingUpdates (/roster fallback) accept Claude-family runtimes and reject non-Claude runtimes.
+  for (const rt of claudeFamily) {
+    const dir = workspace(t);
+    const socketPath = socketPathIn(dir);
+    liveSession(dir, { socketPath, sessionId: SESSION, status: 'idle' });
+    const state = path.join(dir, 'state');
+    const rosterRes = session.applyBindingUpdates(state, {
+      recipients: [
+        { id: CONN_AGENT, runtime: rt, localHandles: [SESSION] },
+        { id: 'other-codex', runtime: 'codex', linkedSessionId: '44444444-4444-4444-8444-444444444444' },
+      ],
+    }, { homeDir: dir, env: {} });
+    assert.equal(rosterRes.changed, true, `/roster fallback must accept runtime=${rt}`);
+    assert.equal(session.readAnswers(state)[SESSION]?.agentId, CONN_AGENT, `answers must bind ${CONN_AGENT} for runtime=${rt}`);
+    assert.equal(session.readAnswers(state)['44444444-4444-4444-8444-444444444444'], undefined, '/roster fallback must reject codex');
+  }
+
+  for (const rt of nonClaude) {
+    const dir = workspace(t);
+    const socketPath = socketPathIn(dir);
+    liveSession(dir, { socketPath, sessionId: SESSION, status: 'idle' });
+    const state = path.join(dir, 'state');
+    const rosterRes = session.applyBindingUpdates(state, {
+      recipients: [{ id: CONN_AGENT, runtime: rt, localHandles: [SESSION] }],
+    }, { homeDir: dir, env: {} });
+    assert.equal(rosterRes.changed, false, `/roster fallback must reject non-Claude runtime=${rt}`);
+    assert.equal(session.readAnswers(state)[SESSION], undefined);
+  }
+
+  // 3) End-to-end wakeAgent succeeds for connection-source_* with runtime 'claude-code-nlc-link' from local agent-records.json (0 network calls).
+  const dir = workspace(t);
+  const socketPath = socketPathIn(dir);
+  liveSession(dir, { socketPath, sessionId: SESSION, status: 'idle' });
+  const claude = await claudeSocket(t, socketPath);
+  const state = path.join(dir, 'state');
+  const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: {
+      [CONN_AGENT]: { id: CONN_AGENT, name: 'Atlas', runtime: 'claude-code-nlc-link', linkedSessionId: SESSION, updatedAt: new Date(4_000_000).toISOString() },
+    },
+  }));
+  let fetched = 0;
+  const done = await session.wakeAgent(
+    { agentId: CONN_AGENT, message: 'wake atlas claude-code-nlc-link' },
+    { homeDir: dir, env: {}, stateRoot: state },
+    { fetchBindings: async () => { fetched++; return null; } },
+  );
+  assert.equal(done.submitted, true);
+  assert.equal(fetched, 0, 'resolved directly from local agent-records.json with 0 Central fetches');
+  const frame = await claude.next;
+  assert.equal(frame.message.content, 'wake atlas claude-code-nlc-link');
+  assert.equal(frame.priority, 'now');
+});
