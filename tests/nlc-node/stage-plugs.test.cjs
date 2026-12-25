@@ -15,6 +15,7 @@ for (const [target, resource] of [['windows-x64', false], ['macos-arm64', true],
     assert.deepEqual(staged, [...fs.readdirSync(SOURCE).filter((name) => name.endsWith('.cjs')), 'agentmail-worker-selection.cjs'].sort());
     for (const entry of extras) { assert.equal(!!entry.resource, resource); assert.ok(fs.existsSync(entry.from)); }
     assert.ok(staged.includes('claude-plug.cjs') && staged.includes('claude-desktop-wake.cjs'));
+    assert.ok(staged.includes('codex-plug.cjs') && staged.includes('codex-desktop-wake.cjs') && staged.includes('codex-desktop-session.cjs'));
   });
 }
 test('the Node finds its plugs in the folder the build stages them in', () => {
