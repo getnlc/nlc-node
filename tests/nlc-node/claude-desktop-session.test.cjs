@@ -228,7 +228,7 @@ test('applyBindingUpdates handles single pushes, rebind superseding without fals
   assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
 
   // Applying the exact same binding again does 0 disk writes!
-  const answerPath = path.join(state, 'doorbell', 'claude-session-agents.json');
+  const answerPath = path.join(state, 'doorbell', 'session-bindings.json');
   const oldDate = new Date('2026-12-20T00:00:00.000Z');
   fs.utimesSync(answerPath, oldDate, oldDate);
   const noop = session.applyBindingUpdates(state, { sessionId: SESSION, agentId: AGENT }, { homeDir: dir, env: {} });
@@ -370,7 +370,7 @@ test('refreshAnswers is strictly pure-local: syncs agent-records.json, prunes >2
   assert.equal(session.readAnswers(state)[SESSION].agentId, AGENT);
   assert.ok(session.readAnswers(state)[DEAD], 'dead session within 24h retained');
   // Unchanged call does 0 disk writes
-  const answerPath = path.join(state, 'doorbell', 'claude-session-agents.json');
+  const answerPath = path.join(state, 'doorbell', 'session-bindings.json');
   const fixed = new Date('2026-12-20T00:00:00.000Z');
   fs.utimesSync(answerPath, fixed, fixed);
   assert.equal(session.refreshAnswers({ homeDir: dir, env: {}, stateRoot: state, now: () => 2_500_000 }), false);

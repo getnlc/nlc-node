@@ -111,6 +111,8 @@ main() {
 <key>Label</key><string>$LABEL</string>
 <key>ProgramArguments</key><array><string>$LAUNCHER_XML</string><string>--background</string></array>
 <key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>5</integer>
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 <key>ProcessType</key><string>Interactive</string>
 </dict></plist>

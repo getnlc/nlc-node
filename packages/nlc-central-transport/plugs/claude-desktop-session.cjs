@@ -13,6 +13,8 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const crypto = require('node:crypto');
+const profileDiscovery = require('./profile-discovery.cjs');
+const sessionBindings = require('./session-bindings.cjs');
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -30,7 +32,7 @@ function isClaudeFamilyRuntime(value) {
   if (CLAUDE_FAMILY_RUNTIMES.has(norm)) return true;
   return SAFE_CUSTOM_CLAUDE_RUNTIME.test(norm) && CLAUDE_SEGMENT_RE.test(norm);
 }
-const ANSWER_FILE = 'claude-session-agents.json';
+const ANSWER_FILE = sessionBindings.CANONICAL_FILE;
 const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
 const MAX_BINDINGS_BYTES = 256 * 1024;
 const DEFAULT_HALF_OPEN_GRACE_MS = 150;
@@ -38,27 +40,43 @@ const DEFAULT_HALF_OPEN_GRACE_MS = 150;
 function configDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
 }
+function configDirsOf(where = {}) {
+  const dirs = profileDiscovery.discoverClaudeConfigDirs(where);
+  const primary = configDirOf(where);
+  if (!dirs.includes(primary)) dirs.unshift(primary);
+  return dirs;
+}
 function sessionsDirOf(where = {}) {
   const env = where.env || process.env;
   return env.NLC_CLAUDE_SESSIONS_DIR || path.join(configDirOf(where), 'sessions');
+}
+function sessionsDirsOf(where = {}) {
+  const env = where.env || process.env;
+  if (env.NLC_CLAUDE_SESSIONS_DIR) return [env.NLC_CLAUDE_SESSIONS_DIR];
+  return configDirsOf(where).map((dir) => path.join(dir, 'sessions'));
 }
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (error) { return Boolean(error) && error.code === 'EPERM'; } }
 
 // The live Claude desktop sessions on this computer, one row per session record that is complete and whose process is running.
 function liveSessions(where = {}, { isAlive = alive } = {}) {
-  const dir = sessionsDirOf(where);
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { return []; }
   const rows = [];
-  for (const name of names.sort()) {
-    if (!/^\d+\.json$/.test(name)) continue;
-    const record = readJson(path.join(dir, name));
-    if (!record || record.entrypoint !== 'claude-desktop' || !UUID.test(String(record.sessionId || ''))) continue;
-    if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== record.pid + '.json' || !isAlive(record.pid)) continue;
-    if (record.peerProtocol !== 1 || typeof record.messagingSocketPath !== 'string' || !record.messagingSocketPath || record.messagingSocketPath.length > 400) continue;
-    if (!/^local_[a-f0-9-]{36}$/i.test(String(record.hostSessionId || ''))) continue;
-    rows.push(record);
+  const seenKey = new Set();
+  for (const dir of sessionsDirsOf(where)) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names.sort()) {
+      if (!/^\d+\.json$/.test(name)) continue;
+      const record = readJson(path.join(dir, name));
+      if (!record || record.entrypoint !== 'claude-desktop' || !UUID.test(String(record.sessionId || ''))) continue;
+      if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== record.pid + '.json' || !isAlive(record.pid)) continue;
+      if (record.peerProtocol !== 1 || typeof record.messagingSocketPath !== 'string' || !record.messagingSocketPath || record.messagingSocketPath.length > 400) continue;
+      if (!/^local_[a-f0-9-]{36}$/i.test(String(record.hostSessionId || ''))) continue;
+      const dedupeKey = record.pid + ':' + record.sessionId;
+      if (seenKey.has(dedupeKey)) continue;
+      seenKey.add(dedupeKey);
+      rows.push({ ...record, _sessionsDir: dir });
+    }
   }
   return rows;
 }
@@ -81,17 +99,24 @@ function sessionKeyDiagnostic(record, where = {}) {
   ) {
     return { token: null, reason: 'missing_record_identity' };
   }
-  const dir = sessionsDirOf(where);
+  const dirs = record._sessionsDir
+    ? [record._sessionsDir, ...sessionsDirsOf(where).filter((d) => d !== record._sessionsDir)]
+    : sessionsDirsOf(where);
   const digests = new Set([
     crypto.createHash('sha256').update(record.messagingSocketPath.toLowerCase()).digest('hex'),
     crypto.createHash('sha256').update(record.messagingSocketPath).digest('hex'),
   ]);
-  const candidates = [...digests].map((digest) => record.pid + '.' + digest + '.key');
-  try { for (const name of fs.readdirSync(dir)) if (name.startsWith(record.pid + '.') && name.endsWith('.key') && !candidates.includes(name)) candidates.push(name); } catch { /* none */ }
   const existing = [];
-  for (const name of candidates) {
-    const full = path.join(dir, name);
-    try { if (fs.statSync(full).isFile()) existing.push(full); } catch { /* absent */ }
+  const seenFiles = new Set();
+  for (const dir of dirs) {
+    const candidates = [...digests].map((digest) => record.pid + '.' + digest + '.key');
+    try { for (const name of fs.readdirSync(dir)) if (name.startsWith(record.pid + '.') && name.endsWith('.key') && !candidates.includes(name)) candidates.push(name); } catch { /* none */ }
+    for (const name of candidates) {
+      const full = path.join(dir, name);
+      if (seenFiles.has(full)) continue;
+      seenFiles.add(full);
+      try { if (fs.statSync(full).isFile()) existing.push(full); } catch { /* absent */ }
+    }
   }
   if (!existing.length) return { token: null, reason: 'no_key_files' };
   let lastReason = 'invalid_key_json';
@@ -173,12 +198,10 @@ function deliverToSession(record, message, where = {}, { connect = net.connect, 
 
 // ---- which permanent agent a session is ----
 function credentialFiles({ homeDir = os.homedir(), env = process.env } = {}) {
-  return [path.join(configDirOf({ homeDir, env }), 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'),
-    path.join(homeDir, '.codex', 'nlc-central-v2', 'credentials', 'nlc-central-installation.json')];
+  return profileDiscovery.discoverInstallationCredentialFiles({ homeDir, env });
 }
 function agentRecordFiles({ homeDir = os.homedir(), env = process.env } = {}) {
-  return [path.join(configDirOf({ homeDir, env }), 'nlc-central-v2', 'credentials', 'agent-records.json'),
-    path.join(homeDir, '.codex', 'nlc-central-v2', 'credentials', 'agent-records.json')];
+  return profileDiscovery.discoverAgentRecordFiles({ homeDir, env });
 }
 // Fast authoritative local signal written by continue_agent (<claude>/nlc-central-v2/credentials/agent-records.json).
 // Maps live sessionId -> { agentId, updatedAtMs } for unambiguous permanent bindings (agentId !== sessionId).
@@ -272,15 +295,9 @@ function resolvedAgentForSession(sessionId, answers, localMap, doorbellMap = nul
   if (fromDoorbell && isValidAgentId(fromDoorbell.agentId)) return fromDoorbell.agentId;
   return cachedId;
 }
-function answersFile(stateRoot) { return path.join(stateRoot, 'doorbell', ANSWER_FILE); }
-function readAnswers(stateRoot) { const value = readJson(answersFile(stateRoot)); return value && typeof value === 'object' && !Array.isArray(value) ? value : {}; }
-function writeAnswers(stateRoot, value) {
-  const file = answersFile(stateRoot);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(tmp, file);
-}
+function answersFile(stateRoot) { return sessionBindings.bindingsFile(stateRoot); }
+function readAnswers(stateRoot) { return sessionBindings.readRuntimeAnswers(stateRoot, { runtime: 'claude', matchesRuntime: isClaudeFamilyRuntime }); }
+function writeAnswers(stateRoot, value) { sessionBindings.writeRuntimeAnswers(stateRoot, value, { runtime: 'claude', matchesRuntime: isClaudeFamilyRuntime }); }
 
 // Pure local sync: copies authoritative local continue_agent records (agent-records.json) into claude-session-agents.json
 // and prunes dead sessions older than 24h. Performs 0 network calls, 0 timers, and 0 disk writes when unchanged.
@@ -323,88 +340,11 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
 }
 
 function normalizeBindingUpdates(updates, liveIds) {
-  const items = [];
-  if (!updates || typeof updates !== 'object') return items;
-  if (Array.isArray(updates.recipients)) {
-    for (const row of updates.recipients) {
-      if (!row || typeof row !== 'object' || row.retired === true) continue;
-      if (row.runtime && !isClaudeFamilyRuntime(row.runtime)) continue;
-      const agentId = isValidAgentId(row.id) ? row.id : null;
-      if (!agentId) continue;
-      const explicitSid = typeof row.linkedSessionId === 'string' && UUID.test(row.linkedSessionId)
-        ? row.linkedSessionId
-        : (typeof row.sessionId === 'string' && UUID.test(row.sessionId) ? row.sessionId : null);
-      if (explicitSid && explicitSid !== agentId) {
-        items.push({ sessionId: explicitSid, agentId, unbound: false, at: null });
-        continue;
-      }
-      const handles = new Set();
-      if (Array.isArray(row.localHandles)) {
-        for (const h of row.localHandles) if (typeof h === 'string' && UUID.test(h) && h !== agentId) handles.add(h);
-      }
-      if (typeof row.agentHandle === 'string' && UUID.test(row.agentHandle) && row.agentHandle !== agentId) {
-        handles.add(row.agentHandle);
-      }
-      for (const sid of handles) {
-        if (liveIds.has(sid)) items.push({ sessionId: sid, agentId, unbound: false, at: null });
-      }
-    }
-    return items;
-  }
-  const list = Array.isArray(updates) ? updates : (Array.isArray(updates.bindings) ? updates.bindings : [updates]);
-  for (const raw of list) {
-    if (!raw || typeof raw !== 'object') continue;
-    const sessionId = typeof raw.sessionId === 'string' && UUID.test(raw.sessionId) ? raw.sessionId : null;
-    if (!sessionId) continue;
-    const isUnbind = raw.agentId === null || raw.unbound === true || raw.action === 'unbind' || raw.action === 'removed';
-    if (isUnbind) {
-      items.push({ sessionId, agentId: null, unbound: true, at: null });
-      continue;
-    }
-    const agentId = isValidAgentId(raw.agentId) ? raw.agentId : null;
-    if (!agentId || agentId === sessionId) continue;
-    const parsedAt = typeof raw.at === 'string' ? Date.parse(raw.at) : (Number.isFinite(raw.at) ? raw.at : NaN);
-    items.push({ sessionId, agentId, unbound: false, at: Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : null });
-  }
-  return items;
+  return sessionBindings.normalizeUpdates(updates, { liveIds, matchesRuntime: isClaudeFamilyRuntime });
 }
 
 function applyNormalizedBindingsToMap(known, items, nowMs) {
-  let changed = false;
-  const updatedAgentIds = new Set();
-  const batchSessionsByAgent = new Map();
-  for (const item of items) {
-    if (!item.unbound && item.agentId) {
-      let set = batchSessionsByAgent.get(item.agentId);
-      if (!set) { set = new Set(); batchSessionsByAgent.set(item.agentId, set); }
-      set.add(item.sessionId);
-    }
-  }
-  for (const item of items) {
-    if (item.unbound) {
-      if (Object.prototype.hasOwnProperty.call(known, item.sessionId)) {
-        const oldAgent = known[item.sessionId] && known[item.sessionId].agentId;
-        if (isValidAgentId(oldAgent)) updatedAgentIds.add(oldAgent);
-        delete known[item.sessionId];
-        changed = true;
-      }
-      continue;
-    }
-    const batchSessions = batchSessionsByAgent.get(item.agentId) || new Set();
-    for (const [priorSid, priorEntry] of Object.entries(known)) {
-      if (priorSid !== item.sessionId && priorEntry && priorEntry.agentId === item.agentId && !batchSessions.has(priorSid)) {
-        delete known[priorSid];
-        changed = true;
-      }
-    }
-    const prev = known[item.sessionId];
-    if (!prev || prev.agentId !== item.agentId) {
-      known[item.sessionId] = { agentId: item.agentId, at: Math.max(nowMs, item.at || 0) };
-      changed = true;
-      updatedAgentIds.add(item.agentId);
-    }
-  }
-  return { changed, updatedAgentIds };
+  return sessionBindings.applyNormalizedBindingsToMap(known, items, nowMs, { defaultRuntime: 'claude' });
 }
 
 // Applies Central binding pushes (agent_binding_updated), one-shot session-bindings hydration, or roster fallback into claude-session-agents.json
@@ -452,7 +392,7 @@ function unboundSessionIds({ homeDir = os.homedir(), env = process.env, stateRoo
 }
 
 function sessionWatchDirs({ homeDir = os.homedir(), env = process.env } = {}) {
-  return [sessionsDirOf({ homeDir, env })];
+  return [...new Set([...sessionsDirsOf({ homeDir, env }), ...profileDiscovery.discoverCredentialDirs({ homeDir, env })])];
 }
 
 function readInstallationCredential(where = {}) {
@@ -524,18 +464,23 @@ async function fetchSessionBindings(sessionIds, where = {}, fetchImpl = globalTh
   }
 }
 
-// The conversation record of a session: <claude>/projects/<folder with every non-letter/digit as "-">/<sessionId>.jsonl. The Node signs for a post when its
+// The conversation record of a session: <config>/projects/<folder with every non-letter/digit as "-">/<sessionId>.jsonl. The Node signs for a post when its
 // delivery marker is written there, so an agent that reads its mail through the conversation is counted as delivered, with or without a wake.
 function transcriptOf(record, where = {}) {
-  const projects = path.join(configDirOf(where), 'projects');
-  const direct = typeof record.cwd === 'string' && record.cwd ? path.join(projects, record.cwd.replace(/[^a-zA-Z0-9]/g, '-'), record.sessionId + '.jsonl') : null;
-  try { if (direct && fs.statSync(direct).isFile()) return direct; } catch { /* not there */ }
-  try {
-    for (const folder of fs.readdirSync(projects)) {
-      const file = path.join(projects, folder, record.sessionId + '.jsonl');
-      try { if (fs.statSync(file).isFile()) return file; } catch { /* next */ }
-    }
-  } catch { /* no projects folder */ }
+  const dirs = record._sessionsDir
+    ? [path.dirname(record._sessionsDir), ...configDirsOf(where).filter((d) => d !== path.dirname(record._sessionsDir))]
+    : configDirsOf(where);
+  for (const baseDir of dirs) {
+    const projects = path.join(baseDir, 'projects');
+    const direct = typeof record.cwd === 'string' && record.cwd ? path.join(projects, record.cwd.replace(/[^a-zA-Z0-9]/g, '-'), record.sessionId + '.jsonl') : null;
+    try { if (direct && fs.statSync(direct).isFile()) return direct; } catch { /* not there */ }
+    try {
+      for (const folder of fs.readdirSync(projects)) {
+        const file = path.join(projects, folder, record.sessionId + '.jsonl');
+        try { if (fs.statSync(file).isFile()) return file; } catch { /* next */ }
+      }
+    } catch { /* no projects folder */ }
+  }
   return null;
 }
 
@@ -879,16 +824,21 @@ function matchDescendantEphemeralChildren(rootPid, openToolCall, processes) {
 }
 
 function listInspectableSessions(where = {}, { isAlive = alive } = {}) {
-  const dir = sessionsDirOf(where);
-  let names = [];
-  try { names = fs.readdirSync(dir); } catch { return []; }
   const rows = [];
-  for (const name of names.sort()) {
-    if (!/^\d+\.json$/.test(name)) continue;
-    const record = readJson(path.join(dir, name));
-    if (!record || !UUID.test(String(record.sessionId || ''))) continue;
-    if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== record.pid + '.json' || !isAlive(record.pid)) continue;
-    rows.push(record);
+  const seenKey = new Set();
+  for (const dir of sessionsDirsOf(where)) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names.sort()) {
+      if (!/^\d+\.json$/.test(name)) continue;
+      const record = readJson(path.join(dir, name));
+      if (!record || !UUID.test(String(record.sessionId || ''))) continue;
+      if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== record.pid + '.json' || !isAlive(record.pid)) continue;
+      const dedupeKey = record.pid + ':' + record.sessionId;
+      if (seenKey.has(dedupeKey)) continue;
+      seenKey.add(dedupeKey);
+      rows.push({ ...record, _sessionsDir: dir });
+    }
   }
   return rows;
 }

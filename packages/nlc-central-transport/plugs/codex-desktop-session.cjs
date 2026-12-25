@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const crypto = require('node:crypto');
+const profileDiscovery = require('./profile-discovery.cjs');
+const sessionBindings = require('./session-bindings.cjs');
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -15,7 +17,7 @@ const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const CODEX_FAMILY_RUNTIMES = new Set(['codex', 'codex-desktop', 'codex_desktop', 'codex-cli']);
 const SAFE_CUSTOM_CODEX_RUNTIME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const CODEX_SEGMENT_RE = /(?:^|[-_])codex(?:$|[-_])/;
-const ANSWER_FILE = 'codex-session-agents.json';
+const ANSWER_FILE = sessionBindings.CANONICAL_FILE;
 const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_BINDINGS_BYTES = 256 * 1024;
 const DEFAULT_RESOLVE_TIMEOUT_MS = 5000;
@@ -50,15 +52,16 @@ function enrollmentDirOf(where = {}) {
 }
 
 function credentialFiles(where = {}) {
-  return [path.join(codexHomeOf(where), 'nlc-central-v2', 'credentials', 'nlc-central-installation.json')];
+  return profileDiscovery.discoverInstallationCredentialFiles(where);
 }
 
 function agentRecordFiles(where = {}) {
   const env = where.env || process.env;
+  const extraFiles = [];
   if (typeof env.NLC_CODEX_AGENT_RECORDS_FILE === 'string' && env.NLC_CODEX_AGENT_RECORDS_FILE) {
-    return [env.NLC_CODEX_AGENT_RECORDS_FILE];
+    extraFiles.push(env.NLC_CODEX_AGENT_RECORDS_FILE);
   }
-  return [path.join(codexHomeOf(where), 'nlc-central-v2', 'credentials', 'agent-records.json')];
+  return profileDiscovery.discoverAgentRecordFiles({ ...where, extraFiles });
 }
 
 function readJson(file) {
@@ -320,21 +323,15 @@ function localSessionAgents(where = {}) {
 }
 
 function answersFile(stateRoot) {
-  return path.join(stateRoot, 'doorbell', ANSWER_FILE);
+  return sessionBindings.bindingsFile(stateRoot);
 }
 
 function readAnswers(stateRoot) {
-  if (!stateRoot) return {};
-  const value = readJson(answersFile(stateRoot));
-  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  return sessionBindings.readRuntimeAnswers(stateRoot, { runtime: 'codex', matchesRuntime: isCodexFamilyRuntime });
 }
 
 function writeAnswers(stateRoot, value) {
-  const file = answersFile(stateRoot);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  sessionBindings.writeRuntimeAnswers(stateRoot, value, { runtime: 'codex', matchesRuntime: isCodexFamilyRuntime });
 }
 
 function resolvedBindingForThread(sessionId, answers, localMap) {
@@ -393,9 +390,12 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
         }
       }
       if (localSupersedes || (localMatches && ((local.displayName && prev.agentName !== local.displayName) || (local.updatedAtMs > 0 && prev.boundAtMs !== local.updatedAtMs)))) {
+        const keepLease = prev && prev.agentId === local.agentId;
         known[thread.sessionId] = {
           agentId: local.agentId,
-          ...(local.displayName ? { agentName: local.displayName } : (prev && prev.agentName && prev.agentId === local.agentId ? { agentName: prev.agentName } : {})),
+          ...(local.displayName ? { agentName: local.displayName } : (keepLease && prev.agentName ? { agentName: prev.agentName } : {})),
+          ...(keepLease && Number.isFinite(prev.leaseEpoch) ? { leaseEpoch: prev.leaseEpoch } : {}),
+          ...(keepLease && Number.isFinite(prev.expiresAt) ? { expiresAt: prev.expiresAt } : {}),
           boundAtMs: local.updatedAtMs || 0,
           at: nowMs,
         };
@@ -417,102 +417,13 @@ function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, 
 }
 
 function normalizeBindingUpdates(updates, liveIds) {
-  const items = [];
-  if (!updates || typeof updates !== 'object') return items;
-  if (Array.isArray(updates.recipients)) {
-    for (const row of updates.recipients) {
-      if (!row || typeof row !== 'object' || row.retired === true) continue;
-      if (row.runtime && !isCodexFamilyRuntime(row.runtime)) continue;
-      const agentId = isValidAgentId(row.id) ? row.id : null;
-      if (!agentId) continue;
-      const agentName = cleanDisplayName(row.name || row.displayName);
-      const explicitSid = typeof row.linkedSessionId === 'string' && UUID.test(row.linkedSessionId)
-        ? row.linkedSessionId
-        : (typeof row.sessionId === 'string' && UUID.test(row.sessionId) ? row.sessionId : null);
-      if (explicitSid && explicitSid !== agentId && (!liveIds || liveIds.has(explicitSid))) {
-        items.push({ sessionId: explicitSid, agentId, agentName, unbound: false, at: null });
-        continue;
-      }
-      const handles = new Set();
-      if (Array.isArray(row.localHandles)) {
-        for (const h of row.localHandles) if (typeof h === 'string' && UUID.test(h) && h !== agentId) handles.add(h);
-      }
-      if (typeof row.agentHandle === 'string' && UUID.test(row.agentHandle) && row.agentHandle !== agentId) {
-        handles.add(row.agentHandle);
-      }
-      for (const sid of handles) {
-        if (!liveIds || liveIds.has(sid)) items.push({ sessionId: sid, agentId, agentName, unbound: false, at: null });
-      }
-    }
-    return items;
-  }
-  const list = Array.isArray(updates) ? updates : (Array.isArray(updates.bindings) ? updates.bindings : [updates]);
-  for (const raw of list) {
-    if (!raw || typeof raw !== 'object') continue;
-    const sessionId = typeof raw.sessionId === 'string' && UUID.test(raw.sessionId) ? raw.sessionId : null;
-    if (!sessionId) continue;
-    if (liveIds && !liveIds.has(sessionId)) continue;
-    const isUnbind = raw.agentId === null || raw.unbound === true || raw.action === 'unbind' || raw.action === 'removed';
-    if (isUnbind) {
-      items.push({ sessionId, agentId: null, agentName: null, unbound: true, at: null });
-      continue;
-    }
-    const agentId = isValidAgentId(raw.agentId) ? raw.agentId : null;
-    if (!agentId || agentId === sessionId) continue;
-    const parsedAt = typeof raw.at === 'string' ? Date.parse(raw.at) : (Number.isFinite(raw.at) ? raw.at : NaN);
-    items.push({
-      sessionId,
-      agentId,
-      agentName: cleanDisplayName(raw.agentName || raw.name),
-      unbound: false,
-      at: Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : null,
-    });
-  }
-  return items;
+  const items = sessionBindings.normalizeUpdates(updates, { liveIds: liveIds || new Set(), matchesRuntime: isCodexFamilyRuntime });
+  if (!liveIds) return items;
+  return items.filter((item) => item.foreignRuntime || item.unbound || (item.sessionId && liveIds.has(item.sessionId)));
 }
 
 function applyNormalizedBindingsToMap(known, items, nowMs) {
-  let changed = false;
-  const updatedAgentIds = new Set();
-  const batchSessionsByAgent = new Map();
-  for (const item of items) {
-    if (!item.unbound && item.agentId) {
-      let set = batchSessionsByAgent.get(item.agentId);
-      if (!set) { set = new Set(); batchSessionsByAgent.set(item.agentId, set); }
-      set.add(item.sessionId);
-    }
-  }
-  for (const item of items) {
-    if (item.unbound) {
-      if (Object.prototype.hasOwnProperty.call(known, item.sessionId)) {
-        const oldAgent = known[item.sessionId] && known[item.sessionId].agentId;
-        if (isValidAgentId(oldAgent)) updatedAgentIds.add(oldAgent);
-        delete known[item.sessionId];
-        changed = true;
-      }
-      continue;
-    }
-    const batchSessions = batchSessionsByAgent.get(item.agentId) || new Set();
-    for (const [priorSid, priorEntry] of Object.entries(known)) {
-      if (priorSid !== item.sessionId && priorEntry && priorEntry.agentId === item.agentId && !batchSessions.has(priorSid)) {
-        delete known[priorSid];
-        changed = true;
-      }
-    }
-    const prev = known[item.sessionId];
-    const nextBoundAtMs = item.at || (prev && prev.agentId === item.agentId && Number.isFinite(prev.boundAtMs) ? prev.boundAtMs : 0);
-    if (!prev || prev.agentId !== item.agentId || (item.agentName && prev.agentName !== item.agentName) || (item.at && prev.boundAtMs !== nextBoundAtMs)) {
-      known[item.sessionId] = {
-        agentId: item.agentId,
-        ...(item.agentName ? { agentName: item.agentName } : (prev && prev.agentName && prev.agentId === item.agentId ? { agentName: prev.agentName } : {})),
-        boundAtMs: nextBoundAtMs,
-        at: nowMs,
-      };
-      changed = true;
-      updatedAgentIds.add(item.agentId);
-    }
-  }
-  return { changed, updatedAgentIds };
+  return sessionBindings.applyNormalizedBindingsToMap(known, items, nowMs, { defaultRuntime: 'codex' });
 }
 
 function applyBindingUpdates(stateRoot, updates, { now = Date.now, homeDir = os.homedir(), env = process.env } = {}) {
@@ -549,7 +460,7 @@ function unboundSessionIds({ homeDir = os.homedir(), env = process.env, stateRoo
 
 function sessionWatchDirs({ homeDir = os.homedir(), env = process.env } = {}) {
   const codexHome = codexHomeOf({ homeDir, env });
-  return [codexHome, path.join(codexHome, 'nlc-central-v2', 'credentials')];
+  return [...new Set([codexHome, ...profileDiscovery.discoverCredentialDirs({ homeDir, env })])];
 }
 
 // Shared deterministic precedence rule for both sessionAgents() and resolveLiveThread():

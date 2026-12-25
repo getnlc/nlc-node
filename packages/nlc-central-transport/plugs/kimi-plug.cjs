@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ringDoorbell } = require('./plug-client.cjs');
+const { createRuntimeDriver, normalizeInspectResult, readTranscriptTailLines } = require('./runtime-driver-contract.cjs');
 
 function findNodeProgram({ env = process.env, platform = process.platform } = {}) {
   if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return path.isAbsolute(env.NLC_WAKE_NODE) && fs.existsSync(env.NLC_WAKE_NODE) ? env.NLC_WAKE_NODE : null;
@@ -50,13 +51,64 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot, r
   }));
 }
 
-const desktop = Object.freeze({
-  receivedInput(row, marker) {
-    if (!['turn.prompt','turn.steer','prompt.steered'].includes(row?.type)) return false;
-    const parts = Array.isArray(row.input) ? row.input : row.content;
-    return Array.isArray(parts) && parts.some(part => part?.type === 'text' && part.text?.includes(marker));
+function kimiReceivedInput(row, marker) {
+  if (!['turn.prompt', 'turn.steer', 'prompt.steered'].includes(row?.type)) return false;
+  const parts = Array.isArray(row.input) ? row.input : row.content;
+  return Array.isArray(parts) && parts.some(part => part?.type === 'text' && part.text?.includes(marker));
+}
+
+function kimiCompleteWake(row) {
+  return Boolean(row.receiptFile && fs.existsSync(row.receiptFile));
+}
+
+const driver = createRuntimeDriver({
+  runtime: 'kimi',
+  discover(ctx = {}) {
+    return desktopAgents(ctx).map((row) => ({ ...row, runtime: 'kimi' }));
   },
-  completeWake(row) { return Boolean(row.receiptFile && fs.existsSync(row.receiptFile)); },
+  async inspect({ homeDir = os.homedir(), env = process.env, agentId, sessionId, receiptFile } = {}) {
+    const wakeMod = require('./kimi-desktop-wake.cjs');
+    const listed = wakeMod.listAgents({ homeDir, env });
+    const matched = listed.find((row) => (agentId && row.agentId === agentId) || (sessionId && row.sessionId === sessionId)) || null;
+    if (!matched) return null;
+    const targetFile = receiptFile || matched.receiptFile || null;
+    const alive = Boolean(!targetFile || fs.existsSync(targetFile));
+    return normalizeInspectResult({ alive, busy: false, idle: alive });
+  },
+  async wake(packet, ctx = {}) {
+    return require('./kimi-desktop-wake.cjs').wake({ packet, ...ctx });
+  },
+  verifyReceipt({ row, marker, file, maxBytes } = {}) {
+    if (!marker) return null;
+    if (row) {
+      if (!kimiReceivedInput(row, marker)) return null;
+      const stamp = Date.parse(row.timestamp);
+      return { verified: true, at: new Date(Number.isFinite(stamp) ? stamp : Date.now()).toISOString() };
+    }
+    if (typeof file === 'string' && file) {
+      const tail = readTranscriptTailLines(file, maxBytes !== undefined ? { maxBytes } : undefined);
+      if (tail) {
+        for (const line of tail.lines) {
+          if (!line.includes(marker)) continue;
+          try {
+            const parsed = JSON.parse(line);
+            if (kimiReceivedInput(parsed, marker)) {
+              const stamp = Date.parse(parsed.timestamp);
+              return { verified: true, at: new Date(Number.isFinite(stamp) ? stamp : tail.mtimeMs).toISOString() };
+            }
+          } catch { /* ignore partial line */ }
+        }
+      }
+    }
+    return null;
+  },
+  completeWake: kimiCompleteWake,
+});
+
+const desktop = Object.freeze({
+  driver,
+  receivedInput: kimiReceivedInput,
+  completeWake: kimiCompleteWake,
   async resolveRegistrations({homeDir,env,id}) {
     const wake = require('./kimi-desktop-wake.cjs');
     const agents = wake.listAgents({homeDir,env});

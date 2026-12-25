@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, registerDoorbell, ringDoorbell } = require('./plug-client.cjs');
 const { upsertTomlMcpServer, removeTomlMcpServer } = require('./mcp-config-util.cjs');
+const { createRuntimeDriver, normalizeInspectResult, readTranscriptTailLines } = require('./runtime-driver-contract.cjs');
+const { discoverInstallationCredentialFiles } = require('./profile-discovery.cjs');
 
 const MARKER = 'nlc-node-central-client:v1';
 
@@ -254,10 +256,10 @@ function desktopChats({ homeDir = os.homedir(), env = process.env, platform = pr
   }
   if (!rows.length) return [];
   let targetDir;
-  try { targetDir = stageDoorbellFiles(stateRoot, ['codex-desktop-wake.cjs', 'codex-desktop-session.cjs']); } catch { return []; }
+  try { targetDir = stageDoorbellFiles(stateRoot, ['codex-desktop-wake.cjs', 'codex-desktop-session.cjs', 'session-bindings.cjs', 'profile-discovery.cjs', 'runtime-driver-contract.cjs']); } catch { return []; }
   const script = path.join(targetDir, 'codex-desktop-wake.cjs');
   const wakeEnv = { NLC_NODE_STATE_ROOT: stateRoot };
-  for (const key of ['CODEX_HOME', 'HOME', 'USERPROFILE', 'NLC_CODEX_STATE_DB', 'NLC_CODEX_AGENT_RECORDS_FILE', 'NLC_CODEX_APP_TOOLS_PIPE', 'CODEX_APP_TOOLS_SOCKET_DIR', 'CODEX_APP_TOOLS_TOKEN', 'NLC_AGENTMAIL_ENROLLMENT_DIR']) {
+  for (const key of ['CODEX_HOME', 'NLC_CENTRAL_CREDENTIAL_DIR', 'HOME', 'USERPROFILE', 'NLC_CODEX_STATE_DB', 'NLC_CODEX_AGENT_RECORDS_FILE', 'NLC_CODEX_APP_TOOLS_PIPE', 'CODEX_APP_TOOLS_SOCKET_DIR', 'CODEX_APP_TOOLS_TOKEN', 'NLC_AGENTMAIL_ENROLLMENT_DIR']) {
     if (typeof env[key] === 'string' && env[key]) wakeEnv[key] = env[key];
   }
   return rows.map((row) => ({ ...row, command: runner.file, args: [...runner.prefix, script], env: wakeEnv, timeoutMs: 45000 }));
@@ -301,8 +303,87 @@ function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir(), env = pr
   });
 }
 
+function codexReceivedInput(row, marker) {
+  const p = row?.payload;
+  if (row?.type === 'event_msg' && p?.type === 'user_message') return typeof p.message === 'string' && p.message.includes(marker);
+  if (row?.type === 'response_item' && p?.type === 'message' && p.role === 'user' &&
+    Array.isArray(p.content) && p.content.some(part => part?.type === 'input_text' && typeof part.text === 'string' && part.text.includes(marker))) {
+    return true;
+  }
+  if (row?.type === 'response_item' && p?.type === 'function_call_output' &&
+    p.namespace === 'codex_app' && p.name === 'send_message_to_thread' &&
+    typeof p.output === 'string' && p.output.startsWith('<codex_delegation>') &&
+    /<source_thread_id>[0-9a-f-]{36}<\/source_thread_id>/i.test(p.output)) {
+    const start = p.output.indexOf('<input>');
+    const end = p.output.lastIndexOf('</input>');
+    if (start >= 0 && end > start) {
+      const body = p.output.slice(start + 7, end).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+      return body.includes(marker);
+    }
+  }
+  return false;
+}
+
+function codexCompleteWake(row) {
+  if (!row.receiptFile) return false;
+  try { return fs.statSync(row.receiptFile).isFile(); } catch { return false; }
+}
+
+const driver = createRuntimeDriver({
+  runtime: 'codex',
+  discover(ctx = {}) {
+    return allCodexAgents(ctx).map((row) => ({ ...row, runtime: 'codex' }));
+  },
+  async inspect(ctx = {}) {
+    const rows = await require('./codex-desktop-session.cjs').inspectSessions(ctx);
+    if (!Array.isArray(rows)) return null;
+    const nonSub = rows.filter((row) => row && !row.isSubagent);
+    const matched = (ctx.agentId ? nonSub.find((row) => row.agentId === ctx.agentId) : null)
+      || (ctx.sessionId ? nonSub.find((row) => row.sessionId === ctx.sessionId) : null)
+      || null;
+    return matched ? normalizeInspectResult(matched) : null;
+  },
+  async wake(packet, ctx = {}) {
+    if (ctx && ctx.headless === true) {
+      return require('./codex-headless-wake.cjs').wake({ packet, ...ctx });
+    }
+    const headless = headlessWorkers(ctx).some((row) => row.agentId === packet?.agentId);
+    if (headless && !desktopChats(ctx).some((row) => row.agentId === packet?.agentId)) {
+      return require('./codex-headless-wake.cjs').wake({ packet, ...ctx });
+    }
+    return require('./codex-desktop-wake.cjs').wake({ packet, ...ctx });
+  },
+  verifyReceipt({ row, marker, file, maxBytes } = {}) {
+    if (!marker) return null;
+    if (row) {
+      if (!codexReceivedInput(row, marker)) return null;
+      const stamp = Date.parse(row.timestamp);
+      return { verified: true, at: new Date(Number.isFinite(stamp) ? stamp : Date.now()).toISOString() };
+    }
+    if (typeof file === 'string' && file) {
+      const tail = readTranscriptTailLines(file, maxBytes !== undefined ? { maxBytes } : undefined);
+      if (tail) {
+        for (const line of tail.lines) {
+          if (!line.includes(marker)) continue;
+          try {
+            const parsed = JSON.parse(line);
+            if (codexReceivedInput(parsed, marker)) {
+              const stamp = Date.parse(parsed.timestamp);
+              return { verified: true, at: new Date(Number.isFinite(stamp) ? stamp : tail.mtimeMs).toISOString() };
+            }
+          } catch { /* ignore partial line */ }
+        }
+      }
+    }
+    return null;
+  },
+  claimsWake(name) { return require('./codex-desktop-session.cjs').isCodexFamilyRuntime(name); },
+  completeWake: codexCompleteWake,
+});
+
 // BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
+  driver,
   places({ homeDir, platform, env }) {
     const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
     const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
@@ -311,31 +392,10 @@ const desktop = Object.freeze({
       : platform === 'win32' ? [path.join(local, 'OpenAI', 'Codex'), path.join(local, 'Programs', 'Codex'), path.join(local, 'Codex')] : [])];
   },
   configRoot({ homeDir, env }) { return env.CODEX_HOME || path.join(homeDir, '.codex'); },
+  credentialFiles(where) { return discoverInstallationCredentialFiles(where); },
   installerArgs(where) { const codex = findCodexExecutable(where); return codex ? ['--codex-executable', codex] : []; },
-  receivedInput(row, marker) {
-    const p = row?.payload;
-    if (row?.type === 'event_msg' && p?.type === 'user_message') return typeof p.message === 'string' && p.message.includes(marker);
-    if (row?.type === 'response_item' && p?.type === 'message' && p.role === 'user' &&
-      Array.isArray(p.content) && p.content.some(part => part?.type === 'input_text' && typeof part.text === 'string' && part.text.includes(marker))) {
-      return true;
-    }
-    if (row?.type === 'response_item' && p?.type === 'function_call_output' &&
-      p.namespace === 'codex_app' && p.name === 'send_message_to_thread' &&
-      typeof p.output === 'string' && p.output.startsWith('<codex_delegation>') &&
-      /<source_thread_id>[0-9a-f-]{36}<\/source_thread_id>/i.test(p.output)) {
-      const start = p.output.indexOf('<input>');
-      const end = p.output.lastIndexOf('</input>');
-      if (start >= 0 && end > start) {
-        const body = p.output.slice(start + 7, end).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-        return body.includes(marker);
-      }
-    }
-    return false;
-  },
-  completeWake(row) {
-    if (!row.receiptFile) return false;
-    try { return fs.statSync(row.receiptFile).isFile(); } catch { return false; }
-  },
+  receivedInput: codexReceivedInput,
+  completeWake: codexCompleteWake,
   claimsWake(name) { return require('./codex-desktop-session.cjs').isCodexFamilyRuntime(name); },
   agents({ homeDir, env, platform, stateRoot }) { return allCodexAgents({ homeDir, env, platform, stateRoot }); },
   applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./codex-desktop-session.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },

@@ -10,6 +10,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, ringDoorbell } = require('./plug-client.cjs');
 const { upsertJsonMcpServer, removeJsonMcpServer } = require('./mcp-config-util.cjs');
+const { createRuntimeDriver, normalizeInspectResult } = require('./runtime-driver-contract.cjs');
+const { discoverInstallationCredentialFiles } = require('./profile-discovery.cjs');
 
 const NATIVE_TO_PORT = Object.freeze({
   PreInvocation: 'UserPromptSubmit',
@@ -129,14 +131,45 @@ function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir() } = {}) {
   });
 }
 
-const desktop = Object.freeze({
-  agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
-  completeWake(row) {
-    return Boolean(row.receiptFile && path.basename(row.receiptFile) === row.sessionId + '.db' && fs.existsSync(row.receiptFile));
+function antigravityCompleteWake(row) {
+  return Boolean(row.receiptFile && path.basename(row.receiptFile) === row.sessionId + '.db' && fs.existsSync(row.receiptFile));
+}
+
+const driver = createRuntimeDriver({
+  runtime: 'antigravity',
+  discover(ctx = {}) {
+    return desktopAgents(ctx).map((row) => ({ ...row, runtime: 'antigravity' }));
   },
+  async inspect(ctx = {}) {
+    const rows = await require('./antigravity-desktop-wake.cjs').inspectSessions(ctx);
+    if (!Array.isArray(rows)) return null;
+    const nonSub = rows.filter((row) => row && !row.isSubagent);
+    const matched = (ctx.agentId ? nonSub.find((row) => row.agentId === ctx.agentId) : null)
+      || (ctx.sessionId ? nonSub.find((row) => row.sessionId === ctx.sessionId) : null)
+      || null;
+    return matched ? normalizeInspectResult(matched) : null;
+  },
+  async wake(packet, ctx = {}) {
+    return require('./antigravity-desktop-wake.cjs').wake({ packet, ...ctx });
+  },
+  verifyReceipt(ctx = {}) {
+    const found = require('./antigravity-desktop-wake.cjs').findReceipt(ctx);
+    return found && Number.isFinite(Date.parse(found.at)) ? { verified: true, at: found.at } : null;
+  },
+  completeWake: antigravityCompleteWake,
+});
+
+const desktop = Object.freeze({
+  driver,
+  agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  completeWake: antigravityCompleteWake,
   findReceipt(args) { return require('./antigravity-desktop-wake.cjs').findReceipt(args); },
   inspectSessions(args) { return require('./antigravity-desktop-wake.cjs').inspectSessions(args); },
   credentialFile(args) { return require('./antigravity-desktop-wake.cjs').credentialFile(args); },
+  credentialFiles(args) {
+    const primary = require('./antigravity-desktop-wake.cjs').credentialFile(args);
+    return [...new Set([primary, ...discoverInstallationCredentialFiles(args)].filter(Boolean))];
+  },
   registerOpenskyMcp,
   unregisterOpenskyMcp,
   protectedProcesses: Object.freeze({

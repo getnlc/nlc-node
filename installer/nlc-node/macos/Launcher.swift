@@ -132,6 +132,8 @@ func installLaunchAtLogin() {
         "Label": launchAgentLabel,
         "ProgramArguments": [executable, "--background"],
         "RunAtLoad": true,
+        "KeepAlive": ["SuccessfulExit": false],
+        "ThrottleInterval": 5,
         "LimitLoadToSessionType": "Aqua",
         "ProcessType": "Interactive",
     ]

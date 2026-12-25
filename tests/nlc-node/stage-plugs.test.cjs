@@ -7,7 +7,7 @@ const { planExtras } = require('../../scripts/nlc-node/build-payload.cjs');
 const { listPlugs } = require('../../lib/nlc-node/plug-registry.cjs');
 const SOURCE = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transport', 'plugs');
 const noTools = { ffmpegDir: '', whisperDir: '', raeaDir: '', centralTransportDir: '', centralRuntimePath: '' };
-for (const [target, resource] of [['windows-x64', false], ['macos-arm64', true], ['macos-x64', true]]) {
+for (const [target, resource] of [['windows-x64', false], ['macos-arm64', true], ['macos-x64', true], ['linux-x64', false], ['linux-arm64', false]]) {
   test('a ' + target + ' build with no private Central package still carries every plug file', () => {
     const extras = planExtras({ target, ...noTools }).filter((entry) => entry.rel.startsWith('central-transport/plugs/'));
     const staged = extras.map((entry) => entry.rel.slice('central-transport/plugs/'.length)).sort();

@@ -74,6 +74,9 @@ test('static guard: claude-desktop-session and claude-desktop-wake contain zero 
     path.join(PLUGS, 'claude-desktop-wake.cjs'),
     path.join(PLUGS, 'codex-desktop-session.cjs'),
     path.join(PLUGS, 'codex-desktop-wake.cjs'),
+    path.join(PLUGS, 'session-bindings.cjs'),
+    path.join(PLUGS, 'profile-discovery.cjs'),
+    path.join(PLUGS, 'runtime-driver-contract.cjs'),
   ];
   for (const file of sessionFiles) {
     const src = fs.readFileSync(file, 'utf8');
@@ -91,6 +94,9 @@ test('static guard: plugs, mail.cjs, and carrier-receiver-provider.cjs have no s
     path.join(PLUGS, 'codex-desktop-session.cjs'),
     path.join(PLUGS, 'codex-desktop-wake.cjs'),
     path.join(PLUGS, 'codex-plug.cjs'),
+    path.join(PLUGS, 'session-bindings.cjs'),
+    path.join(PLUGS, 'profile-discovery.cjs'),
+    path.join(PLUGS, 'runtime-driver-contract.cjs'),
     path.join(ROOT, 'lib', 'nlc-node', 'mail.cjs'),
     path.join(ROOT, 'lib', 'carrier-receiver-provider.cjs'),
   ];

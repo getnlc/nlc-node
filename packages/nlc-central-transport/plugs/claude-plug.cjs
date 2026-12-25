@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, registerDoorbell, ringDoorbell } = require('./plug-client.cjs');
 const { upsertJsonMcpServer, removeJsonMcpServer } = require('./mcp-config-util.cjs');
+const { createRuntimeDriver, normalizeInspectResult, readTranscriptTailLines } = require('./runtime-driver-contract.cjs');
+const { discoverInstallationCredentialFiles } = require('./profile-discovery.cjs');
 
 const MARKER = 'nlc-node-central-client:v1';
 
@@ -57,8 +59,8 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
   if (!agents.length) return [];
   const script = path.join(stateRoot, 'doorbell', 'claude-desktop-wake.cjs');
   try {
-    // The wake script and the bundled session module are written side by side, so the script finds the module wherever Node runs it.
-    for (const file of ['claude-desktop-wake.cjs', 'claude-desktop-session.cjs']) {
+    // The wake script and its built-in-only helpers are written side by side, so the script finds them wherever Node runs it.
+    for (const file of ['claude-desktop-wake.cjs', 'claude-desktop-session.cjs', 'session-bindings.cjs', 'profile-discovery.cjs', 'runtime-driver-contract.cjs']) {
       const source = fs.readFileSync(path.join(__dirname, file), 'utf8');
       const target = path.join(path.dirname(script), file);
       let current = null; try { current = fs.readFileSync(target, 'utf8'); } catch { /* first time */ }
@@ -66,7 +68,7 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
     }
   } catch { return []; }
   const wakeEnv = { NLC_NODE_STATE_ROOT: stateRoot };
-  for (const name of ['NLC_DESKTOP_HOOKS_DIR', 'NLC_CLAUDE_BINDINGS_DIR', 'NLC_CLAUDE_SESSIONS_DIR', 'CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
+  for (const name of ['NLC_DESKTOP_HOOKS_DIR', 'NLC_CLAUDE_BINDINGS_DIR', 'NLC_CLAUDE_SESSIONS_DIR', 'CLAUDE_CONFIG_DIR', 'NLC_CENTRAL_CREDENTIAL_DIR', 'HOME', 'USERPROFILE']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
   return agents.map((agent) => ({ ...agent, command: runner.file, args: [...runner.prefix, script], env: wakeEnv, timeoutMs: 30000 }));
 }
 
@@ -242,21 +244,72 @@ function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir(), platform
   };
 }
 
-// BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
-const desktop = Object.freeze({
-  // Imported registrations are lookup hints only. A sibling plug may not replace this runtime.
-  receivedInput(row, marker, sessionId) {
-    if (row?.type !== 'user' || row.isSidechain || (row.sessionId && row.sessionId !== sessionId) ||
-        (row.message?.role != null && row.message.role !== 'user')) return false;
-    const content = row.message?.content ?? row.text;
-    return typeof content === 'string' ? content.includes(marker) :
-      Array.isArray(content) && content.some(part => part?.type === 'text' && part.text?.includes(marker));
+function claudeReceivedInput(row, marker, sessionId) {
+  if (row?.type !== 'user' || row.isSidechain || (row.sessionId && row.sessionId !== sessionId) ||
+      (row.message?.role != null && row.message.role !== 'user')) return false;
+  const content = row.message?.content ?? row.text;
+  return typeof content === 'string' ? content.includes(marker) :
+    Array.isArray(content) && content.some(part => part?.type === 'text' && part.text?.includes(marker));
+}
+
+function claudeCompleteWake(row) {
+  if (!row.receiptFile || path.basename(row.receiptFile) !== row.sessionId + '.jsonl') return false;
+  try { return fs.statSync(row.receiptFile).isFile(); } catch { return false; }
+}
+
+const driver = createRuntimeDriver({
+  runtime: 'claude',
+  discover(ctx = {}) {
+    return desktopAgents(ctx).map((row) => ({ ...row, runtime: 'claude' }));
   },
-  completeWake(row) {
-    if (!row.receiptFile || path.basename(row.receiptFile) !== row.sessionId + '.jsonl') return false;
-    try { return fs.statSync(row.receiptFile).isFile(); } catch { return false; }
+  async inspect(ctx = {}) {
+    const rows = await require('./claude-desktop-session.cjs').inspectSessions(ctx);
+    if (!Array.isArray(rows)) return null;
+    const nonSub = rows.filter((row) => row && !row.isSubagent);
+    const matched = (ctx.agentId ? nonSub.find((row) => row.agentId === ctx.agentId) : null)
+      || (ctx.sessionId ? nonSub.find((row) => row.sessionId === ctx.sessionId) : null)
+      || null;
+    return matched ? normalizeInspectResult(matched) : null;
+  },
+  async wake(packet, ctx = {}) {
+    return require('./claude-desktop-wake.cjs').wake({ packet, ...ctx });
+  },
+  verifyReceipt({ row, marker, sessionId, file, maxBytes } = {}) {
+    if (!marker) return null;
+    if (row) {
+      if (!claudeReceivedInput(row, marker, sessionId)) return null;
+      const stamp = Date.parse(row.timestamp);
+      return { verified: true, at: new Date(Number.isFinite(stamp) ? stamp : Date.now()).toISOString() };
+    }
+    if (typeof file === 'string' && file) {
+      const tail = readTranscriptTailLines(file, maxBytes !== undefined ? { maxBytes } : undefined);
+      if (tail) {
+        for (const line of tail.lines) {
+          if (!line.includes(marker)) continue;
+          try {
+            const parsed = JSON.parse(line);
+            if (claudeReceivedInput(parsed, marker, sessionId)) {
+              const stamp = Date.parse(parsed.timestamp);
+              return { verified: true, at: new Date(Number.isFinite(stamp) ? stamp : tail.mtimeMs).toISOString() };
+            }
+          } catch { /* ignore partial line */ }
+        }
+      }
+    }
+    return null;
   },
   claimsWake(name) { return require('./claude-desktop-session.cjs').isClaudeFamilyRuntime(name); },
+  completeWake: claudeCompleteWake,
+});
+
+// BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
+const desktop = Object.freeze({
+  driver,
+  // Imported registrations are lookup hints only. A sibling plug may not replace this runtime.
+  receivedInput: claudeReceivedInput,
+  completeWake: claudeCompleteWake,
+  claimsWake(name) { return require('./claude-desktop-session.cjs').isClaudeFamilyRuntime(name); },
+  credentialFiles(where) { return discoverInstallationCredentialFiles(where); },
   places({ homeDir, platform, env }) {
     const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
     const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
