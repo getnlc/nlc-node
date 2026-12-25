@@ -57,12 +57,12 @@ function deliverPort({ stateRoot, port, plug, input, host = {}, credentialFile, 
   });
 }
 
-function registerDoorbell({ stateRoot, agentId, command, args = [], cwd, env, timeoutMs, fetchImpl }) {
+function registerDoorbell({ stateRoot, agentId, fetchImpl }) {
   return requestNode('/v1/doorbell/register', {
     method: 'POST',
     stateRoot,
     fetchImpl,
-    body: { agentId, command, args, cwd, env, timeoutMs },
+    body: { agentId },
   });
 }
 

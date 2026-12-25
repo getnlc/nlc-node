@@ -13,7 +13,11 @@ function fixture(t, files) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-headless-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const dir = path.join(base, '.codex', 'gateway-runtime', 'agentmail-desktop-ingress'), stateRoot = path.join(base, 'state');
   fs.mkdirSync(dir, { recursive: true }); fs.mkdirSync(stateRoot);
-  for (const [id, body] of Object.entries(files)) fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify(body));
+  for (const [id, body] of Object.entries(files)) {
+    const rolloutPath=path.join(base,'rollout-'+id+'.jsonl');
+    fs.writeFileSync(rolloutPath,JSON.stringify({type:'session_meta',payload:{id}})+'\n');
+    fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({...body,rolloutPath}));
+  }
   const credDir = path.join(base, '.codex', 'nlc-central-v2', 'credentials'); fs.mkdirSync(credDir, { recursive: true });
   fs.writeFileSync(path.join(credDir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
   const started = [];
@@ -53,4 +57,17 @@ test('the wake command hands the message to the installed desktop ingress and ex
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(hooks, 'got.json'), 'utf8')), [{ taskId: W, agentId: W, placement: 'cli' }, 'hello']);
   await assert.rejects(wake({ packet: { agentId: W, message: 'no' }, hooksDir: hooks }), (e) => e.notSubmitted === true);
   await assert.rejects(wake({ packet: { agentId: W, message: 'x' }, hooksDir: path.join(hooks, 'none') }), (e) => e.notSubmitted === true);
+});
+
+test('registration only accepts a rollout belonging to the enrolled worker and preserves a prior verified mapping',async t=>{
+  const f=fixture(t,{[W]:config(W)});
+  const request=()=>f.connector.service.handleDoorbell('register',{agentId:W});
+  assert.ok((await request()).ok);
+  const file=path.join(f.dir,W+'.json');
+  const rolloutPath=JSON.parse(fs.readFileSync(file)).rolloutPath;
+  const saved=()=>JSON.parse(fs.readFileSync(path.join(path.dirname(rolloutPath),'state','doorbell.json'))).agents[W];
+  assert.equal(saved().receiptFile,rolloutPath);
+  fs.writeFileSync(rolloutPath,JSON.stringify({type:'session_meta',payload:{id:X}})+'\n');
+  await assert.rejects(request(),error=>error.status===400);
+  assert.equal(saved().sessionId,W);
 });

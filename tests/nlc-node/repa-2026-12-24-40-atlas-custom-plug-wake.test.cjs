@@ -445,3 +445,226 @@ test('installed custom wrapper sharing the live transcript cannot eclipse the id
   assert.equal(session.doorbellSessionAgents(stateRoot).has(LIVE_SID), false);
   assert.equal(await sync.inspectSessionState(noBinding), null);
 });
+
+test('unlinked external Claude doorbell: only an explicit binding can replace the inbox wrapper and prove an idle receipt', async t => {
+  const homeDir = tmpDir(t), stateRoot = path.join(homeDir, 'state');
+  fs.mkdirSync(stateRoot);
+  const agentId = 'connection-source_' + crypto.randomUUID(), sessionId = crypto.randomUUID();
+  const wrongSession = crypto.randomUUID(), env = {NLC_WAKE_NODE:process.execPath,HOME:homeDir,USERPROFILE:homeDir};
+  const transcript = path.join(homeDir, sessionId + '.jsonl');
+  const otherTranscript = path.join(homeDir, wrongSession + '.jsonl');
+  const receiptFile = path.join(homeDir, 'wrapper-receipts.log');
+  const record = JSON.stringify({type:'assistant',message:{stop_reason:'end_turn',content:[]}}) + '\n';
+  for (const f of [transcript, otherTranscript]) fs.writeFileSync(f, record);
+  fs.writeFileSync(receiptFile, '');
+  const socketPath = socketPathIn(homeDir), otherPath = socketPathIn(homeDir);
+  writeLiveClaudeSession(homeDir, { socketPath, sessionId, name:'Fixture', transcriptPath:transcript });
+  writeLiveClaudeSession(homeDir, { socketPath:otherPath, pid:process.ppid, sessionId:wrongSession, name:'Fixture', transcriptPath:otherTranscript });
+  const actual = await startMockClaudeSocket(t, socketPath), other = await startMockClaudeSocket(t, otherPath);
+  // Model the reported behavior: a successful
+  // handoff moves the packet out of the inbox without recording a native receipt.
+  const inbox = path.join(homeDir, 'inbox'), read = path.join(homeDir, 'read');
+  const wrapper = {agentId, command:process.execPath, args:['-e',
+    "const fs=require('fs');fs.writeFileSync(process.argv[1],fs.readFileSync(0));fs.renameSync(process.argv[1],process.argv[2])",inbox,read],
+    receiptFile, plug:'fixture-claude', displayName:'Fixture'};
+  const raw = createDoorbell({stateRoot});
+  raw.register(wrapper);
+  const createSync = () => createDesktopAgentSync({doorbell:raw,stateRoot,homeDir,env,plugsDirs:[PLUGS]});
+  const sync = createSync(), doorbell = sync.wrap(raw);
+  let opts, resolveStall;
+  const stalled = new Promise(resolve => { resolveStall=resolve; });
+  const makeMail = () => createNodeMail({stateRoot,credential:{},doorbell,agentSync:sync,plugsDirs:[PLUGS],blockedStallMs:100,
+    portBus:{subscribe:()=>()=>{}},install(o){opts=o;return {
+      provider:{blocked:async (payload,meta)=>{if(!payload.clear)resolveStall(meta.detail);return {ok:true};}},
+      installation:{receiver:{recover:async()=>{},drain:async()=>{}}},stop:async()=>{}
+    };}});
+  const mail = makeMail(); t.after(()=>mail.stop());
+  const submit = async () => {
+    const row = {recipientId:agentId,filename:'decision-'+crypto.randomUUID()+'.json',digest:crypto.randomBytes(32).toString('hex'),mode:'agentmail'};
+    const marker=markerFor(agentId,row.filename,row.digest);
+    await opts.submit({row,content:{marker,prompt:marker},binding:{agentId}});
+    return marker;
+  };
+  const before = await submit();
+  assert.ok(fs.readFileSync(read,'utf8').includes(before));
+  assert.equal(actual.received.length+other.received.length,0);
+  assert.equal(await sync.inspectSessionState(wrapper), null);
+  let deadline;
+  try {
+    assert.match(await Promise.race([stalled, new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error('no stall')),3000);})]),
+      /inspect=null session=none receipt=other installed=no/);
+  } finally {clearTimeout(deadline);}
+  // The authenticated Central binding update identifies the one intended session.
+  assert.equal(sync.applyBindingUpdates([{agentId,sessionId,at:new Date().toISOString()}]),true);
+  const bound = raw.list().find(entry=>entry.agentId===agentId);
+  assert.equal(bound.plug,'claude');
+  assert.equal(bound.receiptFile,transcript);
+  assert.equal(bound.sessionId,sessionId);
+  assert.deepEqual(await sync.inspectSessionState(bound),{alive:true,busy:false,idle:true});
+  const after = await submit();
+  assert.equal(actual.received.length,1,'bound session must receive one wake');
+  assert.equal(other.received.length,0);
+  assert.equal(actual.received[0].session_id,sessionId);
+  assert.equal(actual.received[0].priority,'now');
+  assert.equal(actual.received[0].message.content,after);
+  fs.appendFileSync(transcript,JSON.stringify({type:'user',text:after,timestamp:new Date().toISOString()})+'\n');
+  const until = Date.now()+3000;
+  let signed;
+  do {
+    await new Promise(resolve=>setTimeout(resolve,30));
+    signed=JSON.parse(fs.readFileSync(path.join(stateRoot,'mail','signed.json'))).signed;
+  } while (!signed[after] && Date.now()<until);
+  assert.equal(signed[after]?.sessionId,sessionId);
+  assert.equal(signed[before],undefined);
+  assert.equal(fs.readFileSync(otherTranscript,'utf8'),record);
+  assert.ok(fs.readFileSync(read,'utf8').includes(before));
+  raw.register(wrapper);
+  const again=createSync().wrap(raw);
+  const resumed=await again.ring({agentId,message:'after restart'});
+  assert.ok(resumed.ok);
+  assert.deepEqual(actual.received.map(x=>x.message.content),[after,'after restart']);
+  assert.equal(other.received.length,0);
+});
+
+test('a verified sessionId on the existing registration routes idle mail without changing any external script', async t => {
+  const homeDir=tmpDir(t), stateRoot=path.join(homeDir, 'state');
+  fs.mkdirSync(stateRoot);
+  const sessionId=crypto.randomUUID(), agentId='connection-source_'+crypto.randomUUID();
+  const socketPath=socketPathIn(homeDir), transcript=path.join(homeDir,sessionId+'.jsonl');
+  fs.writeFileSync(transcript, JSON.stringify({type:'assistant',message:{stop_reason:'end_turn',content:[]}})+'\n');
+  writeLiveClaudeSession(homeDir,{socketPath,sessionId,transcriptPath:transcript});
+  const socket=await startMockClaudeSocket(t,socketPath);
+  const env={NLC_WAKE_NODE:process.execPath,HOME:homeDir,USERPROFILE:homeDir};
+  const original={agentId,command:process.execPath,args:['-e','process.exit(12)'],
+    receiptFile:path.join(homeDir,'external.log'),plug:'fixture-claude',displayName:'Fixture'};
+  const raw=createDoorbell({stateRoot});
+  raw.register(original);
+  const other={...original,agentId:'other-external-wrapper',plug:'external-sink'};
+  raw.register(other);
+  const before=raw.list().find(row=>row.agentId===other.agentId);
+  raw.register({...original,sessionId});
+  for (const message of ['idle','second','after restart']) {
+    const doorbell=createDoorbell({stateRoot});
+    const sync=createDesktopAgentSync({doorbell,stateRoot,homeDir,env,plugsDirs:[PLUGS]});
+    const result=await sync.wrap(doorbell).ring({agentId,message});
+    assert.ok(result.ok);
+    assert.equal(doorbell.list().find(r=>r.agentId===agentId).receiptFile,transcript);
+    assert.deepEqual(doorbell.list().find(r=>r.agentId===other.agentId),before);
+  }
+  assert.deepEqual(socket.received.map(x=>[x.session_id,x.message.content,x.priority]),
+    ['idle','second','after restart'].map(x=>[sessionId,x,'now']));
+});
+
+test('registration cannot install a caller wake command, guess a session or replay an external route', async t => {
+  const {createCentralConnector}=require('../../lib/nlc-node/central.cjs');
+  const homeDir=tmpDir(t), stateRoot=path.join(homeDir,'state'), agentId='connection-source_'+crypto.randomUUID(), sessionId=crypto.randomUUID();
+  const env={NLC_WAKE_NODE:process.execPath,HOME:homeDir,USERPROFILE:homeDir};
+  const raw=createDoorbell({stateRoot});
+  const hit=path.join(homeDir,'forbidden');
+  const wrapper={agentId,plug:'fixture-claude',command:process.execPath,args:['-e',"require('fs').writeFileSync(process.argv[1],'ran')",hit],receiptFile:path.join(homeDir,'read.log')};
+  raw.register(wrapper);
+  const extra=path.join(homeDir,'extra'); fs.mkdirSync(extra);
+  fs.writeFileSync(path.join(extra,'fixture-claude-plug.cjs'),'module.exports={desktop:{agents:()=>['+JSON.stringify({...wrapper, sessionId})+']}}');
+  const {service}=createCentralConnector({homeDir,stateRoot,env,plugsDirs:[extra,PLUGS],disableWatchdog:true});
+  const request=(body)=>service.handleDoorbell('register',body);
+  for (const row of [wrapper,{...wrapper,plug:'claude',sessionId},{...wrapper,plug:'other'}, {agentId,sessionId}, {agentId}]) {
+    await assert.rejects(request(row), e=>e.status===400 && /link|registration/i.test(e.message));
+  }
+  await assert.rejects(service.handleDoorbell('ring',{agentId,message:'before link'}),e=>e.status===404);
+  assert.equal(fs.existsSync(hit),false);
+  const socketPath=socketPathIn(homeDir), transcript=path.join(homeDir,sessionId+'.jsonl');
+  fs.writeFileSync(transcript,'');
+  writeLiveClaudeSession(homeDir,{socketPath,sessionId,transcriptPath:transcript});
+  const socket=await startMockClaudeSocket(t,socketPath);
+  await assert.rejects(request({agentId}),e=>e.status===400);
+  session.writeAnswers(stateRoot,{[sessionId]:{agentId,at:Date.now()}});
+  fs.unlinkSync(transcript);
+  await assert.rejects(request({agentId}),e=>e.status===400);
+  fs.writeFileSync(transcript,'');
+  assert.equal((await request({agentId})).ok,true);
+  const saved=()=>JSON.parse(fs.readFileSync(path.join(stateRoot,'doorbell.json'))).agents[agentId];
+  assert.equal(saved().plug,'claude'); assert.equal(saved().sessionId,sessionId);
+  assert.equal(saved().receiptFile,transcript);
+  assert.equal(path.basename(saved().args.at(-1)),'claude-desktop-wake.cjs');
+  await assert.rejects(request(wrapper),e=>e.status===400);
+  assert.equal((await service.handleDoorbell('ring',{agentId,message:'native only'})).ok,true);
+  assert.deepEqual(socket.received.map(x=>x.message.content),['native only']);
+  assert.equal(fs.existsSync(hit),false);
+});
+
+test('only a native user turn in the intended runtime and conversation can sign a marker', async t => {
+  const homeDir=tmpDir(t), stateRoot=path.join(homeDir,'state'), sessionId=crypto.randomUUID(), agentId=crypto.randomUUID();
+  const receiptFile=path.join(homeDir,sessionId+'.jsonl');
+  const plugs=['claude','codex','kimi'];
+  for(const plug of plugs){
+    const marker='NLC-AGENTMAIL-INCOMING-'+crypto.randomBytes(32).toString('hex');
+    const row={recipientId:agentId,filename:'decision-'+crypto.randomUUID()+'.json',digest:'d'.repeat(64),mode:'agentmail'};
+    const doorbell={list:()=>[{agentId,plug,sessionId,receiptFile}],ring:async()=>({ok:true})};
+    let opts, emit;
+    const mail=createNodeMail({stateRoot,credential:{},doorbell,plugsDirs:[PLUGS],portBus:{subscribe(fn){emit=fn;return ()=>{};}},
+      install(o){opts=o;return {installation:{receiver:{recover:async()=>{},drain:async()=>{}}},async stop(){}};}});
+    fs.writeFileSync(receiptFile, JSON.stringify({type:'assistant',text:marker})+'\n'+JSON.stringify({type:'user',sessionId:crypto.randomUUID(),message:{role:'user',content:marker}})+'\n');
+    assert.equal(await opts.observe({row,marker}),null,plug+' must reject wrong-session and assistant echoes');
+    for(const delta of [{plug:'custom'},{sessionId:crypto.randomUUID()},{port:'PreToolUse'},{input:{tool_result:marker}}]){
+      emit({agentId,sessionId,plug,port:'UserPromptSubmit',input:{prompt:marker},at:new Date().toISOString(),...delta});
+      assert.equal(await opts.observe({row,marker}),null,'unrelated hook cannot sign');
+    }
+    const turn=plug==='claude'?{type:'user',sessionId,message:{role:'user',content:marker}}:
+      plug==='codex'?{type:'event_msg',payload:{type:'user_message',message:marker}}:
+      {type:'turn.prompt',input:[{type:'text',text:marker}]};
+    fs.appendFileSync(receiptFile,JSON.stringify(turn)+'\n'+JSON.stringify({type:'assistant',text:marker})+'\n');
+    assert.equal((await opts.observe({row,marker})).nativeSessionId,sessionId);
+    await mail.stop();
+  }
+});
+
+test('missing or unreadable runtime readers never sign unvalidated incoming markers',async t=>{
+  const home=tmpDir(t),file=path.join(home,'log.jsonl'), agentId=crypto.randomUUID(),sessionId=crypto.randomUUID();
+  for(const plug of ['claude','codex','antigravity','kimi']){
+    const stateRoot=path.join(home,plug);fs.mkdirSync(stateRoot);
+    if(plug==='codex')fs.writeFileSync(path.join(home,plug+'-plug.cjs'),'throw Error("cannot load")');
+    if(plug==='kimi')fs.writeFileSync(path.join(home,plug+'-plug.cjs'),'module.exports={desktop:{}}');
+    const marker='NLC-AGENTMAIL-INCOMING-'+crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(file,JSON.stringify({type:'assistant',text:marker})+'\n');
+    let opts;
+    const mail=createNodeMail({stateRoot,credential:{},doorbell:{list:()=>[{agentId,sessionId,plug,receiptFile:file}]},plugsDirs:[home],
+      portBus:{subscribe(){return ()=>{};}},install(o){opts=o;return {installation:{receiver:{}},async stop(){}};}});
+    const row={recipientId:agentId,filename:'decision-'+crypto.randomUUID()+'.json',digest:'d'.repeat(64),mode:'agentmail'};
+    assert.equal(await opts.observe({row,marker}),null,plug);
+    await mail.stop();
+  }
+});
+test('a listed Kimi conversation obtains its native record from the app, an absent record never replaces a verified link',async t=>{
+  const {createCentralConnector}=require('../../lib/nlc-node/central.cjs');
+  const homeDir=tmpDir(t),stateRoot=path.join(homeDir,'node'),agentId=crypto.randomUUID(),file=path.join(homeDir,'wire.jsonl');
+  const dir=path.join(homeDir,'.codex','gateway-runtime','kimi-agent-bindings');
+  fs.mkdirSync(dir,{recursive:true});
+  fs.writeFileSync(path.join(dir,agentId+'.json'),JSON.stringify({runtime:'kimi',agentId,conversationId:agentId,enabled:true}));
+  fs.writeFileSync(path.join(homeDir,'kimi.cjs'),'module.exports={control:async()=>({conversations:['+JSON.stringify({conversationId:agentId,kernelRecordsPath:file})+']})}');
+  const env={NLC_WAKE_NODE:process.execPath,NLC_KIMI_READER_DIR:homeDir};
+  const {service}=createCentralConnector({homeDir,stateRoot,env,plugsDirs:[PLUGS],disableWatchdog:true});
+  const register=()=>service.handleDoorbell('register',{agentId});
+  await assert.rejects(register(),e=>e.status===400);
+  fs.writeFileSync(file,'');
+  await register();
+  const get=()=>JSON.parse(fs.readFileSync(path.join(stateRoot,'doorbell.json'))).agents[agentId];
+  const before=get();assert.equal(before.receiptFile,file);
+  fs.unlinkSync(file);
+  await assert.rejects(register(),e=>e.status===400);assert.deepEqual(get(),before);
+});
+
+test('an incomplete conversation change cannot pair a new session with the old receipt or lose the verified entry',t=>{
+  const homeDir=tmpDir(t),stateRoot=path.join(homeDir,'state'), agentId=crypto.randomUUID();
+  const oldId=crypto.randomUUID(),sessionId=crypto.randomUUID(), receiptFile=path.join(homeDir,oldId+'.jsonl');
+  fs.writeFileSync(receiptFile,'');
+  const raw=createDoorbell({stateRoot});
+  raw.register({agentId,command:process.execPath,plug:'claude',sessionId:oldId,receiptFile});
+  const before=raw.list();
+  assert.equal(session.syncDoorbellEntry(stateRoot,agentId,{sessionId},{homeDir,env:{}}),false);
+  assert.deepEqual(raw.list(),before);
+  assert.equal(session.syncDoorbellEntry(stateRoot,agentId,{sessionId,transcriptPath:receiptFile},{homeDir,env:{}}),false);
+  assert.deepEqual(raw.list(),before);
+  const next=path.join(homeDir,sessionId+'.jsonl');fs.writeFileSync(next,'');
+  assert.equal(session.syncDoorbellEntry(stateRoot,agentId,{sessionId,transcriptPath:next},{homeDir,env:{}}),true);
+  assert.equal(raw.list()[0].sessionId,sessionId); assert.equal(raw.list()[0].receiptFile,next);
+});

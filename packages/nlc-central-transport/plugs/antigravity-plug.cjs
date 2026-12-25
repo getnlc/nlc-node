@@ -131,6 +131,9 @@ function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir() } = {}) {
 
 const desktop = Object.freeze({
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  completeWake(row) {
+    return Boolean(row.receiptFile && path.basename(row.receiptFile) === row.sessionId + '.db' && fs.existsSync(row.receiptFile));
+  },
   findReceipt(args) { return require('./antigravity-desktop-wake.cjs').findReceipt(args); },
   inspectSessions(args) { return require('./antigravity-desktop-wake.cjs').inspectSessions(args); },
   credentialFile(args) { return require('./antigravity-desktop-wake.cjs').credentialFile(args); },

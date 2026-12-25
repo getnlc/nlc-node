@@ -171,6 +171,26 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
 function enrollmentDir({ homeDir, env }) {
   return env.NLC_AGENTMAIL_ENROLLMENT_DIR || path.join(env.CODEX_HOME || path.join(homeDir, '.codex'), 'gateway-runtime', 'agentmail-desktop-ingress');
 }
+// A moved rollout can have a different filename. Use its own session header.
+function verifiedRollout(file, id) {
+  if (typeof file !== 'string' || !path.isAbsolute(file) || !file.endsWith('.jsonl')) return null;
+  let fd;
+  try {
+    fd = fs.openSync(file,'r');
+    const block = Buffer.alloc(16384);
+    let line = '';
+    while (line.length < 1024 * 1024) {
+      const count = fs.readSync(fd,block,0,block.length,null);
+      if (!count) break;
+      const end = block.subarray(0,count).indexOf(10);
+      line += block.toString('utf8',0,end < 0 ? count : end);
+      if (end >= 0) break;
+    }
+    const header = JSON.parse(line);
+    return header.type === 'session_meta' && header.payload?.id === id ? file : null;
+  } catch { return null; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
 function headlessWorkers({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
   const node = findNodeProgram({ env });
   if (!node || !stateRoot) return [];
@@ -185,7 +205,8 @@ function headlessWorkers({ homeDir = os.homedir(), env = process.env, stateRoot 
     let config; try { config = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
     if (!config || config.enabled !== true || config.taskId !== id || config.agentId !== id || (config.runtime && config.runtime !== 'codex')) continue;
     if (config.placement !== 'cli' || config.source !== 'exec' || !valid(config.workerSelection, id)) continue;
-    rows.push({ agentId: id, sessionId: id, ...(typeof config.name === 'string' && config.name.trim() ? { displayName: config.name.trim().slice(0, 200) } : {}) });
+    const receiptFile = verifiedRollout(config.rolloutPath, id);
+    rows.push({ agentId: id, sessionId: id, ...(receiptFile ? {receiptFile} : {}), ...(typeof config.name === 'string' && config.name.trim() ? { displayName: config.name.trim().slice(0, 200) } : {}) });
   }
   if (!rows.length) return [];
   const script = path.join(stateRoot, 'doorbell', 'codex-headless-wake.cjs');
@@ -239,6 +260,13 @@ const desktop = Object.freeze({
   },
   configRoot({ homeDir, env }) { return env.CODEX_HOME || path.join(homeDir, '.codex'); },
   installerArgs(where) { const codex = findCodexExecutable(where); return codex ? ['--codex-executable', codex] : []; },
+  receivedInput(row, marker) {
+    const p = row?.payload;
+    if (row?.type === 'event_msg' && p?.type === 'user_message') return typeof p.message === 'string' && p.message.includes(marker);
+    return row?.type === 'response_item' && p?.type === 'message' && p.role === 'user' &&
+      Array.isArray(p.content) && p.content.some(part => part?.type === 'input_text' && part.text?.includes(marker));
+  },
+  completeWake(row) { return Boolean(row.receiptFile); },
   agents({ homeDir, env, stateRoot }) { return headlessWorkers({ homeDir, env, stateRoot }); },
   registerOpenskyMcp,
   unregisterOpenskyMcp,

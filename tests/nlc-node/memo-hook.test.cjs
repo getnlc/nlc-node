@@ -14,7 +14,7 @@ const OTHER_DIGEST = 'b'.repeat(64);
 function fixture(t, { withHook = true, withCredential = true } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-memo-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'); fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
-  fs.writeFileSync(path.join(plugs, 'claude-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[]}};');
+  fs.writeFileSync(path.join(plugs, 'claude-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[],agents:()=>["s1",' + JSON.stringify(AGENT) + '].map(agentId=>({agentId,sessionId:"s1",command:process.execPath}))}};');
   if (withCredential) {
     const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: DIGEST, sourceId: 's', transport: 'x' }));
@@ -22,7 +22,7 @@ function fixture(t, { withHook = true, withCredential = true } = {}) {
   const asked = [];
   const createMail = () => ({ async start() {}, async stop() {}, ...(withHook ? { naturalHook: async (input) => { asked.push(input); return { hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: 'MEMO: hello' }, releasedMemos: [], surfaceReceipts: [], errors: [] }; } } : {}) });
   const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['claude'], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
-  return { connector, asked, register: () => connector.service.handleDoorbell('register', { agentId: AGENT, command: process.execPath, plug: 'claude', sessionId: 's1' }) };
+  return { connector, asked, register: () => connector.service.handleDoorbell('register', { agentId: AGENT }) };
 }
 
 function postJson(port, urlPath, payload, headers = {}) {
@@ -63,7 +63,7 @@ test('a session named by two Doorbell entries (the agent and a listing keyed by 
   const f = fixture(t); const mod = f.connector.descriptor.create(); await mod.start();
   t.after(() => mod.stop());
   // The PC Claude plug lists the session itself as an agent whose id is the session id, beside the agent it serves; the alias is registered first.
-  await f.connector.service.handleDoorbell('register', { agentId: 's1', command: process.execPath, plug: 'claude', sessionId: 's1' });
+  await f.connector.service.handleDoorbell('register', { agentId: 's1' });
   await f.register(); await new Promise((r) => setImmediate(r));
   await f.connector.service.handleMemoHook({ ...body, runtimeAgentHandle: 's1' });
   assert.equal(f.asked[0].trustedBinding.recipientId, AGENT, 'the receiver is asked for the agent, not for the session-named listing');
@@ -114,7 +114,7 @@ test('POST /v1/memo/natural-hook on the loopback server needs the Node token and
 test('SC-001 + SC-002 end-to-end: real connector, real receiver (createNodeMail), and real loopback POST /v1/memo/natural-hook show a Memo once and refuse foreign callers', async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-memo-e2e-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'); fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
-  fs.writeFileSync(path.join(plugs, 'claude-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[]}};');
+  fs.writeFileSync(path.join(plugs, 'claude-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[],agents:()=>["s1",' + JSON.stringify(AGENT) + '].map(agentId=>({agentId,sessionId:"s1",command:process.execPath}))}};');
   const credDir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(credDir, { recursive: true });
   fs.writeFileSync(path.join(credDir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: DIGEST, sourceId: 's', transport: 'x' }));
 
@@ -161,7 +161,7 @@ test('SC-001 + SC-002 end-to-end: real connector, real receiver (createNodeMail)
   const mod = connector.descriptor.create();
   t.after(() => mod.stop());
   await mod.start();
-  await connector.service.handleDoorbell('register', { agentId: AGENT, command: process.execPath, plug: 'claude', sessionId: 's1' });
+  await connector.service.handleDoorbell('register', { agentId: AGENT });
 
   const token = 't'.repeat(40);
   const server = await startLoopbackServer({ token, getIdentity: () => ({}), getModules: () => [], getReadiness: () => ({ state: 'ready' }), handleMemoHook: connector.service.handleMemoHook });

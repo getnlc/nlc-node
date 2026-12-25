@@ -27,18 +27,19 @@ test('the desktop agents a plug lists are on the Doorbell when the receiver star
   assert.equal(row.plug, 'fake'); assert.equal(row.displayName, 'Alpha'); assert.equal(row.sessionId, 's-a');
 });
 test('an agent that appears or goes is on or off the Doorbell the next time the receiver asks for its directory, with no timer', async t => {
-  const f = fixture(t, [{ agentId: A }]);
+  const f = fixture(t, [{ agentId: A, sessionId: 's-a' }]);
   await f.connector.descriptor.create().start();
   assert.deepEqual(ids(f), [A]);
-  fs.writeFileSync(f.list, JSON.stringify([{ agentId: B }]));
+  fs.writeFileSync(f.list, JSON.stringify([{ agentId: B, sessionId: 's-b' }]));
   assert.deepEqual(ids(f), [B], 'A is gone, B is there');
 });
 test('a plug that fails keeps what it had, and entries another plug registered stay', async t => {
-  const f = fixture(t, [{ agentId: A }]);
+  const f = fixture(t, [{ agentId: A, sessionId: 's-a' }]);
   await f.connector.descriptor.create().start();
-  f.started[0].doorbell.register({ agentId: 'manual', command: process.execPath, plug: 'other' });
+  require('../../lib/nlc-node/doorbell.cjs').createDoorbell({stateRoot:f.stateRoot}).register({ agentId: 'manual', command: process.execPath, plug: 'other' });
   fs.writeFileSync(f.list, 'not json');
-  assert.deepEqual(ids(f), ['manual', A].sort());
+  assert.deepEqual(ids(f), [A], 'an external entry cannot receive mail');
+  assert.ok(JSON.parse(fs.readFileSync(path.join(f.stateRoot,'doorbell.json'))).agents.manual, 'other saved entries remain intact');
 });
 
 test('when two plugs list the same agentId, the one with the newer conversation activity wins deterministically without flapping', async t => {

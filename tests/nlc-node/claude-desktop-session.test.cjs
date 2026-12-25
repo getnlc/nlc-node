@@ -384,6 +384,8 @@ test('wakeAgent performs at most 1 read-only session-bindings lookup on a stale 
   const dir = workspace(t), socketPath = socketPathIn(dir); liveSession(dir, { socketPath });
   const claude = await claudeSocket(t, socketPath);
   const state = answers(dir, { [SESSION]: SESSION });
+  fs.mkdirSync(path.join(dir,'.claude','projects','linked'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'.claude','projects','linked',SESSION+'.jsonl'),'');
   fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({
     agents: {
       [AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },
@@ -434,6 +436,8 @@ test('REPA-2026-12-23-44: non-UUID connection-source_<uuid> agentId resolves acr
   session.writeAnswers(state, {});
 
   // 2) SSE agent_binding_updated + doorbell.json sync + unbind
+  fs.mkdirSync(path.join(dir,'.claude','projects','linked'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'.claude','projects','linked',SESSION+'.jsonl'),'');
   fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({
     agents: {
       [CONN_AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },
@@ -459,6 +463,8 @@ test('REPA-2026-12-23-44: non-UUID connection-source_<uuid> agentId resolves acr
 
   // 4) GET /runtime/agentmail/session-bindings via wakeAgent on cache miss -> wakes idle socket with priority: 'now'
   session.writeAnswers(state, {});
+  fs.mkdirSync(path.join(dir,'.claude','projects','linked'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'.claude','projects','linked',SESSION+'.jsonl'),'');
   fs.writeFileSync(path.join(state, 'doorbell.json'), JSON.stringify({
     agents: {
       [CONN_AGENT]: { command: process.execPath, args: ['wake'], env: {}, timeoutMs: 30000, plug: 'claude', sessionId: '99999999-9999-4999-8999-999999999999', registeredAt: '2026-12-20T00:00:00.000Z' },

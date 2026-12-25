@@ -11,13 +11,14 @@ test('the launcher records a failed start in launch-failure.json and shows no di
 test('the Central module is started even while the mail receiver is still starting or never finishes, and its status says starting until it does', async t => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-start-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'); fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
-  fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[]}};');
+  fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[],agents:({stateRoot})=>require("fs").existsSync(require("path").join(stateRoot,"linked"))?[{agentId:"agent-1",sessionId:"session-1",command:process.execPath}]:[]}};');
   const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
   let release; const slow = new Promise(resolve => { release = resolve; });
   const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ start: () => slow, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const module = connector.descriptor.create();
-  await connector.service.handleDoorbell('register', { agentId: 'agent-1', command: process.execPath, plug: 'fake' }); // the receiver runs only while an agent is on the Doorbell
+  fs.writeFileSync(path.join(stateRoot,'linked'),'');
+  await connector.service.handleDoorbell('register', { agentId: 'agent-1' }); // the receiver runs only while an agent is on the Doorbell
   const outcome = await Promise.race([module.start().then(() => 'started'), new Promise(resolve => setTimeout(() => resolve('blocked'), 500))]);
   assert.equal(outcome, 'started');
   assert.equal(module.health().mail.state, 'starting');

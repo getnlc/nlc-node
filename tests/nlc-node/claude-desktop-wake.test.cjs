@@ -97,6 +97,8 @@ test('wake recovers on the same attempt when legacy binding points to a dead ses
   // Live Claude Desktop session file & key for LIVE.
   const sessionsDir = path.join(dir, '.claude', 'sessions');
   fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(path.join(dir,'.claude','projects','linked'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'.claude','projects','linked',LIVE+'.jsonl'),'');
   const procStart = '134424937293696417', pidDomain = (process.platform === 'win32' ? 'win32' : process.platform) + ':desktop-test';
   fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
     pid: process.pid, sessionId: LIVE, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',
@@ -190,6 +192,8 @@ test('REPA-2026-12-23-44: legacy connection-source_<uuid>.json binding is listed
     : path.join(dir, 'cc-msg-' + crypto.randomBytes(4).toString('hex') + '.sock');
   const sessionsDir = path.join(dir, '.claude', 'sessions');
   fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(path.join(dir,'.claude','projects','linked'),{recursive:true});
+  fs.writeFileSync(path.join(dir,'.claude','projects','linked',LIVE+'.jsonl'),'');
   const procStart = '134424937293696417', pidDomain = (process.platform === 'win32' ? 'win32' : process.platform) + ':desktop-test';
   fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
     pid: process.pid, sessionId: LIVE, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',

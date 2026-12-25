@@ -149,7 +149,8 @@ async function main() {
   fs.mkdirSync(served);
   for (const f of fs.readdirSync(artifacts)) fs.copyFileSync(path.join(artifacts, f), path.join(served, f));
   const shaA = fs.readFileSync(path.join(served, `${payloadFile}.sha256`), 'utf8').trim().split(/\s+/)[0];
-  let vps = null;
+  let vps = null, peer = null;
+  const probeFiles=[];
   try {
     vps = await startServer(tempDir, served);
     say(`Server side (real routes and update notice) on ${vps.origin}; old build ${shaA.slice(0, 12)}`);
@@ -167,17 +168,42 @@ async function main() {
     check('L05', 'it runs under the systemd user service (restarts by itself) or the fallback is named', unitState() === 'active' || /no systemd user service/.test(run1.stdout), `unit: ${unitState()}`);
     check('L06', 'no window program or browser was started (a server has none)', !/xdg-open|NLC Node window is open/.test(run1.stdout));
 
-    // ---- a wake: an agent registers on the Doorbell, a ring runs its wake command with the packet ----
+    // The installed runtime resolves a linked session. A command supplied by a caller must never be installed.
     const { port, token } = endpoint();
-    const wakeLog = path.join(tempDir, 'wake.json');
-    const wakeCmd = path.join(tempDir, 'wake.sh');
-    fs.writeFileSync(wakeCmd, `#!/bin/sh\ncat > "${wakeLog}"\n`, { mode: 0o755 });
-    const agentId = '11111111-1111-4111-8111-111111111111';
-    const reg = await post(port, token, '/v1/doorbell/register', { agentId, command: wakeCmd, plug: 'probe', displayName: 'Linux probe' });
-    check('L07', 'an agent registers on the Linux Node doorbell', reg.status === 200 && reg.json && reg.json.ok === true, JSON.stringify(reg.json));
-    const ring = await post(port, token, '/v1/doorbell/ring', { agentId, message: 'wake proof message' });
-    const woke = await until(() => { try { return JSON.parse(fs.readFileSync(wakeLog, 'utf8')); } catch { return null; } }, 'the wake command to run', 15000).catch(() => null);
-    check('L08', 'a ring wakes the agent: its wake command ran with the message', ring.status === 200 && woke && woke.message === 'wake proof message' && woke.agentId === agentId, JSON.stringify({ ring: ring.json, woke }));
+    const agentId = 'connection-source_' + crypto.randomUUID(), sessionId = crypto.randomUUID();
+    const denied = await post(port, token, '/v1/doorbell/register', { agentId, command: process.execPath, plug:'probe' });
+    check('L07a','a caller cannot install its own wake command',denied.status===400);
+    const sessions = path.join(home,'.claude','sessions'), socketPath=path.join(os.tmpdir(),'probe-'+sessionId+'.sock');
+    const peerToken=crypto.randomUUID(), pidDomain='linux:probe', procStart=String(Date.now());
+    const records = [], transcriptPath=path.join(tempDir,sessionId+'.jsonl');
+    fs.writeFileSync(transcriptPath,'');
+    peer = require('node:net').createServer(socket => {
+      let data='';
+      socket.on('data',chunk=>{data+=chunk;});
+      socket.on('end',()=>{
+        const [auth,frame]=data.split('\n');
+        if (JSON.parse(auth).token===peerToken) records.push(JSON.parse(frame));
+      });
+    });
+    await new Promise((resolve,reject)=>peer.once('error',reject).listen(socketPath,resolve));
+    const digest=crypto.createHash('sha256').update(socketPath).digest('hex');
+    fs.mkdirSync(sessions,{recursive:true});
+    const writeProbe=(name,body)=>{
+      const file=path.join(sessions,process.pid+'.'+name);
+      fs.writeFileSync(file,JSON.stringify(body),{flag:'wx',mode:0o600});
+      probeFiles.push(file);
+    };
+    writeProbe(digest+'.key',{peerToken,procStartFt:procStart,pidDomain});
+    writeProbe('json',{pid:process.pid,pidDomain,procStart,entrypoint:'claude-desktop',hostSessionId:'local_'+crypto.randomUUID(),
+      sessionId,messagingSocketPath:socketPath,peerProtocol:1,status:'idle',transcriptPath});
+    const bindings = require('../../../packages/nlc-central-transport/plugs/claude-desktop-session.cjs');
+    bindings.writeAnswers(stateRoot,{...bindings.readAnswers(stateRoot),[sessionId]:{agentId,at:Date.now()}});
+    const reg = await post(port,token,'/v1/doorbell/register',{agentId});
+    check('L07','a linked Linux session registers with the bundled wake handler',reg.status===200 && reg.json.ok===true,JSON.stringify(reg.json));
+    const ring = await post(port,token,'/v1/doorbell/ring',{agentId,message:'wake proof message'});
+    const woke = await until(()=>records[0],'the native wake',15000);
+    check('L08','the registered agent receives one native wake',ring.status===200 && records.length===1 &&
+        woke.session_id===sessionId && woke.message.content==='wake proof message',JSON.stringify(ring.json));
 
     // ---- the update route: a newer build is published and the Node updates itself ----
     await sleep(3000);
@@ -199,7 +225,8 @@ async function main() {
     check('L14', 'it came back connected with the same pairing, no new code or link', vps.backend.listMachines('owner').filter((m) => m.connected).length === 1);
     const ep2 = endpoint();
     const ring2 = await post(ep2.port, ep2.token, '/v1/doorbell/ring', { agentId, message: 'wake after update' });
-    check('L15', 'the agent registered before the update is still woken after it', ring2.status === 200 && ring2.json && ring2.json.ok === true, JSON.stringify(ring2.json));
+    await until(()=>records[1], 'wake after update',15000);
+    check('L15', 'the agent registered before the update is still woken after it', ring2.status === 200 && ring2.json && ring2.json.ok === true && records.length===2 && records[1].session_id===sessionId && records[1].message.content==='wake after update', JSON.stringify(ring2.json));
 
     // ---- restarts by itself ----
     process.kill(newPid, 'SIGKILL');
@@ -217,6 +244,8 @@ async function main() {
     say(`journal: ${tail(spawnSync('journalctl', ['--user', '-u', 'nlc-node', '-n', '30', '--no-pager'], { encoding: 'utf8' }).stdout, 1500)}`);
   } finally {
     try { if (fs.existsSync(hostPath)) spawnSync(hostPath, ['--remove-supervision'], { timeout: 60000 }); if (fs.existsSync(hostPath)) spawnSync(hostPath, ['--stop'], { timeout: 60000 }); } catch { /* best effort */ }
+    if (peer) peer.close();
+    for (const file of probeFiles) fs.unlinkSync(file);
     if (vps) await vps.stop().catch(() => {});
     say(failures ? `RESULT: ${failures} check(s) FAILED` : 'RESULT: all checks passed');
     if (transcriptPath) fs.writeFileSync(transcriptPath, lines.join('\n') + '\n');

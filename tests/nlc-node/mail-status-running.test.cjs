@@ -9,7 +9,7 @@ const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 function fixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-running-')); t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   const plugs = path.join(base, 'plugs'), cfg = path.join(base, 'cfg'), stateRoot = path.join(base, 'state'); fs.mkdirSync(plugs); fs.mkdirSync(stateRoot);
-  fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[]}};');
+  fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[],agents:({stateRoot})=>require("fs").existsSync(require("path").join(stateRoot,"linked"))?[{agentId:"agent-1",sessionId:"session-1",command:process.execPath}]:[]}};');
   const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
   return { base, plugs, stateRoot };
@@ -20,7 +20,8 @@ test('the mail status reads running once the receiver stream is open, although i
   let options = null;
   const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: opts => { options = opts; return { start: () => new Promise(() => {}), async stop() {} }; }, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const module = connector.descriptor.create();
-  await connector.service.handleDoorbell('register', { agentId: 'agent-1', command: process.execPath, plug: 'fake' });
+  fs.writeFileSync(path.join(stateRoot,'linked'),'');
+  await connector.service.handleDoorbell('register', { agentId: 'agent-1' });
   await module.start();
   assert.equal(module.health().mail.state, 'starting');
   assert.equal(typeof options.onRunning, 'function', 'the receiver is given a way to say its stream is open');

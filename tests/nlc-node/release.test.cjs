@@ -19,6 +19,7 @@ const updatePublicKey = crypto.generateKeyPairSync('ed25519').publicKey
 
 test('the SEA bundle includes the NLC Node runtime and all local dependencies', () => {
   const bundle = renderBundle({ updatePublicKey });
+  assert.ok(bundle.includes('__NLC_NODE_WAKE_PROVIDERS__ = Object.freeze(["antigravity","claude","codex","kimi"])'));
   assert.match(bundle, /__NLC_NODE_VERSION__ = "0\.1\.0"/);
   assert.match(bundle, /__nlcRequire\("runtime\.cjs"\)/);
   assert.match(bundle, /__nlcEntry\.run\(\)/);

@@ -513,3 +513,18 @@ test('NodeMail live-switches from S1 to S2 and back to S1 without restarting Nod
     try { db2.close(); } catch { /* closed */ }
   }
 });
+
+test('an Antigravity registration requires its own conversation database, not a supplied wake command',async t=>{
+  const homeDir=home(t), stateRoot=path.join(homeDir,'state'), env={NLC_WAKE_NODE:process.execPath,PATH:path.dirname(process.execPath)};
+  registrations(homeDir,[[A,reg(A)]]);
+  const {service}=require('../../lib/nlc-node/central.cjs').createCentralConnector({stateRoot,homeDir,env,plugsDirs:[path.join(__dirname,'../../packages/nlc-central-transport/plugs')],disableWatchdog:true});
+  const register=()=>service.handleDoorbell('register',{agentId:A});
+  await assert.rejects(register(),e=>e.status===400);
+  const convDir=path.join(homeDir,'.gemini','antigravity','conversations');fs.mkdirSync(convDir,{recursive:true});
+  const file=path.join(convDir,A+'.db');
+  const db=new (require('node:sqlite').DatabaseSync)(file);
+  db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, step_payload blob)');db.close();
+  assert.ok((await register()).ok);
+  const saved=JSON.parse(fs.readFileSync(path.join(stateRoot,'doorbell.json'))).agents[A];
+  assert.equal(saved.receiptFile,file);assert.equal(saved.sessionId,A);
+});

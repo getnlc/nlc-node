@@ -244,6 +244,19 @@ function unregisterOpenskyMcp({ stateRoot = '', homeDir = os.homedir(), platform
 
 // BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
+  // Imported registrations are lookup hints only. A sibling plug may not replace this runtime.
+  receivedInput(row, marker, sessionId) {
+    if (row?.type !== 'user' || row.isSidechain || (row.sessionId && row.sessionId !== sessionId) ||
+        (row.message?.role != null && row.message.role !== 'user')) return false;
+    const content = row.message?.content ?? row.text;
+    return typeof content === 'string' ? content.includes(marker) :
+      Array.isArray(content) && content.some(part => part?.type === 'text' && part.text?.includes(marker));
+  },
+  completeWake(row) {
+    if (!row.receiptFile || path.basename(row.receiptFile) !== row.sessionId + '.jsonl') return false;
+    try { return fs.statSync(row.receiptFile).isFile(); } catch { return false; }
+  },
+  claimsWake(name) { return require('./claude-desktop-session.cjs').isClaudeFamilyRuntime(name); },
   places({ homeDir, platform, env }) {
     const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
     const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');

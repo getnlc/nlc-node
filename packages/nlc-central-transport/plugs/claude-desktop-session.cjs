@@ -576,7 +576,10 @@ function syncDoorbellEntry(stateRoot, agentId, record, where = {}) {
   const transcript = typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl')
     ? record.transcriptPath
     : transcriptOf(record, where);
-  const nextReceipt = transcript || entry.receiptFile;
+  // A link and its conversation evidence change together. A new chat may not have a transcript yet.
+  if (!transcript || path.basename(transcript) !== record.sessionId + '.jsonl') return false;
+  try { if (!fs.statSync(transcript).isFile()) return false; } catch { return false; }
+  const nextReceipt = transcript;
   if (entry.sessionId === record.sessionId && entry.receiptFile === nextReceipt) return false;
   state.agents[agentId] = {
     ...entry,

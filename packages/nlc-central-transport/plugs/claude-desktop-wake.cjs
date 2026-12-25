@@ -82,6 +82,8 @@ function writeJsonAtomic(file, value, pretty = false) {
 // Updates legacy claude-agent-bindings/<agentId>.json and claude-agent-links.json when a wake resolves a fresher live session.
 function syncLegacyBinding(agentId, liveRecord, liveTranscript, where = {}) {
   if (!isValidAgentId(agentId) || !liveRecord || !UUID.test(String(liveRecord.sessionId || ''))) return null;
+  if (!liveTranscript || path.basename(liveTranscript) !== liveRecord.sessionId + '.jsonl') return null;
+  try { if (!fs.statSync(liveTranscript).isFile()) return null; } catch { return null; }
   const dir = bindingsDir(where);
   let updatedBinding = null;
   try {

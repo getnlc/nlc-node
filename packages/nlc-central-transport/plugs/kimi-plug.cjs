@@ -21,7 +21,7 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
 
 // The Kimi conversations this computer can wake, each with the command the Doorbell runs to wake it: a real node program running
 // kimi-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, none is offered.
-function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot, resolved } = {}) {
   const wake = require('./kimi-desktop-wake.cjs');
   const node = findNodeProgram({ env });
   if (!node || !stateRoot) return [];
@@ -41,6 +41,7 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
   for (const name of ['NLC_KIMI_READER_DIR', 'NLC_KIMI_BINDINGS_DIR']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
   return agents.map((agent) => ({
     ...agent,
+    ...(resolved ? {receiptFile:resolved.get(agent.agentId)} : {}),
     command: node,
     args: [script],
     env: wakeEnv,
@@ -50,7 +51,27 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } 
 }
 
 const desktop = Object.freeze({
-  agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  receivedInput(row, marker) {
+    if (!['turn.prompt','turn.steer','prompt.steered'].includes(row?.type)) return false;
+    const parts = Array.isArray(row.input) ? row.input : row.content;
+    return Array.isArray(parts) && parts.some(part => part?.type === 'text' && part.text?.includes(marker));
+  },
+  completeWake(row) { return Boolean(row.receiptFile && fs.existsSync(row.receiptFile)); },
+  async resolveRegistrations({homeDir,env,id}) {
+    const wake = require('./kimi-desktop-wake.cjs');
+    const agents = wake.listAgents({homeDir,env});
+    if (!agents.length || (id && !agents.some(row => row.agentId === id))) return null;
+    const reader = require(path.join(wake.readerDirOf({homeDir,env}),'kimi.cjs'));
+    const result = await reader.control('conversations.list', {}, {timeoutMs:5000});
+    const found = new Map();
+    for (const row of agents) {
+      const matches = result.conversations.filter(c => c.conversationId === row.agentId);
+      const file = matches.length === 1 && matches[0].kernelRecordsPath;
+      if (typeof file === 'string' && path.isAbsolute(file) && file.endsWith('.jsonl') && fs.existsSync(file)) found.set(row.agentId,file);
+    }
+    return found;
+  },
+  agents(options) { return desktopAgents(options); },
 });
 
 module.exports = {
