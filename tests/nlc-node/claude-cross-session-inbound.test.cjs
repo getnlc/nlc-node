@@ -93,13 +93,14 @@ test('ensureCrossSessionInboundForConfigDir writes accept when unset, preserves 
   assert.deepEqual(saved.permissions, { defaultMode: 'bypassPermissions' });
   assert.deepEqual(saved.hooks, { PreToolUse: [] });
 
-  const oldDate = new Date(Date.now() - 60_000);
+  const oldDate = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
   fs.utimesSync(settingsFile, oldDate, oldDate);
+  const beforeMtimeMs = fs.statSync(settingsFile).mtimeMs;
   const second = session.ensureCrossSessionInboundForConfigDir(cfg);
   assert.equal(second.ok, true);
   assert.equal(second.status, 'already_accepted');
   assert.equal(second.changed, false);
-  assert.equal(fs.statSync(settingsFile).mtimeMs, oldDate.getTime(), 'must not rewrite when already accept');
+  assert.equal(fs.statSync(settingsFile).mtimeMs, beforeMtimeMs, 'must not rewrite when already accept');
 });
 
 test('ensureCrossSessionInboundForActiveConfigs covers ~/.claude, CLAUDE_CONFIG_DIR, and ~/.nlc-* profiles without creating absent dirs', (t) => {
