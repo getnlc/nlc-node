@@ -14,10 +14,17 @@ const LEGACY_FILES = Object.freeze({
 });
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const HOST_SESSION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 function isValidAgentId(value) {
   return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
+}
+
+function cleanHostSessionId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return HOST_SESSION_ID.test(trimmed) ? trimmed : null;
 }
 
 function cleanName(value) {
@@ -46,6 +53,7 @@ function normalizeStoredEntry(raw, fallbackRuntime = null) {
     ? raw.runtime.trim().toLowerCase()
     : (fallbackRuntime || null);
   const agentName = cleanName(raw.agentName);
+  const hostSessionId = cleanHostSessionId(raw.hostSessionId);
   const at = Number.isFinite(raw.at) && raw.at > 0 ? raw.at : 0;
   const boundAtMs = Number.isFinite(raw.boundAtMs) && raw.boundAtMs > 0 ? raw.boundAtMs : 0;
   const leaseEpoch = Number.isFinite(Number(raw.leaseEpoch)) && Number(raw.leaseEpoch) >= 0 ? Number(raw.leaseEpoch) : null;
@@ -54,6 +62,7 @@ function normalizeStoredEntry(raw, fallbackRuntime = null) {
     agentId,
     ...(runtime ? { runtime } : {}),
     ...(agentName ? { agentName } : {}),
+    ...(hostSessionId ? { hostSessionId } : {}),
     ...(boundAtMs > 0 ? { boundAtMs } : {}),
     ...(leaseEpoch !== null ? { leaseEpoch } : {}),
     ...(expiresAt !== null ? { expiresAt } : {}),
@@ -196,8 +205,9 @@ function normalizeUpdates(updates, { liveIds = new Set(), matchesRuntime = null 
         ? row.linkedSessionId
         : (typeof row.sessionId === 'string' && UUID.test(row.sessionId) ? row.sessionId : null);
       const agentName = cleanName(row.name || row.displayName || row.agentName);
+      const hostSessionId = cleanHostSessionId(row.hostSessionId || row.linkedHostSessionId);
       if (explicitSid && explicitSid !== agentId) {
-        items.push({ sessionId: explicitSid, agentId, agentName, runtime: row.runtime || null, unbound: false, at: null, leaseEpoch: null, expiresAt: null, foreignRuntime: false });
+        items.push({ sessionId: explicitSid, agentId, agentName, hostSessionId, runtime: row.runtime || null, unbound: false, at: null, leaseEpoch: null, expiresAt: null, foreignRuntime: false });
         continue;
       }
       const handles = new Set();
@@ -209,7 +219,7 @@ function normalizeUpdates(updates, { liveIds = new Set(), matchesRuntime = null 
       }
       for (const sid of handles) {
         if (liveIds.has(sid)) {
-          items.push({ sessionId: sid, agentId, agentName, runtime: row.runtime || null, unbound: false, at: null, leaseEpoch: null, expiresAt: null, foreignRuntime: false });
+          items.push({ sessionId: sid, agentId, agentName, hostSessionId, runtime: row.runtime || null, unbound: false, at: null, leaseEpoch: null, expiresAt: null, foreignRuntime: false });
         }
       }
     }
@@ -228,6 +238,7 @@ function normalizeUpdates(updates, { liveIds = new Set(), matchesRuntime = null 
     const foreignRuntime = Boolean(rawRuntime && typeof matchesRuntime === 'function' && !matchesRuntime(rawRuntime));
     const sessionId = typeof raw.sessionId === 'string' && UUID.test(raw.sessionId) ? raw.sessionId : null;
     const agentId = isValidAgentId(raw.agentId) ? raw.agentId : null;
+    const hostSessionId = cleanHostSessionId(raw.hostSessionId || raw.linkedHostSessionId);
     const leaseEpoch = raw.leaseEpoch != null && Number.isFinite(Number(raw.leaseEpoch)) ? Number(raw.leaseEpoch) : null;
     const expiresAt = raw.expiresAt != null && Number.isFinite(Number(raw.expiresAt)) && Number(raw.expiresAt) > 0 ? Number(raw.expiresAt) : null;
     const at = parseTimestampMs(raw.at);
@@ -235,7 +246,7 @@ function normalizeUpdates(updates, { liveIds = new Set(), matchesRuntime = null 
 
     if (isUnbind) {
       if (sessionId || agentId) {
-        items.push({ sessionId, agentId, agentName: null, runtime: rawRuntime, unbound: true, at, leaseEpoch, expiresAt, foreignRuntime });
+        items.push({ sessionId, agentId, agentName: null, hostSessionId: null, runtime: rawRuntime, unbound: true, at, leaseEpoch, expiresAt, foreignRuntime });
       }
       continue;
     }
@@ -243,7 +254,7 @@ function normalizeUpdates(updates, { liveIds = new Set(), matchesRuntime = null 
     if (foreignRuntime) {
       // Another runtime acquired the active session lease for this agentId: evict any stale binding owned by this runtime.
       if (agentId) {
-        items.push({ sessionId, agentId, agentName: cleanName(raw.agentName), runtime: rawRuntime, unbound: false, at, leaseEpoch, expiresAt, foreignRuntime: true });
+        items.push({ sessionId, agentId, agentName: cleanName(raw.agentName), hostSessionId, runtime: rawRuntime, unbound: false, at, leaseEpoch, expiresAt, foreignRuntime: true });
       }
       continue;
     }
@@ -253,6 +264,7 @@ function normalizeUpdates(updates, { liveIds = new Set(), matchesRuntime = null 
       sessionId,
       agentId,
       agentName: cleanName(raw.agentName),
+      hostSessionId,
       runtime: rawRuntime,
       unbound: false,
       at,
@@ -336,22 +348,25 @@ function applyNormalizedBindingsToMap(known, items, nowMs, { defaultRuntime = nu
     const prev = known[item.sessionId];
     const nextName = item.agentName || (prev && prev.agentId === item.agentId ? cleanName(prev.agentName) : null);
     const nextRuntime = item.runtime || (prev && prev.agentId === item.agentId ? prev.runtime : null) || defaultRuntime || null;
+    const nextHostSessionId = cleanHostSessionId(item.hostSessionId) || (prev && prev.agentId === item.agentId ? cleanHostSessionId(prev.hostSessionId) : null);
     const nextBoundAt = item.at || (prev && prev.agentId === item.agentId && Number.isFinite(prev.boundAtMs) ? prev.boundAtMs : 0);
     const nextEpoch = item.leaseEpoch !== null ? item.leaseEpoch : (prev && prev.agentId === item.agentId && Number.isFinite(prev.leaseEpoch) ? prev.leaseEpoch : null);
     const nextExpires = item.expiresAt !== null ? item.expiresAt : (prev && prev.agentId === item.agentId && Number.isFinite(prev.expiresAt) ? prev.expiresAt : null);
 
     const sameAgent = prev && prev.agentId === item.agentId;
     const sameName = !nextName || prev?.agentName === nextName;
+    const sameHostSessionId = !nextHostSessionId || prev?.hostSessionId === nextHostSessionId;
     const sameEpoch = nextEpoch === null || prev?.leaseEpoch === nextEpoch;
     const sameExpires = nextExpires === null || prev?.expiresAt === nextExpires;
     const sameBoundAt = !item.at || prev?.boundAtMs === nextBoundAt;
     const sameRuntime = !nextRuntime || prev?.runtime === nextRuntime;
 
-    if (!sameAgent || !sameName || !sameEpoch || !sameExpires || !sameBoundAt || !sameRuntime) {
+    if (!sameAgent || !sameName || !sameHostSessionId || !sameEpoch || !sameExpires || !sameBoundAt || !sameRuntime) {
       known[item.sessionId] = {
         agentId: item.agentId,
         ...(nextRuntime ? { runtime: nextRuntime } : {}),
         ...(nextName ? { agentName: nextName } : {}),
+        ...(nextHostSessionId ? { hostSessionId: nextHostSessionId } : {}),
         ...(nextBoundAt > 0 ? { boundAtMs: nextBoundAt } : {}),
         ...(nextEpoch !== null ? { leaseEpoch: nextEpoch } : {}),
         ...(nextExpires !== null ? { expiresAt: nextExpires } : {}),
@@ -375,4 +390,5 @@ module.exports = {
   normalizeUpdates,
   applyNormalizedBindingsToMap,
   isValidAgentId,
+  cleanHostSessionId,
 };

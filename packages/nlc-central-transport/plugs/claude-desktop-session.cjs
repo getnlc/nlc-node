@@ -17,10 +17,15 @@ const profileDiscovery = require('./profile-discovery.cjs');
 const sessionBindings = require('./session-bindings.cjs');
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const HOST_SESSION_ID = /^local_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 function isValidAgentId(value) {
   return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
+}
+function isValidHostSessionId(value) {
+  return typeof value === 'string' && HOST_SESSION_ID.test(value);
 }
 const CLAUDE_FAMILY_RUNTIMES = new Set(['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link']);
 const SAFE_CUSTOM_CLAUDE_RUNTIME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -220,7 +225,7 @@ function liveSessions(where = {}, { isAlive = alive } = {}) {
       if (!record || record.entrypoint !== 'claude-desktop' || !UUID.test(String(record.sessionId || ''))) continue;
       if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || name !== record.pid + '.json' || !isAlive(record.pid)) continue;
       if (record.peerProtocol !== 1 || typeof record.messagingSocketPath !== 'string' || !record.messagingSocketPath || record.messagingSocketPath.length > 400) continue;
-      if (!/^local_[a-f0-9-]{36}$/i.test(String(record.hostSessionId || ''))) continue;
+      if (!isValidHostSessionId(record.hostSessionId)) continue;
       const dedupeKey = record.pid + ':' + record.sessionId;
       if (seenKey.has(dedupeKey)) continue;
       seenKey.add(dedupeKey);
@@ -435,51 +440,82 @@ function agentRecordFiles({ homeDir = os.homedir(), env = process.env } = {}) {
   return profileDiscovery.discoverAgentRecordFiles({ homeDir, env });
 }
 // Fast authoritative local signal written by continue_agent (<claude>/nlc-central-v2/credentials/agent-records.json).
-// Maps live sessionId -> { agentId, updatedAtMs } for unambiguous permanent bindings (agentId !== sessionId).
-function localSessionAgents(where = {}) {
+// Internal state retains explicitly conflicted sessionIds and optional hostSessionId hints so hostSessionId fallback stays fail-closed.
+function readLocalSessionState(where = {}) {
   const bySession = new Map();
+  const hostMap = new Map();
+  const foreignSessions = new Set();
   for (const file of agentRecordFiles(where)) {
     const doc = readJson(file);
     if (!doc || !doc.agents || typeof doc.agents !== 'object' || Array.isArray(doc.agents)) continue;
     for (const [key, entry] of Object.entries(doc.agents)) {
       if (!entry || typeof entry !== 'object') continue;
-      if (entry.runtime && !isClaudeFamilyRuntime(entry.runtime)) continue;
       const agentId = isValidAgentId(entry.id) ? entry.id : (isValidAgentId(key) ? key : null);
       const linkedSessionId = typeof entry.linkedSessionId === 'string' && UUID.test(entry.linkedSessionId) ? entry.linkedSessionId : null;
-      if (!agentId || !linkedSessionId || agentId === linkedSessionId) continue;
+      if (entry.runtime && !isClaudeFamilyRuntime(entry.runtime)) {
+        if (agentId && linkedSessionId && agentId !== linkedSessionId) foreignSessions.add(linkedSessionId);
+        continue;
+      }
+      if (!agentId) continue;
       const parsedTs = typeof entry.updatedAt === 'string' ? Date.parse(entry.updatedAt) : (Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0);
       const updatedAtMs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
-      const prev = bySession.get(linkedSessionId);
-      if (!prev) {
-        bySession.set(linkedSessionId, { agentId, updatedAtMs, ambiguous: false });
-      } else if (prev.agentId === agentId) {
-        if (updatedAtMs > prev.updatedAtMs) prev.updatedAtMs = updatedAtMs;
-      } else if (updatedAtMs > prev.updatedAtMs) {
-        bySession.set(linkedSessionId, { agentId, updatedAtMs, ambiguous: false });
-      } else if (updatedAtMs === prev.updatedAtMs) {
-        prev.ambiguous = true;
+      if (linkedSessionId && agentId !== linkedSessionId) {
+        const prev = bySession.get(linkedSessionId);
+        if (!prev) {
+          bySession.set(linkedSessionId, { agentId, updatedAtMs, ambiguous: false });
+        } else if (prev.agentId === agentId) {
+          if (updatedAtMs > prev.updatedAtMs) prev.updatedAtMs = updatedAtMs;
+        } else if (updatedAtMs > prev.updatedAtMs) {
+          bySession.set(linkedSessionId, { agentId, updatedAtMs, ambiguous: false });
+        } else if (updatedAtMs === prev.updatedAtMs) {
+          prev.ambiguous = true;
+        }
+      }
+      const rawHost = isValidHostSessionId(entry.hostSessionId)
+        ? entry.hostSessionId
+        : (isValidHostSessionId(entry.linkedHostSessionId) ? entry.linkedHostSessionId : null);
+      if (rawHost && (!linkedSessionId || agentId !== linkedSessionId)) {
+        const hk = rawHost.toLowerCase();
+        const prevHost = hostMap.get(hk);
+        if (!prevHost) {
+          hostMap.set(hk, { agentId, updatedAtMs, ambiguous: false });
+        } else if (prevHost.agentId !== agentId) {
+          prevHost.ambiguous = true;
+        } else if (updatedAtMs > prevHost.updatedAtMs) {
+          prevHost.updatedAtMs = updatedAtMs;
+        }
       }
     }
   }
-  const out = new Map();
+  const map = new Map();
+  const ambiguousSessions = new Set();
   for (const [sid, info] of bySession) {
-    if (!info.ambiguous) out.set(sid, { agentId: info.agentId, updatedAtMs: info.updatedAtMs });
+    if (info.ambiguous) ambiguousSessions.add(sid);
+    else map.set(sid, { agentId: info.agentId, updatedAtMs: info.updatedAtMs });
   }
-  return out;
+  return { map, ambiguousSessions, hostMap, foreignSessions };
+}
+// Maps live sessionId -> { agentId, updatedAtMs } for unambiguous permanent bindings (agentId !== sessionId).
+function localSessionAgents(where = {}) {
+  return readLocalSessionState(where).map;
 }
 // Pure-local fallback: reads existing <stateRoot>/doorbell.json entries whose plug is absent or Claude-compatible
-// (e.g. custom wrapper plugs like 'atlas-claude') and maps their sessionId or <UUID>.jsonl receiptFile -> { agentId, updatedAtMs, displayName }.
-// Always lower priority than explicit agent-records.json (continue_agent) and Central claude-session-agents.json.
-function doorbellSessionAgents(stateRoot) {
-  const out = new Map();
-  if (!stateRoot) return out;
+// (e.g. custom wrapper plugs) and maps their sessionId or <UUID>.jsonl receiptFile -> { agentId, updatedAtMs, displayName }.
+// Internal state also captures explicitly conflicted sessions and non-Claude sessions so hostSessionId fallback never steals them.
+function readDoorbellSessionState(stateRoot) {
+  const map = new Map();
+  const ambiguousSessions = new Set();
+  const foreignSessions = new Set();
+  const displayNameByAgent = new Map();
+  if (!stateRoot) return { map, ambiguousSessions, foreignSessions, displayNameByAgent };
   const doc = readJson(path.join(stateRoot, 'doorbell.json'));
-  if (!doc || !doc.agents || typeof doc.agents !== 'object' || Array.isArray(doc.agents)) return out;
+  if (!doc || !doc.agents || typeof doc.agents !== 'object' || Array.isArray(doc.agents)) {
+    return { map, ambiguousSessions, foreignSessions, displayNameByAgent };
+  }
   const bySession = new Map();
   for (const [key, entry] of Object.entries(doc.agents)) {
     if (!entry || typeof entry !== 'object') continue;
     if (!isValidAgentId(key)) continue;
-    if (entry.plug && !isClaudeFamilyRuntime(entry.plug)) continue;
     let linkedSessionId = typeof entry.sessionId === 'string' && UUID.test(entry.sessionId) && entry.sessionId !== key
       ? entry.sessionId
       : null;
@@ -487,11 +523,16 @@ function doorbellSessionAgents(stateRoot) {
       const base = path.basename(entry.receiptFile, '.jsonl');
       if (UUID.test(base) && base !== key) linkedSessionId = base;
     }
+    if (entry.plug && !isClaudeFamilyRuntime(entry.plug)) {
+      if (linkedSessionId) foreignSessions.add(linkedSessionId);
+      continue;
+    }
+    const displayName = typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim().slice(0, 200) : null;
+    if (displayName && !displayNameByAgent.has(key)) displayNameByAgent.set(key, displayName);
     if (!linkedSessionId) continue;
     const rawTs = entry.updatedAt || entry.registeredAt || 0;
     const parsedTs = typeof rawTs === 'string' ? Date.parse(rawTs) : (Number.isFinite(rawTs) ? rawTs : 0);
     const updatedAtMs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : 0;
-    const displayName = typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim().slice(0, 200) : null;
     const prev = bySession.get(linkedSessionId);
     if (!prev) {
       bySession.set(linkedSessionId, { agentId: key, updatedAtMs, displayName, ambiguous: false });
@@ -505,9 +546,38 @@ function doorbellSessionAgents(stateRoot) {
     }
   }
   for (const [sid, info] of bySession) {
-    if (!info.ambiguous) out.set(sid, { agentId: info.agentId, updatedAtMs: info.updatedAtMs, ...(info.displayName ? { displayName: info.displayName } : {}) });
+    if (info.ambiguous) ambiguousSessions.add(sid);
+    else map.set(sid, { agentId: info.agentId, updatedAtMs: info.updatedAtMs, ...(info.displayName ? { displayName: info.displayName } : {}) });
   }
-  return out;
+  return { map, ambiguousSessions, foreignSessions, displayNameByAgent };
+}
+function doorbellSessionAgents(stateRoot) {
+  return readDoorbellSessionState(stateRoot).map;
+}
+function readForeignCanonicalSessions(stateRoot) {
+  const foreign = new Set();
+  if (!stateRoot) return foreign;
+  const doc = sessionBindings.readCanonicalDoc(stateRoot);
+  for (const [sid, entry] of Object.entries(doc.sessions || {})) {
+    if (!entry || !entry.runtime || isClaudeFamilyRuntime(entry.runtime)) continue;
+    if (isValidAgentId(entry.agentId) && entry.agentId !== sid) foreign.add(sid);
+  }
+  return foreign;
+}
+function readSessionContext({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+  const localState = readLocalSessionState({ homeDir, env });
+  const doorbellState = stateRoot
+    ? readDoorbellSessionState(stateRoot)
+    : { map: null, ambiguousSessions: new Set(), foreignSessions: new Set(), displayNameByAgent: new Map() };
+  const foreignCanonical = stateRoot ? readForeignCanonicalSessions(stateRoot) : new Set();
+  const foreignBoundSessions = new Set([...foreignCanonical, ...localState.foreignSessions, ...doorbellState.foreignSessions]);
+  return {
+    localState,
+    doorbellState,
+    localAmbiguousSessions: localState.ambiguousSessions,
+    doorbellAmbiguousSessions: doorbellState.ambiguousSessions,
+    foreignBoundSessions,
+  };
 }
 function resolvedAgentForSession(sessionId, answers, localMap, doorbellMap = null) {
   const cached = answers && answers[sessionId];
@@ -526,38 +596,251 @@ function resolvedAgentForSession(sessionId, answers, localMap, doorbellMap = nul
   if (fromDoorbell && isValidAgentId(fromDoorbell.agentId)) return fromDoorbell.agentId;
   return cachedId;
 }
+function buildStoredHostMap(answers, localHostMap = null) {
+  const stored = new Map();
+  if (answers && typeof answers === 'object') {
+    for (const [sid, entry] of Object.entries(answers)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (!isValidAgentId(entry.agentId) || entry.agentId === sid) continue;
+      if (!isValidHostSessionId(entry.hostSessionId)) continue;
+      const hk = entry.hostSessionId.toLowerCase();
+      const prev = stored.get(hk);
+      if (!prev) {
+        stored.set(hk, { agentId: entry.agentId, entry, sid, ambiguous: false });
+      } else if (prev.agentId !== entry.agentId) {
+        prev.ambiguous = true;
+      } else if ((entry.at || 0) > (prev.entry.at || 0)) {
+        prev.entry = entry;
+        prev.sid = sid;
+      }
+    }
+  }
+  if (localHostMap && localHostMap.size > 0) {
+    for (const [hk, info] of localHostMap) {
+      if (!info) continue;
+      const prev = stored.get(hk);
+      if (info.ambiguous) {
+        if (prev) prev.ambiguous = true;
+        else stored.set(hk, { agentId: null, entry: null, sid: null, ambiguous: true });
+        continue;
+      }
+      if (!isValidAgentId(info.agentId)) continue;
+      if (!prev) {
+        stored.set(hk, { agentId: info.agentId, entry: { agentId: info.agentId, at: info.updatedAtMs || 0 }, sid: null, ambiguous: false });
+      } else if (prev.agentId !== info.agentId) {
+        prev.ambiguous = true;
+      }
+    }
+  }
+  return stored;
+}
+// Shared pure 2-pass session resolution:
+//   Pass 1: explicit sessionId bindings (agent-records.json > session-bindings.json > doorbell.json).
+//   Pass 2: fail-closed hostSessionId fallback for rotated sessions when liveCountByHost === 1,
+//           no explicit/foreign/ambiguous binding claims the live sessionId, no conflicting permanent
+//           agentId shares that hostSessionId, and the target agentId has no explicit live session.
+function resolveSessionsMap({
+  sessions,
+  answers = {},
+  localMap = null,
+  doorbellMap = null,
+  ambiguousSessions = new Set(),
+  doorbellAmbiguousSessions = new Set(),
+  foreignBoundSessions = new Set(),
+  localHostMap = null,
+} = {}) {
+  const liveCountByHost = new Map();
+  for (const record of sessions) {
+    if (!isValidHostSessionId(record.hostSessionId)) continue;
+    const hk = record.hostSessionId.toLowerCase();
+    liveCountByHost.set(hk, (liveCountByHost.get(hk) || 0) + 1);
+  }
+
+  const explicitAgentBySession = new Map();
+  const explicitlyMatchedAgents = new Set();
+  const explicitByAgent = new Map();
+  const selfUuidRecords = new Map();
+
+  for (const record of sessions) {
+    if (ambiguousSessions.has(record.sessionId) || foreignBoundSessions.has(record.sessionId)) continue;
+    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap);
+    if (!isValidAgentId(agentId)) continue;
+    if (agentId === record.sessionId) {
+      if (!doorbellAmbiguousSessions.has(record.sessionId)) {
+        selfUuidRecords.set(record.sessionId, record);
+      }
+      continue;
+    }
+    explicitAgentBySession.set(record.sessionId, agentId);
+    explicitlyMatchedAgents.add(agentId);
+    explicitByAgent.set(agentId, [...(explicitByAgent.get(agentId) || []), record]);
+  }
+
+  const storedHostMap = buildStoredHostMap(answers, localHostMap);
+  const hostByAgent = new Map();
+  for (const record of sessions) {
+    if (explicitAgentBySession.has(record.sessionId)) continue;
+    if (ambiguousSessions.has(record.sessionId) || doorbellAmbiguousSessions.has(record.sessionId) || foreignBoundSessions.has(record.sessionId)) continue;
+    if (!isValidHostSessionId(record.hostSessionId)) continue;
+    const hk = record.hostSessionId.toLowerCase();
+    if (liveCountByHost.get(hk) !== 1) continue;
+    const hostMatch = storedHostMap.get(hk);
+    if (!hostMatch || hostMatch.ambiguous || !isValidAgentId(hostMatch.agentId)) continue;
+    if (hostMatch.agentId === record.sessionId) continue;
+    if (explicitlyMatchedAgents.has(hostMatch.agentId)) continue;
+    hostByAgent.set(hostMatch.agentId, [...(hostByAgent.get(hostMatch.agentId) || []), { record, hostMatch }]);
+  }
+
+  const ambiguousAgents = new Set();
+  for (const [agentId, records] of explicitByAgent) {
+    if (records.length > 1) ambiguousAgents.add(agentId);
+  }
+  const hostMatchedBySession = new Map();
+  for (const [agentId, matches] of hostByAgent) {
+    if (matches.length > 1) {
+      ambiguousAgents.add(agentId);
+    } else if (matches.length === 1) {
+      const { record, hostMatch } = matches[0];
+      hostMatchedBySession.set(record.sessionId, {
+        agentId,
+        hostSessionId: record.hostSessionId,
+        sourceEntry: hostMatch.entry || null,
+        record,
+      });
+    }
+  }
+
+  const resolvedBySession = new Map();
+  for (const [agentId, records] of explicitByAgent) {
+    if (ambiguousAgents.has(agentId)) continue;
+    const record = records[0];
+    resolvedBySession.set(record.sessionId, { agentId, via: 'explicit', record });
+  }
+  for (const [sid, match] of hostMatchedBySession) {
+    if (ambiguousAgents.has(match.agentId)) continue;
+    resolvedBySession.set(sid, { agentId: match.agentId, via: 'hostSessionId', record: match.record, sourceEntry: match.sourceEntry });
+  }
+  for (const [sid, record] of selfUuidRecords) {
+    if (!resolvedBySession.has(sid)) {
+      resolvedBySession.set(sid, { agentId: sid, via: 'self', record });
+    }
+  }
+
+  return {
+    resolvedBySession,
+    explicitAgentBySession,
+    explicitlyMatchedAgents,
+    explicitByAgent,
+    hostByAgent,
+    hostMatchedBySession,
+    ambiguousAgents,
+    liveCountByHost,
+  };
+}
+function healKnownForLiveMatch(known, record, agentId, { nowMs, liveIds = new Set(), sourceEntry = null, updatedAtMs = 0, evictSameAgentDead = false } = {}) {
+  if (!known || !record || !UUID.test(String(record.sessionId || '')) || !isValidAgentId(agentId) || agentId === record.sessionId) return false;
+  const sid = record.sessionId;
+  const hostSessionId = isValidHostSessionId(record.hostSessionId) ? record.hostSessionId : null;
+  const hk = hostSessionId ? hostSessionId.toLowerCase() : null;
+  const prev = known[sid];
+  const sameAgent = Boolean(prev && prev.agentId === agentId);
+  const sameHost = !hostSessionId || prev?.hostSessionId === hostSessionId;
+  let changed = false;
+
+  if (!sameAgent || !sameHost) {
+    const base = sameAgent
+      ? prev
+      : (sourceEntry && sourceEntry.agentId === agentId ? sourceEntry : null);
+    known[sid] = {
+      ...(base && base.runtime ? { runtime: base.runtime } : {}),
+      ...(base && base.agentName ? { agentName: base.agentName } : {}),
+      ...(base && Number.isFinite(base.boundAtMs) && base.boundAtMs > 0 ? { boundAtMs: base.boundAtMs } : {}),
+      ...(base && Number.isFinite(base.leaseEpoch) && base.leaseEpoch >= 0 ? { leaseEpoch: base.leaseEpoch } : {}),
+      ...(base && Number.isFinite(base.expiresAt) && base.expiresAt > 0 ? { expiresAt: base.expiresAt } : {}),
+      agentId,
+      ...(hostSessionId ? { hostSessionId } : {}),
+      at: Math.max(nowMs, updatedAtMs || 0, (base && Number.isFinite(base.at) ? base.at : 0)),
+    };
+    changed = true;
+  }
+
+  for (const [deadSid, deadEntry] of Object.entries(known)) {
+    if (deadSid === sid || liveIds.has(deadSid) || !deadEntry) continue;
+    const deadHasValidHost = isValidHostSessionId(deadEntry.hostSessionId);
+    const sameHostDead = Boolean(hk && deadHasValidHost && deadEntry.hostSessionId.toLowerCase() === hk);
+    const sameAgentDeadWithHost = Boolean(deadEntry.agentId === agentId && deadHasValidHost);
+    const sameAgentDead = Boolean(evictSameAgentDead && deadEntry.agentId === agentId);
+    if (sameHostDead || sameAgentDeadWithHost || sameAgentDead) {
+      delete known[deadSid];
+      changed = true;
+    }
+  }
+  return changed;
+}
 function answersFile(stateRoot) { return sessionBindings.bindingsFile(stateRoot); }
 function readAnswers(stateRoot) { return sessionBindings.readRuntimeAnswers(stateRoot, { runtime: 'claude', matchesRuntime: isClaudeFamilyRuntime }); }
 function writeAnswers(stateRoot, value) { sessionBindings.writeRuntimeAnswers(stateRoot, value, { runtime: 'claude', matchesRuntime: isClaudeFamilyRuntime }); }
 
-// Pure local sync: copies authoritative local continue_agent records (agent-records.json) into claude-session-agents.json
-// and prunes dead sessions older than 24h. Performs 0 network calls, 0 timers, and 0 disk writes when unchanged.
+// Pure local sync: copies authoritative local records into session-bindings.json, backfills hostSessionId,
+// heals rotated sessions via hostSessionId before >24h dead-session pruning, and does 0 disk writes when unchanged.
 function refreshAnswers({ homeDir = os.homedir(), env = process.env, stateRoot, now = Date.now, isAlive = alive } = {}) {
   if (!stateRoot) return false;
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   const known = readAnswers(stateRoot);
-  const localMap = localSessionAgents({ homeDir, env });
-  const doorbellMap = doorbellSessionAgents(stateRoot);
+  const liveIds = new Set(sessions.map((record) => record.sessionId));
+  const { localState, doorbellState, localAmbiguousSessions, doorbellAmbiguousSessions, foreignBoundSessions } = readSessionContext({ homeDir, env, stateRoot });
   const nowMs = now();
   let changed = false;
+
+  // Pass 1: explicit sessionId sync + hostSessionId backfill.
   for (const record of sessions) {
-    const local = localMap.get(record.sessionId);
+    if (localAmbiguousSessions.has(record.sessionId) || foreignBoundSessions.has(record.sessionId)) continue;
+    const local = localState.map.get(record.sessionId);
     const prev = known[record.sessionId];
     const prevId = prev && isValidAgentId(prev.agentId) ? prev.agentId : null;
+    let targetAgentId = null;
+    let updatedAtMs = 0;
     if (local) {
       if (!prevId || prevId === record.sessionId || (prevId !== local.agentId && local.updatedAtMs > 0 && (!Number.isFinite(prev.at) || local.updatedAtMs >= prev.at))) {
-        known[record.sessionId] = { agentId: local.agentId, at: Math.max(nowMs, local.updatedAtMs || 0) };
+        targetAgentId = local.agentId;
+        updatedAtMs = local.updatedAtMs || 0;
+      } else if (prevId && prevId !== record.sessionId) {
+        targetAgentId = prevId;
+      }
+    } else if (prevId && prevId !== record.sessionId) {
+      targetAgentId = prevId;
+    } else {
+      const dbEntry = doorbellState.map.get(record.sessionId);
+      if (dbEntry && (!prevId || prevId === record.sessionId)) {
+        targetAgentId = dbEntry.agentId;
+        updatedAtMs = dbEntry.updatedAtMs || 0;
+      }
+    }
+    if (targetAgentId) {
+      if (healKnownForLiveMatch(known, record, targetAgentId, { nowMs, liveIds, updatedAtMs, evictSameAgentDead: false })) {
         changed = true;
       }
-      continue;
     }
-    const dbEntry = doorbellMap.get(record.sessionId);
-    if (dbEntry && (!prevId || prevId === record.sessionId)) {
-      known[record.sessionId] = { agentId: dbEntry.agentId, at: Math.max(nowMs, dbEntry.updatedAtMs || 0) };
+  }
+
+  // Pass 2: hostSessionId rotation heal BEFORE >24h dead-session pruning.
+  const resolution = resolveSessionsMap({
+    sessions,
+    answers: known,
+    localMap: localState.map,
+    doorbellMap: doorbellState.map,
+    ambiguousSessions: localAmbiguousSessions,
+    doorbellAmbiguousSessions,
+    foreignBoundSessions,
+    localHostMap: localState.hostMap,
+  });
+  for (const match of resolution.hostMatchedBySession.values()) {
+    if (resolution.ambiguousAgents.has(match.agentId)) continue;
+    if (healKnownForLiveMatch(known, match.record, match.agentId, { nowMs, liveIds, sourceEntry: match.sourceEntry, evictSameAgentDead: true })) {
       changed = true;
     }
   }
-  const liveIds = new Set(sessions.map((record) => record.sessionId));
+
   for (const id of Object.keys(known)) {
     if (!liveIds.has(id) && nowMs - (known[id] && known[id].at || 0) > 24 * 3600 * 1000) {
       delete known[id];
@@ -578,7 +861,7 @@ function applyNormalizedBindingsToMap(known, items, nowMs) {
   return sessionBindings.applyNormalizedBindingsToMap(known, items, nowMs, { defaultRuntime: 'claude' });
 }
 
-// Applies Central binding pushes (agent_binding_updated), one-shot session-bindings hydration, or roster fallback into claude-session-agents.json
+// Applies Central binding pushes (agent_binding_updated), one-shot session-bindings hydration, or roster fallback into session-bindings.json
 // and syncs existing doorbell.json entries when a live session matches an updated agentId. Performs 0 disk writes when unchanged.
 function applyBindingUpdates(stateRoot, updates, { now = Date.now, homeDir = os.homedir(), env = process.env, isAlive = alive } = {}) {
   if (!stateRoot || !updates) return { changed: false, updatedAgentIds: [] };
@@ -586,20 +869,68 @@ function applyBindingUpdates(stateRoot, updates, { now = Date.now, homeDir = os.
   const liveIds = new Set(sessions.map((record) => record.sessionId));
   const items = normalizeBindingUpdates(updates, liveIds);
   if (!items.length) return { changed: false, updatedAgentIds: [] };
+
+  // Attach hostSessionId from a matching unique live session before persisting.
+  const liveBySid = new Map();
+  for (const record of sessions) {
+    liveBySid.set(record.sessionId, [...(liveBySid.get(record.sessionId) || []), record]);
+  }
+  for (const item of items) {
+    if (!item.unbound && !item.foreignRuntime && item.sessionId && !isValidHostSessionId(item.hostSessionId)) {
+      const liveRecs = liveBySid.get(item.sessionId);
+      if (liveRecs && liveRecs.length === 1 && isValidHostSessionId(liveRecs[0].hostSessionId)) {
+        item.hostSessionId = liveRecs[0].hostSessionId;
+      }
+    }
+  }
+
   const known = readAnswers(stateRoot);
   const nowMs = now();
-  const { changed: answersChanged, updatedAgentIds } = applyNormalizedBindingsToMap(known, items, nowMs);
+  const applied = applyNormalizedBindingsToMap(known, items, nowMs);
+  let answersChanged = applied.changed;
+  const updatedAgentIds = applied.updatedAgentIds;
+
+  // Clear stale dead entries sharing the same hostSessionId for another agentId so Pass 2 never sees false conflicts.
+  for (const item of items) {
+    if (item.unbound || item.foreignRuntime || !item.sessionId || !item.agentId) continue;
+    const entry = known[item.sessionId];
+    const hk = entry && isValidHostSessionId(entry.hostSessionId) ? entry.hostSessionId.toLowerCase() : null;
+    if (!hk) continue;
+    for (const [deadSid, deadEntry] of Object.entries(known)) {
+      if (deadSid === item.sessionId || liveIds.has(deadSid) || !deadEntry) continue;
+      if (deadEntry.agentId !== item.agentId && isValidHostSessionId(deadEntry.hostSessionId) && deadEntry.hostSessionId.toLowerCase() === hk) {
+        delete known[deadSid];
+        answersChanged = true;
+      }
+    }
+  }
+
   if (answersChanged) {
     try { writeAnswers(stateRoot, known); } catch { /* best-effort */ }
   }
-  const localMap = localSessionAgents({ homeDir, env });
+  const { localState, doorbellState, localAmbiguousSessions, doorbellAmbiguousSessions, foreignBoundSessions } = readSessionContext({ homeDir, env, stateRoot });
+  const resolution = resolveSessionsMap({
+    sessions,
+    answers: known,
+    localMap: localState.map,
+    doorbellMap: doorbellState.map,
+    ambiguousSessions: localAmbiguousSessions,
+    doorbellAmbiguousSessions,
+    foreignBoundSessions,
+    localHostMap: localState.hostMap,
+  });
   const touchedAgents = new Set(updatedAgentIds);
   for (const item of items) if (!item.unbound && item.agentId) touchedAgents.add(item.agentId);
   let doorbellChanged = false;
   for (const agentId of touchedAgents) {
-    const matched = sessions.filter((record) => resolvedAgentForSession(record.sessionId, known, localMap) === agentId);
-    if (matched.length === 1) {
-      if (syncDoorbellEntry(stateRoot, agentId, matched[0], { homeDir, env })) {
+    if (resolution.ambiguousAgents.has(agentId)) continue;
+    const explicit = resolution.explicitByAgent.get(agentId);
+    const viaHost = resolution.hostByAgent.get(agentId);
+    const matchedRecord = (explicit && explicit.length === 1)
+      ? explicit[0]
+      : (viaHost && viaHost.length === 1 ? viaHost[0].record : null);
+    if (matchedRecord) {
+      if (syncDoorbellEntry(stateRoot, agentId, matchedRecord, { homeDir, env })) {
         doorbellChanged = true;
         updatedAgentIds.add(agentId);
       }
@@ -612,12 +943,21 @@ function unboundSessionIds({ homeDir = os.homedir(), env = process.env, stateRoo
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
-  const localMap = localSessionAgents({ homeDir, env });
-  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
+  const { localState, doorbellState, localAmbiguousSessions, doorbellAmbiguousSessions, foreignBoundSessions } = readSessionContext({ homeDir, env, stateRoot });
+  const resolution = resolveSessionsMap({
+    sessions,
+    answers,
+    localMap: localState.map,
+    doorbellMap: doorbellState.map,
+    ambiguousSessions: localAmbiguousSessions,
+    doorbellAmbiguousSessions,
+    foreignBoundSessions,
+    localHostMap: localState.hostMap,
+  });
   const out = [];
   for (const record of sessions) {
-    const resolved = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap);
-    if (!resolved || resolved === record.sessionId) out.push(record.sessionId);
+    const resolved = resolution.resolvedBySession.get(record.sessionId);
+    if (!resolved || resolved.via === 'self') out.push(record.sessionId);
   }
   return out;
 }
@@ -791,24 +1131,33 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
   const sessions = liveSessions({ homeDir, env }, { isAlive });
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
-  const localMap = localSessionAgents({ homeDir, env });
-  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
+  const { localState, doorbellState, localAmbiguousSessions, doorbellAmbiguousSessions, foreignBoundSessions } = readSessionContext({ homeDir, env, stateRoot });
+  const resolution = resolveSessionsMap({
+    sessions,
+    answers,
+    localMap: localState.map,
+    doorbellMap: doorbellState.map,
+    ambiguousSessions: localAmbiguousSessions,
+    doorbellAmbiguousSessions,
+    foreignBoundSessions,
+    localHostMap: localState.hostMap,
+  });
+
   const byAgent = new Map();
-  for (const record of sessions) {
-    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap);
-    if (!isValidAgentId(agentId)) continue;
-    byAgent.set(agentId, [...(byAgent.get(agentId) || []), record]);
+  for (const resolved of resolution.resolvedBySession.values()) {
+    byAgent.set(resolved.agentId, [...(byAgent.get(resolved.agentId) || []), resolved.record]);
   }
-  // When a previously bound session exited and a single fresh live session exists locally without an explicit binding
+  // When a previously bound session exited and a single fresh live session exists locally without an explicit or hostSessionId binding
   // (nor bound to another permanent agent), advertise connection-<thisSourceId> on the Doorbell so mail wakes it cleanly.
   // Fail-closed when 0 or >=2 live sessions exist.
   if (sessions.length === 1) {
     const sole = sessions[0];
     const connAgentId = localSourceAgentId(sole, { homeDir, env });
-    if (connAgentId && !byAgent.has(connAgentId)) {
-      const existingForSole = resolvedAgentForSession(sole.sessionId, answers, localMap, doorbellMap);
-      if (!existingForSole || existingForSole === sole.sessionId) {
-        if (existingForSole === sole.sessionId) byAgent.delete(sole.sessionId);
+    if (connAgentId && !byAgent.has(connAgentId) && !resolution.ambiguousAgents.has(connAgentId)) {
+      const existing = resolution.resolvedBySession.get(sole.sessionId);
+      const isBlocked = localAmbiguousSessions.has(sole.sessionId) || doorbellAmbiguousSessions.has(sole.sessionId) || foreignBoundSessions.has(sole.sessionId);
+      if (!isBlocked && (!existing || existing.via === 'self')) {
+        if (existing && existing.via === 'self') byAgent.delete(sole.sessionId);
         byAgent.set(connAgentId, [sole]);
       }
     }
@@ -818,7 +1167,9 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
     if (records.length !== 1) continue;
     const record = records[0];
     const transcript = typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl') ? record.transcriptPath : transcriptOf(record, { homeDir, env });
-    const fallbackName = doorbellMap && doorbellMap.get(record.sessionId)?.agentId === agentId ? doorbellMap.get(record.sessionId).displayName : null;
+    const fallbackName = (doorbellState.map && doorbellState.map.get(record.sessionId)?.agentId === agentId ? doorbellState.map.get(record.sessionId).displayName : null)
+      || doorbellState.displayNameByAgent.get(agentId)
+      || null;
     const displayName = (typeof record.name === 'string' && record.name.trim()) ? record.name.trim().slice(0, 200) : fallbackName;
     rows.push({ agentId, sessionId: record.sessionId, ...(Number.isFinite(record.updatedAt) ? { updatedAt: record.updatedAt } : {}), ...(transcript ? { receiptFile: transcript } : {}), ...(displayName ? { displayName } : {}) });
   }
@@ -847,20 +1198,35 @@ function syncDoorbellEntry(stateRoot, agentId, record, where = {}) {
     ...(nextReceipt ? { receiptFile: nextReceipt } : {}),
     updatedAt: new Date().toISOString(),
   };
+  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  let renamed = false;
   try {
-    const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-    return true;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmp, file);
+        renamed = true;
+        break;
+      } catch (err) {
+        if (!err || !RETRYABLE_RENAME_CODES.has(err.code) || attempt + 1 >= 4) break;
+      }
+    }
+    return renamed;
   } catch {
     return false;
+  } finally {
+    if (!renamed) {
+      try { fs.unlinkSync(tmp); } catch { /* already removed */ }
+    }
   }
 }
 
 // Synchronously/awaitedly resolves a target agentId to its single live Claude Desktop session during an incoming wake:
-//   1. Fast local lookup: agent-records.json (linkedSessionId) + cached claude-session-agents.json
-//   2. On miss: at most ONE read-only GET /runtime/agentmail/session-bindings (with 403/404 fallback to /roster),
+//   1. Fast local lookup: Pass 1 explicit sessionId (agent-records.json > session-bindings.json > doorbell.json)
+//   2. Pass 2 fail-closed hostSessionId fallback for rotated sessions (0 Central HTTP calls, auto-heals session-bindings.json)
+//   3. On miss: at most ONE read-only GET /runtime/agentmail/session-bindings (with 403/404 fallback to /roster),
 //      bounded by resolveTimeoutMs so short-lived wake scripts finish cleanly before exiting.
+//   4. Single-session connection-<thisSourceId> fallback when exactly 1 unbound live session exists.
 async function resolveLiveSession(agentId, where = {}, options = {}) {
   if (!isValidAgentId(agentId)) return { record: null, ambiguous: false, sessions: [] };
   const env = where.env || process.env;
@@ -874,24 +1240,51 @@ async function resolveLiveSession(agentId, where = {}, options = {}) {
   const sessions = liveSessions({ homeDir, env }, options);
   if (!sessions.length) return { record: null, ambiguous: false, sessions };
 
+  const liveIds = new Set(sessions.map((record) => record.sessionId));
   const answers = stateRoot ? readAnswers(stateRoot) : {};
-  const localMap = localSessionAgents({ homeDir, env });
-  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
-  const matchAll = (ans) => sessions.filter((record) => resolvedAgentForSession(record.sessionId, ans, localMap, doorbellMap) === agentId);
+  const { localState, doorbellState, localAmbiguousSessions, doorbellAmbiguousSessions, foreignBoundSessions } = readSessionContext({ homeDir, env, stateRoot });
 
-  let matched = matchAll(answers);
-  if (matched.length === 1) {
-    if (stateRoot && (!answers[matched[0].sessionId] || answers[matched[0].sessionId].agentId !== agentId)) {
-      const next = { ...answers, [matched[0].sessionId]: { agentId, at: now() } };
-      try { writeAnswers(stateRoot, next); } catch { /* best-effort */ }
+  const runResolve = (ans) => resolveSessionsMap({
+    sessions,
+    answers: ans,
+    localMap: localState.map,
+    doorbellMap: doorbellState.map,
+    ambiguousSessions: localAmbiguousSessions,
+    doorbellAmbiguousSessions,
+    foreignBoundSessions,
+    localHostMap: localState.hostMap,
+  });
+
+  const persistHeal = (record, { sourceEntry = null, evictSameAgentDead = false } = {}) => {
+    if (!stateRoot) return;
+    const current = readAnswers(stateRoot);
+    if (healKnownForLiveMatch(current, record, agentId, { nowMs: now(), liveIds, sourceEntry, evictSameAgentDead })) {
+      try { writeAnswers(stateRoot, current); } catch { /* best-effort */ }
     }
-    return { record: matched[0], ambiguous: false, sessions };
-  }
-  if (matched.length > 1) return { record: null, ambiguous: true, sessions };
+  };
 
-  // Not found locally: perform at most 1 strictly read-only session-bindings call for live unbound sessions.
+  // Step 1: Pass 1 explicit sessionId match (backfills hostSessionId if missing/changed).
+  const initialRes = runResolve(answers);
+  const explicitMatches = initialRes.explicitByAgent.get(agentId) || [];
+  if (explicitMatches.length === 1) {
+    persistHeal(explicitMatches[0], { evictSameAgentDead: false });
+    return { record: explicitMatches[0], ambiguous: false, sessions };
+  }
+  if (explicitMatches.length > 1) return { record: null, ambiguous: true, sessions };
+
+  // Step 2: Pass 2 fail-closed hostSessionId match (0 Central HTTP calls; auto-heals session-bindings.json).
+  if (options.forceFetch !== true) {
+    const hostMatches = initialRes.hostByAgent.get(agentId) || [];
+    if (hostMatches.length === 1) {
+      persistHeal(hostMatches[0].record, { sourceEntry: hostMatches[0].hostMatch.entry || null, evictSameAgentDead: true });
+      return { record: hostMatches[0].record, ambiguous: false, sessions };
+    }
+    if (hostMatches.length > 1) return { record: null, ambiguous: true, sessions };
+  }
+
+  // Step 3: Not found locally -> perform at most 1 strictly read-only session-bindings call for live unbound sessions.
   const candidates = sessions.filter((record) => {
-    const current = resolvedAgentForSession(record.sessionId, answers, localMap);
+    const current = resolvedAgentForSession(record.sessionId, answers, localState.map);
     return !current || current === record.sessionId || options.forceFetch === true;
   });
   if (!candidates.length) return { record: null, ambiguous: false, sessions };
@@ -915,21 +1308,41 @@ async function resolveLiveSession(agentId, where = {}, options = {}) {
       applyBindingUpdates(stateRoot, fetched, { now, homeDir, env, isAlive: options.isAlive });
       next = readAnswers(stateRoot);
     } else {
-      const liveIds = new Set(sessions.map((record) => record.sessionId));
       const items = normalizeBindingUpdates(fetched, liveIds);
       next = { ...answers };
       applyNormalizedBindingsToMap(next, items, now());
     }
   }
-  matched = matchAll(next);
-  if (matched.length === 1) return { record: matched[0], ambiguous: false, sessions };
-  if (matched.length > 1) return { record: null, ambiguous: true, sessions };
+  const postRes = runResolve(next);
+  const postExplicit = postRes.explicitByAgent.get(agentId) || [];
+  if (postExplicit.length === 1) {
+    persistHeal(postExplicit[0], { evictSameAgentDead: false });
+    return { record: postExplicit[0], ambiguous: false, sessions };
+  }
+  if (postExplicit.length > 1) return { record: null, ambiguous: true, sessions };
+  const postHost = postRes.hostByAgent.get(agentId) || [];
+  if (postHost.length === 1) {
+    persistHeal(postHost[0].record, { sourceEntry: postHost[0].hostMatch.entry || null, evictSameAgentDead: true });
+    return { record: postHost[0].record, ambiguous: false, sessions };
+  }
+  if (postHost.length > 1) return { record: null, ambiguous: true, sessions };
+
+  // Preserve self-UUID session resolution (agentId === record.sessionId) after the Central upgrade lookup,
+  // without persisting hostSessionId for an unbound self-UUID entry.
+  const postSelf = postRes.resolvedBySession.get(agentId);
+  if (postSelf && postSelf.via === 'self' && postSelf.record && postSelf.record.sessionId === agentId) {
+    return { record: postSelf.record, ambiguous: false, sessions };
+  }
+
+  // Step 4: Sole-session connection-<thisSourceId> fallback (backfills hostSessionId when stateRoot is set).
   if (sessions.length === 1) {
     const sole = sessions[0];
     const connAgentId = localSourceAgentId(sole, { homeDir, env });
     if (connAgentId && connAgentId === agentId) {
-      const existingForSole = resolvedAgentForSession(sole.sessionId, next, localMap, doorbellMap);
-      if (!existingForSole || existingForSole === sole.sessionId) {
+      const existing = postRes.resolvedBySession.get(sole.sessionId);
+      const isBlocked = localAmbiguousSessions.has(sole.sessionId) || doorbellAmbiguousSessions.has(sole.sessionId) || foreignBoundSessions.has(sole.sessionId);
+      if (!isBlocked && (!existing || existing.via === 'self')) {
+        persistHeal(sole, { evictSameAgentDead: false });
         return { record: sole, ambiguous: false, sessions };
       }
     }
@@ -1183,12 +1596,22 @@ function inspectSessions({
   const sessions = listInspectableSessions({ homeDir, env }, { isAlive });
   if (!sessions.length) return [];
   const answers = stateRoot ? readAnswers(stateRoot) : {};
-  const localMap = localSessionAgents({ homeDir, env });
-  const doorbellMap = stateRoot ? doorbellSessionAgents(stateRoot) : null;
+  const { localState, doorbellState, localAmbiguousSessions, doorbellAmbiguousSessions, foreignBoundSessions } = readSessionContext({ homeDir, env, stateRoot });
+  const resolution = resolveSessionsMap({
+    sessions,
+    answers,
+    localMap: localState.map,
+    doorbellMap: doorbellState.map,
+    ambiguousSessions: localAmbiguousSessions,
+    doorbellAmbiguousSessions,
+    foreignBoundSessions,
+    localHostMap: localState.hostMap,
+  });
   const results = [];
 
   for (const record of sessions) {
-    const agentId = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap) || record.sessionId;
+    const resolved = resolution.resolvedBySession.get(record.sessionId);
+    const agentId = (resolved && isValidAgentId(resolved.agentId)) ? resolved.agentId : record.sessionId;
     const mainTranscript = (typeof record.transcriptPath === 'string' && path.isAbsolute(record.transcriptPath) && record.transcriptPath.endsWith('.jsonl'))
       ? record.transcriptPath
       : transcriptOf(record, { homeDir, env });
