@@ -10,16 +10,17 @@ function page() {
   const root = { innerHTML: '', className: '', contains: () => false, querySelector: () => null, addEventListener: (type, fn) => { listeners[type] = fn; } };
   globalThis.document = { createElement: () => root, getElementById: () => null, activeElement: null };
   const press = (what, value) => listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (name) => (name === 'data-w' ? what : value) }) } });
+  const choose = (what, value) => listeners.change({ target: { getAttribute: (name) => (name === 'data-w' ? what : null), value } });
   const type = (id, value) => listeners.input({ target: { id, value } });
-  return { el: { appendChild() {}, isConnected: true }, root, press, type };
+  return { el: { appendChild() {}, isConnected: true }, root, press, choose, type };
 }
 
-function node({ agents = [], usable = [], ai = { kind: 'none' }, needsKey = false, speech = { have: true }, signin = null, link = 'connected', step = '', tour = { ok: true } } = {}) {
+function node({ agents = [], usable = [], ai = { kind: 'none' }, needsKey = false, speech = { have: true }, signin = null, link = 'connected', step = '', tour = { ok: true }, microphones = [], microphone = 'default' } = {}) {
   const sent = [];
   const sky = { enabled: true, autoAllow: false, voice: {
-    wizard: { done: false, step }, speech, signin, usable, needsKey, setUp: false, voices: [], models: [], model: '',
+    wizard: { done: false, step }, speech, signin, usable, needsKey, setUp: false, voices: [], microphones, models: [], model: '',
     ais: [{ id: 'subscription:nlc', label: 'My NLC subscription' }, { id: 'key:openrouter', label: 'My OpenRouter API key' }, ...agents, { id: 'none', label: 'None' }],
-    settings: { callSign: 'Hey OpenSky', voice: 'default', ai, look: { theme: 'system', size: 132, place: 'br' } },
+    settings: { callSign: 'Hey OpenSky', voice: 'default', microphone, ai, look: { theme: 'system', size: 132, place: 'br' } },
   } };
   let closed = false;
   const ctx = {
@@ -29,6 +30,7 @@ function node({ agents = [], usable = [], ai = { kind: 'none' }, needsKey = fals
       const route = path.split('/').pop();
       sent.push([route, body]);
       if (route === 'voice' && body.callSign) sky.voice.settings.callSign = body.callSign;
+      if (route === 'voice' && body.microphone) sky.voice.settings.microphone = body.microphone;
       if (route === 'voice' && body.ai) { const [kind, provider] = body.ai.split(':'); sky.voice.settings.ai = provider ? { kind, provider } : { kind }; }
       if (route === 'voice' && body.model) { sky.voice.model = body.model; sky.voice.models = [body.model]; }
       if (route === 'voice' && body.aiKey) sky.voice.needsKey = false;
@@ -45,8 +47,9 @@ async function open(options) {
   const one = wizard.create(screen.el, fake.ctx);
   await one.ready;
   const press = async (what, value) => { screen.press(what, value); await settle(); };
+  const choose = async (what, value) => { screen.choose(what, value); await settle(); };
   const type = (id, value) => screen.type(id, value);
-  return { ...fake, screen, press, type, html: () => screen.root.innerHTML, end: () => one.destroy() };
+  return { ...fake, screen, press, choose, type, html: () => screen.root.innerHTML, end: () => one.destroy() };
 }
 
 test('only pressing Next keeps the name Hey OpenSky and starts the walkthrough as the wizard', async () => {
@@ -174,4 +177,49 @@ test('the choice on who does the work says in one line what it means', async () 
   await one.press('worker', 'self');
   assert.match(one.html(), /You speak, and OpenSky does it on this computer/);
   one.end();
+});
+
+test('Voice & Placement renders Microphone dropdown with sound settings button, posts changes, preserves unplugged device, and advances to Ready', async () => {
+  const one = await open({
+    step: 'look',
+    microphones: [
+      { id: 'default', name: 'Duplicate Default' },
+      { id: 'usb-studio-1', name: 'USB Studio Microphone' },
+      { id: 'usb-audio-2', name: 'USB Audio Device' },
+      { id: 'usb-studio-1', name: 'Duplicate Studio' },
+    ],
+  });
+  assert.match(one.html(), /id="w-microphone" data-w="microphone"/);
+  assert.match(one.html(), /data-w="sound">Open sound settings<\/button>/);
+  const selectHtml = /<select id="w-microphone"[\s\S]*?<\/select>/.exec(one.html())[0];
+  const opts = [...selectHtml.matchAll(/<option value="([^"]+)"([^>]*)>([^<]+)<\/option>/g)].map((m) => [m[1], m[2].includes('selected'), m[3]]);
+  assert.deepEqual(opts, [
+    ['default', true, 'System default'],
+    ['usb-studio-1', false, 'USB Studio Microphone'],
+    ['usb-audio-2', false, 'USB Audio Device'],
+  ]);
+
+  await one.choose('microphone', 'usb-studio-1');
+  assert.deepEqual(one.sent.at(-1), ['voice', { microphone: 'usb-studio-1' }]);
+  assert.match(one.html(), /value="usb-studio-1" selected>USB Studio Microphone/);
+
+  await one.press('sound');
+  assert.deepEqual(one.sent.at(-1), ['microphone', { page: 'sound' }]);
+
+  await one.press('next');
+  assert.match(one.html(), /Should it ask before it sends/);
+  await one.press('next');
+  assert.match(one.html(), /<h4>Ready<\/h4>/);
+  assert.match(one.html(), /data-w="start"/);
+  one.end();
+
+  // Unplugged saved microphone remains selected in the dropdown
+  const unplugged = await open({
+    step: 'look',
+    microphone: 'Saved External Mic',
+    microphones: [{ id: 'usb-audio-2', name: 'USB Audio Device' }],
+  });
+  const unpluggedSelect = /<select id="w-microphone"[\s\S]*?<\/select>/.exec(unplugged.html())[0];
+  assert.match(unpluggedSelect, /value="Saved External Mic" selected>Saved External Mic/);
+  unplugged.end();
 });

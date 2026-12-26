@@ -348,7 +348,7 @@ test('the window says what is true in each state', async () => {
   assert.doesNotMatch(ready, /sky-mute|>For your assistant</);
   assert.match(ready, /data-action="open-skydive"/);
   assert.doesNotMatch(ready, /opensky-setup|<b>Sky/);
-  assert.deepEqual([...ready.matchAll(/data-opensky="(\w+)"/g)].map((m) => m[1]), ['name', 'voice', 'ai', 'size', 'place', 'theme']);
+  assert.deepEqual([...ready.matchAll(/data-opensky="(\w+)"/g)].map((m) => m[1]), ['name', 'voice', 'microphone', 'ai', 'size', 'place', 'theme']);
   const voices = [{ id: 'everly', name: 'Everly' }, { id: 'hadley', name: 'Hadley', default: true }];
   assert.match(await page({}, { settings: READY, voices }), /value="hadley" selected>Hadley/, 'the standard voice is the one the voice package names');
   assert.match(await page({}, { settings: { ...READY, voice: 'everly' }, voices }), /value="everly" selected>Everly/);
@@ -360,8 +360,9 @@ test('the window says what is true in each state', async () => {
   assert.doesNotMatch(off, /sky-mute|>For your assistant<|opensky-setup/);
   assert.match(await page({}, { deaf: 'refused' }), /The microphone is off for all apps[\s\S]*data-page="privacy">Open Windows settings/);
   const none = await page({}, { deaf: 'missing' });
-  assert.match(none, /No microphone found<[\s\S]*Connect one, then say hello</);
-  assert.doesNotMatch(none, /open-microphone/);
+  const noneNotice = /<section class="notice mic"[^>]*>[\s\S]*?<\/section>/.exec(none)[0];
+  assert.match(noneNotice, /No microphone found<[\s\S]*Connect one, then say hello</);
+  assert.doesNotMatch(noneNotice, /open-microphone/);
   assert.match(await page({}, { deaf: 'silent' }), /OpenSky hears nothing<[\s\S]*data-page="sound">Open sound settings/);
   const first = await page({}, { touring: true, voices: [{ id: 'hadley', name: 'Hadley', default: true }] });
   assert.match(first, /class="view skydive"[\s\S]*value="hadley" selected/, 'the walkthrough points at the settings before setup is done');
@@ -595,4 +596,147 @@ test('the window can be taken by its whole top, as a program\u2019s title bar is
 test('a button under a note does not take the note\u2019s faint color, which reads as switched off', () => {
   const css = fs.readFileSync(path.join(__dirname, '../../lib/nlc-node/ui/window.css'), 'utf8');
   assert.match(css, /\.se-inner \.os-signin \.btn \{[^}]*color: var\(--fg\)/);
+});
+
+test('microphone selection parses, persists, enumerates from /v1/voice/microphones, and renders in Settings Voice tab', async (t) => {
+  assert.deepEqual(voicePatchFromWindow({ microphone: '  usb-mic-1  ' }), { microphone: 'usb-mic-1' });
+  assert.deepEqual(voicePatchFromWindow({ microphone: '   ' }), {});
+  assert.equal(voicePatchFromWindow({ microphone: 'm'.repeat(250) }).microphone.length, 200);
+
+  const one = setup(t, {
+    voice: READY,
+    answer: {
+      '/v1/voice/microphones': () => [200, {
+        ok: true,
+        microphones: [
+          { id: 'default', name: 'Ignored Duplicate Default' },
+          { id: 'usb-studio-1', name: 'USB Studio Microphone' },
+          { id: 'usb-audio-2', name: 'USB Audio Device' },
+          { id: 'usb-studio-1', name: 'Duplicate Entry' },
+          { id: '  ', name: 'Blank Id' },
+          null,
+        ],
+      }],
+    },
+  });
+  // Before start, sidecar is stopped: microphones degrades cleanly to []
+  assert.deepEqual((await one.inst.voiceSnapshot()).microphones, []);
+
+  await one.inst.start();
+  await until(() => one.posts('/v1/voice').length === 1, 'ready');
+  const snap = await one.inst.voiceSnapshot();
+  assert.deepEqual(snap.microphones, [
+    { id: 'default', name: 'Ignored Duplicate Default' },
+    { id: 'usb-studio-1', name: 'USB Studio Microphone' },
+    { id: 'usb-audio-2', name: 'USB Audio Device' },
+    { id: 'usb-studio-1', name: 'Duplicate Entry' },
+  ]);
+
+  assert.equal((await one.inst.changeVoice(voicePatchFromWindow({ microphone: 'usb-studio-1' }))).ok, true);
+  assert.equal(one.posts('/v1/voice').at(-1).microphone, 'usb-studio-1');
+  assert.equal(one.voice().microphone, 'usb-studio-1');
+
+  // Sidecar error / 404 on /v1/voice/microphones degrades safely to []
+  const failing = setup(t, {
+    voice: READY,
+    answer: { '/v1/voice/microphones': () => [404, { ok: false }] },
+  });
+  await failing.inst.start();
+  await until(() => failing.posts('/v1/voice').length === 1, 'failing ready');
+  assert.deepEqual((await failing.inst.voiceSnapshot()).microphones, []);
+
+  // Settings Voice tab renders #os-microphone with System default, deduplicated live devices, and inline Open sound settings button
+  const html = await page({}, {
+    settings: { ...READY, microphone: 'usb-studio-1' },
+    microphones: [
+      { id: 'default', name: 'Default Alias' },
+      { id: 'usb-studio-1', name: 'USB Studio Microphone' },
+      { id: 'usb-audio-2', name: 'USB Audio Device' },
+      { id: 'usb-studio-1', name: 'Duplicate Studio' },
+    ],
+  });
+  const micRow = /<div class="os-row[^"]*"><label for="os-microphone">Microphone<\/label>[\s\S]*?<\/div>/.exec(html);
+  assert.ok(micRow, 'Microphone row must render in Settings Voice tab');
+  assert.match(micRow[0], /id="os-microphone" data-opensky="microphone"/);
+  assert.match(micRow[0], /data-action="open-microphone" data-page="sound">Open sound settings<\/button>/);
+  const micOpts = [...micRow[0].matchAll(/<option value="([^"]+)"([^>]*)>([^<]+)<\/option>/g)].map((m) => [m[1], m[2].includes('selected'), m[3]]);
+  assert.deepEqual(micOpts, [
+    ['default', false, 'System default'],
+    ['usb-studio-1', true, 'USB Studio Microphone'],
+    ['usb-audio-2', false, 'USB Audio Device'],
+  ]);
+
+  // Unplugged saved microphone stays preserved in the select
+  const unplugged = await page({}, {
+    settings: { ...READY, microphone: 'Unplugged USB Mic' },
+    microphones: [{ id: 'usb-audio-2', name: 'USB Audio Device' }],
+  });
+  const unpluggedSelect = /<select id="os-microphone"[\s\S]*?<\/select>/.exec(unplugged)[0];
+  const unpluggedOpts = [...unpluggedSelect.matchAll(/<option value="([^"]+)"([^>]*)>([^<]+)<\/option>/g)].map((m) => [m[1], m[2].includes('selected'), m[3]]);
+  assert.deepEqual(unpluggedOpts, [
+    ['default', false, 'System default'],
+    ['usb-audio-2', false, 'USB Audio Device'],
+    ['Unplugged USB Mic', true, 'Unplugged USB Mic'],
+  ]);
+
+  // Window API routes POST /v1/window/skydive/voice { microphone } and exposes default microphones: [] in state
+  let micOpenedSound = null;
+  const win = createWindow({
+    grants: { list: () => [], isPaused: () => false },
+    actionLog: { tools: {} },
+    connectionState: { getState: () => 'connected' },
+    platform: 'win32',
+    openPrivacySettings: async (pageUrl) => { micOpenedSound = pageUrl; return true; },
+    skydiveState: {
+      getStatus: async () => ({ enabled: true, running: true, installed: true, voice: { state: 'ready', lastError: '' } }),
+      voice: async () => ({ offered: true, voices: [], settings: one.voice() }),
+      changeVoice: (patch, extra) => one.inst.changeVoice(patch, extra),
+    },
+  });
+  assert.equal((await win.windowApi('POST', '/v1/window/skydive/voice', { microphone: 'usb-audio-2' })).json.ok, true);
+  assert.equal(one.voice().microphone, 'usb-audio-2');
+  const st = (await win.windowApi('GET', '/v1/window/state')).json;
+  assert.deepEqual(st.skydive.voice.microphones, []);
+  assert.equal(st.skydive.voice.settings.microphone, 'usb-audio-2');
+  assert.equal((await win.windowApi('POST', '/v1/window/skydive/microphone', { page: 'sound' })).json.ok, true);
+  assert.equal(micOpenedSound, 'ms-settings:sound');
+});
+
+test('skydive_status propagates /v1/health lastError and voice while degrading cleanly when stopped or health fails', async (t) => {
+  const healthReply = { status: 200, json: { ok: true, lastError: 'Audio device disconnected', voice: { state: 'error', microphone: 'missing', lastError: 'No input signal' } } };
+  const one = setup(t, {
+    voice: READY,
+    answer: { '/v1/health': () => [healthReply.status, healthReply.json] },
+  });
+
+  // Stopped sidecar degrades cleanly without voice field
+  const stopped = await one.inst.tools.skydive_status();
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.lastError, '');
+  assert.equal('voice' in stopped, false);
+
+  await one.inst.start();
+  await until(() => one.posts('/v1/voice').length === 1, 'ready');
+
+  // Top-level health.lastError and voice object are propagated
+  const topErr = await one.inst.tools.skydive_status();
+  assert.equal(topErr.running, true);
+  assert.equal(topErr.lastError, 'Audio device disconnected');
+  assert.deepEqual(topErr.voice, { state: 'error', microphone: 'missing', lastError: 'No input signal' });
+
+  // Nested health.voice.lastError propagates when top-level health.lastError is empty
+  healthReply.json = { ok: true, lastError: '', voice: { state: 'degraded', microphone: 'silent', lastError: 'Microphone stream stalled' } };
+  const nestedErr = await one.inst.tools.skydive_status();
+  assert.equal(nestedErr.lastError, 'Microphone stream stalled');
+  assert.deepEqual(nestedErr.voice, { state: 'degraded', microphone: 'silent', lastError: 'Microphone stream stalled' });
+
+  // Health HTTP 500 degrades cleanly without throwing
+  healthReply.status = 500;
+  healthReply.json = { ok: false };
+  const degraded = await one.inst.tools.skydive_status();
+  assert.equal(degraded.ok, true);
+  assert.equal(degraded.running, true);
+  assert.equal(degraded.lastError, '');
+  assert.equal('voice' in degraded, false);
 });

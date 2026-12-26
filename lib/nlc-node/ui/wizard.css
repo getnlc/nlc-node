@@ -51,10 +51,11 @@
 .w-summary .btn { height: 26px; border-color: transparent; color: var(--accent); }
 
 @media (max-width: 520px) { .w-hero, .w-shown { display: none; } .w-foot { flex-wrap: wrap; } .w-progress { flex-basis: 100%; order: -1; } }
-/* Voice and look holds four choices and the sphere in the small window. */
-.w-split .os-row { margin-top: var(--space-2); }
+/* Voice and look holds five choices and the sphere in the small window. */
+.w-split .os-row { margin-top: 6px; gap: 2px var(--space-2); }
 .w-split .os-row:first-child { margin-top: 0; }
-.w-split .os-row select { height: 32px; }
+.w-split .os-row select { height: 30px; }
+.w-split .os-row .btn { height: 30px; white-space: nowrap; }
 /* The step names stay on one line each. */
 .w-root .se-left-col { width: auto; }
 .w-root .se-tab { white-space: nowrap; }

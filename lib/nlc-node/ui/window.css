@@ -121,7 +121,7 @@ ul { list-style: none; }
 .os-seg { display: flex; gap: var(--space-2); }
 .os-seg button { padding: var(--space-2) var(--space-4); border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--mute); cursor: pointer; }
 .os-seg button:not(.on):hover { background: var(--hover); color: var(--fg); }
-.se-inner .os-row .btn, .se-inner .os-signin .btn { height: 32px; padding: 0 var(--space-3); border-radius: 6px; background: transparent; color: var(--fg); font-size: 12px; font-weight: 600; }
+.se-inner .os-row .btn, .se-inner .os-signin .btn { height: 32px; padding: 0 var(--space-3); border-radius: 6px; background: transparent; color: var(--fg); font-size: 12px; font-weight: 600; flex: none; white-space: nowrap; }
 .os-row .btn:disabled { opacity: .55; cursor: default; }
 @media (max-width: 360px) { .clip-actions .sky-note { display: none; } } /* in a narrow window the switch stays in sight */
 /* In a window of its own (the launcher, or anything as small as the panel) the modal is the whole window. */
