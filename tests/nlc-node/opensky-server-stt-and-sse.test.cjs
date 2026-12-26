@@ -171,7 +171,7 @@ test('resolveSkydiveBinary prefers OpenSky.exe / OpenSky.app and falls back to l
   assert.equal(path.basename(resolveSkydiveBinary({ stateRoot: dir, platform: 'darwin' })), 'OpenSky');
 });
 
-test('zero setInterval polling remains in NLC Node UI and try runner; version pin is 0.2.5; NSIS stops cleanly and cleans temp WAVs', () => {
+test('zero setInterval polling remains in NLC Node UI and try runner; version pin is 0.2.6; NSIS stops cleanly and cleans temp WAVs', () => {
   for (const rel of [
     'lib/nlc-node/ui/app.js',
     'lib/nlc-node/ui/wizard.js',
@@ -181,8 +181,8 @@ test('zero setInterval polling remains in NLC Node UI and try runner; version pi
     assert.equal(/\bsetInterval\s*\(/.test(src), false, `${rel} must not contain setInterval polling`);
   }
   const pin = JSON.parse(fs.readFileSync(path.join(ROOT, 'installer/nlc-node/skydive-version.json'), 'utf8'));
-  assert.equal(pin.version, '0.2.5');
-  assert.equal(pin.tag, 'v0.2.5');
+  assert.equal(pin.version, '0.2.6');
+  assert.equal(pin.tag, 'v0.2.6');
   const nsi = fs.readFileSync(path.join(ROOT, 'installer/nlc-node/windows/nlc-node.nsi'), 'utf8');
   assert.match(nsi, /--stop/);
   assert.doesNotMatch(nsi, /taskkill \/F \/IM "(?:OpenSky|Skydive)\.exe"/);

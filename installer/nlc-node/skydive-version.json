@@ -1,6 +1,6 @@
 {
-  "version": "0.2.5",
-  "tag": "v0.2.5",
+  "version": "0.2.6",
+  "tag": "v0.2.6",
   "updateManifestPath": "/downloads/nlc-skydive/current/manifest.json",
   "upstream": {
     "repository": "saadkamal/opensky",
@@ -9,8 +9,8 @@
     "commit": "2edeca4f0b0248a52079bfbd8d8dca235ce1af23"
   },
   "assets": {
-    "win32-x64": "skydive-0.2.5-win32-x64.zip",
-    "darwin-arm64": "skydive-0.2.5-darwin-arm64.zip",
-    "darwin-x64": "skydive-0.2.5-darwin-x64.zip"
+    "win32-x64": "skydive-0.2.6-win32-x64.zip",
+    "darwin-arm64": "skydive-0.2.6-darwin-arm64.zip",
+    "darwin-x64": "skydive-0.2.6-darwin-x64.zip"
   }
 }
