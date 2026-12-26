@@ -805,3 +805,73 @@ test('13. Pre-submission timeout budget exits with notSubmitted=true and legacy 
   rows = codexPlug.desktop.agents({ homeDir: dir, env, stateRoot });
   assert.deepEqual(rows.map((r) => r.agentId).sort(), [PRIMARY_THREAD, FRESH_THREAD].sort(), 'when legacy Codex lane is disabled (0), all Codex Desktop chats auto-register');
 });
+
+test('14. codex fetchSessionBindings multi-profile 401 & auth-403 fallback + working-credential memory', async (t) => {
+  const codexSession = require(path.join(PLUGS, 'codex-desktop-session.cjs'));
+  const resetCache = () => {
+    if (typeof codexSession._resetWorkingCredentialCache === 'function') codexSession._resetWorkingCredentialCache();
+  };
+  t.after(resetCache);
+  const writeCred = (credDir, { token, digest }) => {
+    fs.mkdirSync(credDir, { recursive: true });
+    fs.writeFileSync(path.join(credDir, 'nlc-central-installation.json'), JSON.stringify({
+      runtimeExchangeUrl: 'https://central.fixture/runtime/event',
+      runtimeInstallationToken: token,
+      localPrincipalDigest: digest,
+    }));
+  };
+
+  // 401 fallback + working-credential memory
+  {
+    resetCache();
+    const dir = tmpDir(t, 'codex-cred-401-');
+    writeCred(path.join(dir, '.codex', 'nlc-central-v2', 'credentials'), { token: 'stale-codex-tok', digest: '1'.repeat(64) });
+    writeCred(path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials'), { token: 'valid-work-tok', digest: '2'.repeat(64) });
+
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ path: new URL(url).pathname, method: init.method, auth: init.headers.authorization });
+      if (init.headers.authorization === 'Bearer stale-codex-tok') {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: PRIMARY_THREAD, agentId: SAMPLE_AGENT }] }) };
+    };
+
+    const first = await codexSession.fetchSessionBindings([PRIMARY_THREAD], { homeDir: dir, env: {} }, fetchImpl);
+    assert.deepEqual(first, { bindings: [{ sessionId: PRIMARY_THREAD, agentId: SAMPLE_AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer stale-codex-tok' },
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer valid-work-tok' },
+    ], '401 must skip /roster and fall back to ~/.nlc-work');
+
+    calls.length = 0;
+    const second = await codexSession.fetchSessionBindings([PRIMARY_THREAD], { homeDir: dir, env: {} }, fetchImpl);
+    assert.deepEqual(second, { bindings: [{ sessionId: PRIMARY_THREAD, agentId: SAMPLE_AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer valid-work-tok' },
+    ], 'second call must use remembered working cred directly with 0 stale hits');
+  }
+
+  // Auth-403 fallback (skips /roster on source_credential_invalid)
+  {
+    resetCache();
+    const dir = tmpDir(t, 'codex-cred-403-');
+    writeCred(path.join(dir, '.codex', 'nlc-central-v2', 'credentials'), { token: 'revoked-codex-tok', digest: '3'.repeat(64) });
+    writeCred(path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials'), { token: 'good-work-tok', digest: '4'.repeat(64) });
+
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ path: new URL(url).pathname, method: init.method, auth: init.headers.authorization });
+      if (init.headers.authorization === 'Bearer revoked-codex-tok') {
+        return { ok: false, status: 403, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: PRIMARY_THREAD, agentId: SAMPLE_AGENT }] }) };
+    };
+    const res = await codexSession.fetchSessionBindings([PRIMARY_THREAD], { homeDir: dir, env: {} }, fetchImpl);
+    assert.deepEqual(res, { bindings: [{ sessionId: PRIMARY_THREAD, agentId: SAMPLE_AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer revoked-codex-tok' },
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer good-work-tok' },
+    ], 'auth-rejected 403 must skip /roster and fall back to ~/.nlc-work');
+  }
+});

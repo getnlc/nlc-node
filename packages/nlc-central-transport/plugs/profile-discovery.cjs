@@ -8,7 +8,55 @@ const path = require('node:path');
 
 const MAX_NLC_PROFILE_DIRS = 64;
 const MAX_SETTINGS_BYTES = 512 * 1024;
+const MAX_CREDENTIAL_CANDIDATES = 16;
+const MAX_WORKING_CREDENTIALS = 32;
 const ENV_KEYS = Object.freeze(['NLC_CENTRAL_CREDENTIAL_DIR', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
+const AUTH_REJECTION_RE = /\b(?:source_credential_invalid|local_principal_mismatch|not_entitled|entitlement_inactive|unauthorized|invalid_token|installation_revoked|revoked)\b/i;
+
+const workingCredentialKeys = new Set();
+
+function credentialKey(cred) {
+  if (!cred || typeof cred !== 'object') return null;
+  if (typeof cred.exchangeUrl !== 'string' || !cred.exchangeUrl) return null;
+  if (typeof cred.token !== 'string' || !cred.token) return null;
+  if (typeof cred.digest !== 'string' || !cred.digest) return null;
+  return cred.exchangeUrl + '\0' + cred.token + '\0' + cred.digest;
+}
+
+function rememberWorkingCredential(cred) {
+  const key = credentialKey(cred);
+  if (!key) return;
+  workingCredentialKeys.delete(key);
+  workingCredentialKeys.add(key);
+  while (workingCredentialKeys.size > MAX_WORKING_CREDENTIALS) {
+    workingCredentialKeys.delete(workingCredentialKeys.values().next().value);
+  }
+}
+
+function forgetWorkingCredential(cred) {
+  const key = credentialKey(cred);
+  if (!key) return;
+  workingCredentialKeys.delete(key);
+}
+
+function _resetWorkingCredentialCache() {
+  workingCredentialKeys.clear();
+}
+
+function isAuthRejection(status, bodyText) {
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  if (typeof bodyText !== 'string' || !bodyText.trim()) return false;
+  try {
+    const parsed = JSON.parse(bodyText);
+    if (parsed && typeof parsed === 'object') {
+      const fields = [parsed.error, parsed.reason, parsed.code, parsed.message].filter((v) => typeof v === 'string');
+      if (fields.some((f) => AUTH_REJECTION_RE.test(f))) return true;
+      return false;
+    }
+  } catch { /* inspect raw text below */ }
+  return AUTH_REJECTION_RE.test(bodyText);
+}
 
 function normalizeDirPath(raw, homeDir) {
   if (typeof raw !== 'string') return null;
@@ -248,6 +296,82 @@ function discoverClaudeConfigDirs({ homeDir = os.homedir(), env = process.env } 
   return dirs;
 }
 
+function explicitEnvCredentialFiles({ homeDir = os.homedir(), env = process.env } = {}) {
+  const explicit = new Set();
+  const addFile = (file) => {
+    if (!file) return;
+    explicit.add(process.platform === 'win32' ? file.toLowerCase() : file);
+  };
+  if (env.NLC_CENTRAL_CREDENTIAL_DIR) {
+    const norm = normalizeDirPath(env.NLC_CENTRAL_CREDENTIAL_DIR, homeDir);
+    if (norm) {
+      addFile(path.join(norm, 'nlc-central-installation.json'));
+      addFile(path.join(norm, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'));
+    }
+  }
+  if (env.CLAUDE_CONFIG_DIR) {
+    const norm = normalizeDirPath(env.CLAUDE_CONFIG_DIR, homeDir);
+    if (norm) addFile(path.join(norm, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'));
+  }
+  if (env.CODEX_HOME) {
+    const norm = normalizeDirPath(env.CODEX_HOME, homeDir);
+    if (norm) addFile(path.join(norm, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'));
+  }
+  return explicit;
+}
+
+function readInstallationCredentials(where = {}) {
+  const homeDir = where.homeDir || os.homedir();
+  const env = where.env || process.env;
+  const files = discoverInstallationCredentialFiles({ ...where, homeDir, env });
+  const explicitFiles = explicitEnvCredentialFiles({ homeDir, env });
+  const seenKeys = new Set();
+  const explicitGroup = [];
+  const fallbackGroup = [];
+
+  for (const file of files) {
+    if (explicitGroup.length + fallbackGroup.length >= MAX_CREDENTIAL_CANDIDATES) break;
+    let doc;
+    try {
+      doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!doc || typeof doc !== 'object') continue;
+    const exchangeUrl = doc.runtimeExchangeUrl || doc.NLC_CENTRAL_RUNTIME_EXCHANGE_URL;
+    const token = doc.installationToken || doc.runtimeInstallationToken || doc.NLC_CENTRAL_INSTALLATION_TOKEN;
+    const digest = doc.localPrincipalDigest || doc.NLC_CENTRAL_INSTALLATION_PRINCIPAL_DIGEST;
+    if (typeof exchangeUrl !== 'string' || !exchangeUrl || typeof token !== 'string' || !token || typeof digest !== 'string' || !digest) {
+      continue;
+    }
+    const entry = { exchangeUrl, token, digest };
+    const key = credentialKey(entry);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const fileKey = process.platform === 'win32' ? file.toLowerCase() : file;
+    if (explicitFiles.has(fileKey)) explicitGroup.push({ entry, key });
+    else fallbackGroup.push({ entry, key });
+  }
+
+  let orderedFallback = fallbackGroup;
+  if (workingCredentialKeys.size > 0 && fallbackGroup.length > 1) {
+    const recency = [...workingCredentialKeys];
+    const promoted = [];
+    const rest = [];
+    for (const item of fallbackGroup) {
+      const rank = recency.indexOf(item.key);
+      if (rank >= 0) promoted.push({ item, rank });
+      else rest.push(item);
+    }
+    if (promoted.length > 0) {
+      promoted.sort((a, b) => b.rank - a.rank);
+      orderedFallback = [...promoted.map((p) => p.item), ...rest];
+    }
+  }
+
+  return [...explicitGroup, ...orderedFallback].map((item) => item.entry);
+}
+
 module.exports = {
   discoverProfileRoots,
   discoverCredentialDirs,
@@ -256,4 +380,9 @@ module.exports = {
   discoverClaudeConfigDirs,
   extractEnvDirsFromSettingsFile,
   scanNlcHomeDirs,
+  readInstallationCredentials,
+  rememberWorkingCredential,
+  forgetWorkingCredential,
+  _resetWorkingCredentialCache,
+  isAuthRejection,
 };

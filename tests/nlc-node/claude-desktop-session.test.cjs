@@ -612,3 +612,188 @@ test('REPA-2026-12-24-50: localSessionAgents and normalizeBindingUpdates accept 
   assert.equal(frame.message.content, 'wake atlas claude-code-nlc-link');
   assert.equal(frame.priority, 'now');
 });
+
+test('fetchSessionBindings multi-profile 401 fallback, working-cred memory, 403 auth vs route_disabled, rotation recovery, deduplication, and explicit env priority', async (t) => {
+  const writeCred = (credDir, { url = 'https://central.example/runtime/event', token, digest }) => {
+    fs.mkdirSync(credDir, { recursive: true });
+    fs.writeFileSync(path.join(credDir, 'nlc-central-installation.json'), JSON.stringify({
+      runtimeExchangeUrl: url,
+      runtimeInstallationToken: token,
+      localPrincipalDigest: digest,
+    }));
+  };
+  const resetCache = () => {
+    if (typeof session._resetWorkingCredentialCache === 'function') session._resetWorkingCredentialCache();
+  };
+  t.after(resetCache);
+
+  // 1) Multi-profile 401 fallback + working-cred memory (0 /roster calls on 401 cred; next call hits working cred directly)
+  {
+    resetCache();
+    const dir = workspace(t);
+    writeCred(path.join(dir, '.claude', 'nlc-central-v2', 'credentials'), { token: 'stale-tok', digest: '1'.repeat(64) });
+    writeCred(path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials'), { token: 'work-tok', digest: '2'.repeat(64) });
+
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ path: new URL(url).pathname, method: init.method, auth: init.headers.authorization });
+      if (init.headers.authorization === 'Bearer stale-tok') {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+      }
+      if (init.headers.authorization === 'Bearer work-tok') {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }) };
+      }
+      return { ok: false, status: 500, text: async () => '{}' };
+    };
+
+    const first = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, fetchImpl);
+    assert.deepEqual(first, { bindings: [{ sessionId: SESSION, agentId: AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer stale-tok' },
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer work-tok' },
+    ], '401 must skip /roster and fall back to ~/.nlc-work');
+
+    calls.length = 0;
+    const second = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, fetchImpl);
+    assert.deepEqual(second, { bindings: [{ sessionId: SESSION, agentId: AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer work-tok' },
+    ], 'subsequent call must hit remembered working cred directly with 0 hits to stale cred');
+
+    // 4) Credential rotation recovery: remembered working cred later returns 401 -> invalidates & falls back to newly valid cred
+    calls.length = 0;
+    const rotatedFetch = async (url, init) => {
+      calls.push({ path: new URL(url).pathname, method: init.method, auth: init.headers.authorization });
+      if (init.headers.authorization === 'Bearer work-tok') {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+      }
+      if (init.headers.authorization === 'Bearer stale-tok') {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }) };
+      }
+      return { ok: false, status: 500, text: async () => '{}' };
+    };
+    const rotated = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, rotatedFetch);
+    assert.deepEqual(rotated, { bindings: [{ sessionId: SESSION, agentId: AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer work-tok' },
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer stale-tok' },
+    ], 'rotation recovery must invalidate stale cached cred and fall back');
+
+    calls.length = 0;
+    const afterRotate = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, rotatedFetch);
+    assert.deepEqual(afterRotate, { bindings: [{ sessionId: SESSION, agentId: AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer stale-tok' },
+    ], 'newly valid cred is now remembered');
+  }
+
+  // 2) Multi-profile 403 source_credential_invalid fallback (skips /roster on auth-rejected 403)
+  {
+    resetCache();
+    const dir = workspace(t);
+    writeCred(path.join(dir, '.claude', 'nlc-central-v2', 'credentials'), { token: 'revoked-tok', digest: '3'.repeat(64) });
+    writeCred(path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials'), { token: 'good-tok', digest: '4'.repeat(64) });
+
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ path: new URL(url).pathname, method: init.method, auth: init.headers.authorization });
+      if (init.headers.authorization === 'Bearer revoked-tok') {
+        return { ok: false, status: 403, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }) };
+    };
+    const res = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, fetchImpl);
+    assert.deepEqual(res, { bindings: [{ sessionId: SESSION, agentId: AGENT }] });
+    assert.deepEqual(calls, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer revoked-tok' },
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer good-tok' },
+    ], '403 source_credential_invalid must skip /roster and advance to next profile');
+  }
+
+  // 3) Legacy route-unsupported 403 preserved: falls back to /roster on same cred; if /roster also returns 401/403, advances to next profile
+  {
+    resetCache();
+    const dir = workspace(t);
+    writeCred(path.join(dir, '.claude', 'nlc-central-v2', 'credentials'), { token: 'legacy-tok', digest: '5'.repeat(64) });
+    writeCred(path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials'), { token: 'backup-tok', digest: '6'.repeat(64) });
+
+    const callsA = [];
+    const resA = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, async (url, init) => {
+      const p = new URL(url).pathname;
+      callsA.push({ path: p, method: init.method, auth: init.headers.authorization });
+      if (p.endsWith('/session-bindings')) {
+        return { ok: false, status: 403, text: async () => JSON.stringify({ error: 'route_disabled' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [{ id: AGENT, localHandles: [SESSION] }] }) };
+    });
+    assert.deepEqual(resA, { recipients: [{ id: AGENT, localHandles: [SESSION] }] });
+    assert.deepEqual(callsA, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer legacy-tok' },
+      { path: '/runtime/agentmail/roster', method: 'POST', auth: 'Bearer legacy-tok' },
+    ], 'legacy route_disabled 403 must fall back to /roster on the same credential');
+
+    resetCache();
+    const callsB = [];
+    const resB = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, async (url, init) => {
+      const p = new URL(url).pathname;
+      callsB.push({ path: p, method: init.method, auth: init.headers.authorization });
+      if (init.headers.authorization === 'Bearer legacy-tok') {
+        if (p.endsWith('/session-bindings')) return { ok: false, status: 403, text: async () => JSON.stringify({ error: 'route_disabled' }) };
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }) };
+    });
+    assert.deepEqual(resB, { bindings: [{ sessionId: SESSION, agentId: AGENT }] });
+    assert.deepEqual(callsB, [
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer legacy-tok' },
+      { path: '/runtime/agentmail/roster', method: 'POST', auth: 'Bearer legacy-tok' },
+      { path: '/runtime/agentmail/session-bindings', method: 'GET', auth: 'Bearer backup-tok' },
+    ], 'when /roster on first cred returns 401/403, advance to next profile');
+  }
+
+  // 5) Deduplication: two profile files with identical (exchangeUrl, token, digest) -> only ONE HTTP attempt
+  {
+    resetCache();
+    const dir = workspace(t);
+    writeCred(path.join(dir, '.claude', 'nlc-central-v2', 'credentials'), { token: 'dup-tok', digest: '7'.repeat(64) });
+    writeCred(path.join(dir, '.nlc-dup', 'nlc-central-v2', 'credentials'), { token: 'dup-tok', digest: '7'.repeat(64) });
+
+    let attempts = 0;
+    const res = await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, async () => {
+      attempts++;
+      return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+    });
+    assert.equal(res, null);
+    assert.equal(attempts, 1, 'identical credentials across multiple profile files must be attempted only once');
+  }
+
+  // 6) Explicit env priority: CLAUDE_CONFIG_DIR or NLC_CENTRAL_CREDENTIAL_DIR tried FIRST ahead of cached/auto-discovered profile
+  {
+    resetCache();
+    const dir = workspace(t);
+    const explicitClaude = path.join(dir, 'explicit-claude');
+    const explicitCredDir = path.join(dir, 'explicit-cred-dir');
+    writeCred(path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials'), { token: 'cached-work-tok', digest: '8'.repeat(64) });
+    writeCred(path.join(explicitClaude, 'nlc-central-v2', 'credentials'), { token: 'explicit-claude-tok', digest: '9'.repeat(64) });
+    writeCred(explicitCredDir, { token: 'explicit-env-tok', digest: 'a'.repeat(64) });
+
+    // First prime cache with cached-work-tok
+    await session.fetchSessionBindings([SESSION], { homeDir: dir, env: {} }, async () => ({
+      ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }),
+    }));
+
+    const seenClaudeEnv = [];
+    await session.fetchSessionBindings([SESSION], { homeDir: dir, env: { CLAUDE_CONFIG_DIR: explicitClaude } }, async (_url, init) => {
+      seenClaudeEnv.push(init.headers.authorization);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }) };
+    });
+    assert.deepEqual(seenClaudeEnv, ['Bearer explicit-claude-tok'], 'explicit CLAUDE_CONFIG_DIR must take priority over cached auto-discovered profile');
+
+    const seenCredEnv = [];
+    await session.fetchSessionBindings([SESSION], { homeDir: dir, env: { NLC_CENTRAL_CREDENTIAL_DIR: explicitCredDir } }, async (_url, init) => {
+      seenCredEnv.push(init.headers.authorization);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ bindings: [{ sessionId: SESSION, agentId: AGENT }] }) };
+    });
+    assert.deepEqual(seenCredEnv, ['Bearer explicit-env-tok'], 'explicit NLC_CENTRAL_CREDENTIAL_DIR must take priority over cached auto-discovered profile');
+  }
+});

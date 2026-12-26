@@ -57,3 +57,202 @@ test('the receiver reports running, waiting for a connection, or failed with its
   assert.equal(failing.health().mail.state, 'failed'); assert.match(failing.health().mail.error, /receiver exploded for the test/);
   assert.match(JSON.parse(fs.readFileSync(path.join(stateRoot, 'mail-status.json'), 'utf8')).error, /receiver exploded for the test/);
 });
+
+test('findMailCredentials enumerates unique valid credentials preferring explicit env', (t) => {
+  const mailCred = require('../../lib/nlc-node/mail-credential.cjs');
+  assert.equal(typeof mailCred.findMailCredentials, 'function', 'findMailCredentials must be exported');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-mail-creds-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const plugs = path.join(base, 'plugs');
+  const cfgA = path.join(base, 'cfg-a');
+  const cfgB = path.join(base, 'cfg-b');
+  const explicitDir = path.join(base, 'explicit-env');
+  fs.mkdirSync(plugs, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugs, 'alpha-plug.cjs'),
+    'module.exports={desktop:{configRoot:()=>' + JSON.stringify(cfgA) + ',credentialFiles:()=>[' + JSON.stringify(path.join(cfgB, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json')) + ']}};',
+  );
+  const writeCred = (dir, token, digest) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({
+      runtimeExchangeUrl: 'https://central.fixture/runtime/event',
+      runtimeInstallationToken: token,
+      localPrincipalDigest: digest,
+    }));
+  };
+  writeCred(path.join(cfgA, 'nlc-central-v2', 'credentials'), 'tok-a', '1'.repeat(64));
+  writeCred(path.join(cfgB, 'nlc-central-v2', 'credentials'), 'tok-a', '1'.repeat(64)); // exact duplicate of tok-a
+  writeCred(path.join(base, '.nlc-work', 'nlc-central-v2', 'credentials'), 'tok-work', '2'.repeat(64));
+  writeCred(explicitDir, 'tok-env', '3'.repeat(64));
+
+  const withoutEnv = mailCred.findMailCredentials({ homeDir: base, plugsDirs: [plugs], env: {} });
+  assert.deepEqual(withoutEnv.map((c) => c.installationToken), ['tok-a', 'tok-work'], 'deduplicates identical credentials and enumerates ~/.nlc-* profiles');
+
+  const withEnv = mailCred.findMailCredentials({ homeDir: base, plugsDirs: [plugs], env: { NLC_CENTRAL_CREDENTIAL_DIR: explicitDir } });
+  assert.deepEqual(withEnv.map((c) => c.installationToken), ['tok-env', 'tok-a', 'tok-work'], 'prefers explicit NLC_CENTRAL_CREDENTIAL_DIR first');
+});
+
+test('createProvider rotates across credentials on HTTP 401 & auth-403 across /roster, /catchup, /session-bindings, and /stream, remembering the working cred', async () => {
+  const { createProvider } = require('../../lib/carrier-receiver-provider.cjs');
+  const staleCred = { runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'stale-tok', localPrincipalDigest: '1'.repeat(64) };
+  const revokedCred = { runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'revoked-tok', localPrincipalDigest: '2'.repeat(64) };
+  const validCred = { runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'valid-tok', localPrincipalDigest: '3'.repeat(64) };
+
+  // 1) POST /roster + POST /catchup rotation + memory
+  {
+    const seen = [];
+    const provider = createProvider({
+      credential: staleCred,
+      credentials: [staleCred, revokedCred, validCred],
+      admit: () => true,
+      receiver: 'node',
+      fetchImpl: async (url, init) => {
+        seen.push({ path: new URL(url).pathname, auth: init.headers.authorization });
+        if (init.headers.authorization === 'Bearer stale-tok') {
+          return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+        }
+        if (init.headers.authorization === 'Bearer revoked-tok') {
+          return { ok: false, status: 403, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+        }
+        if (String(url).endsWith('/roster')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [] }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ cursor: 'c1', events: [], mailReconcile: { hasMore: false } }) };
+      },
+    });
+
+    const roster = await provider.roster();
+    assert.deepEqual(roster, { recipients: [] });
+    assert.deepEqual(seen, [
+      { path: '/runtime/agentmail/roster', auth: 'Bearer stale-tok' },
+      { path: '/runtime/agentmail/roster', auth: 'Bearer revoked-tok' },
+      { path: '/runtime/agentmail/roster', auth: 'Bearer valid-tok' },
+    ], '/roster rotates past 401 and auth-403 to valid cred');
+
+    seen.length = 0;
+    const page = await provider.catchUp({ cursor: null });
+    assert.equal(page.cursor, 'c1');
+    assert.deepEqual(seen, [
+      { path: '/runtime/agentmail/catchup', auth: 'Bearer valid-tok' },
+    ], '/catchup reuses remembered working credential directly');
+  }
+
+  // 2) GET /session-bindings rotation
+  {
+    const seen = [];
+    const provider = createProvider({
+      credential: staleCred,
+      getCredentials: () => [staleCred, validCred],
+      admit: () => true,
+      receiver: 'node',
+      fetchImpl: async (url, init) => {
+        seen.push({ path: new URL(url).pathname, auth: init.headers.authorization });
+        if (init.headers.authorization === 'Bearer stale-tok') {
+          return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, bindings: [{ sessionId: 's1', agentId: 'a1' }] }) };
+      },
+    });
+    const res = await provider.sessionBindings(['s1']);
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.bindings, [{ sessionId: 's1', agentId: 'a1' }]);
+    assert.deepEqual(seen, [
+      { path: '/runtime/agentmail/session-bindings', auth: 'Bearer stale-tok' },
+      { path: '/runtime/agentmail/session-bindings', auth: 'Bearer valid-tok' },
+    ]);
+  }
+
+  // 3) GET /stream rotation + .status on all-failed 401
+  {
+    const seen = [];
+    const provider = createProvider({
+      credential: staleCred,
+      credentials: [staleCred, validCred],
+      admit: () => true,
+      receiver: 'node',
+      fetchImpl: async (url, init) => {
+        seen.push({ path: new URL(url).pathname, auth: init.headers.authorization });
+        if (init.headers.authorization === 'Bearer stale-tok') {
+          return { ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) };
+        }
+        const encoder = new TextEncoder();
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            async *[Symbol.asyncIterator]() {
+              yield encoder.encode('event: mail\nid: c2\ndata: {"cursor":"c2","events":[]}\n\n');
+            },
+          },
+        };
+      },
+    });
+    const pages = [];
+    for await (const p of provider.stream({ cursor: 'c1' })) pages.push(p);
+    assert.deepEqual(pages.map((p) => p.cursor), ['c2']);
+    assert.deepEqual(seen, [
+      { path: '/runtime/agentmail/stream', auth: 'Bearer stale-tok' },
+      { path: '/runtime/agentmail/stream', auth: 'Bearer valid-tok' },
+    ]);
+
+    const failingProvider = createProvider({
+      credential: staleCred,
+      admit: () => true,
+      receiver: 'node',
+      fetchImpl: async () => ({ ok: false, status: 401, text: async () => JSON.stringify({ error: 'source_credential_invalid' }) }),
+    });
+    await assert.rejects(
+      async () => { for await (const _p of failingProvider.stream({ cursor: 'c1' })) {} },
+      (err) => err && err.status === 401,
+      'stream auth rejection must attach err.status for receiver backoff',
+    );
+  }
+});
+
+test('createReceiver applies capped exponential backoff on repeated 401/403 auth failures and resets on success', async () => {
+  const { createReceiver } = require('../../lib/carrier-receiver.cjs');
+  const sleeps = [];
+  let attempt = 0;
+  let rx;
+  rx = createReceiver({
+    receiver: 'node',
+    retryMs: 10,
+    maxAuthRetryMs: 35,
+    wait: async (ms, signal) => {
+      sleeps.push(ms);
+      if (signal?.aborted) throw signal.reason;
+      if (sleeps.length >= 6) {
+        // Stop receiver cleanly after capturing backoff + reset sequence
+        void rx.stop();
+        throw Object.assign(new Error('stop'), { code: 'RECEIVER_STOPPED' });
+      }
+    },
+    catchUp: async () => {
+      attempt++;
+      // Attempts 1,2,3,4 fail with 401/403 -> sleeps 10, 20, 35 (capped), 35 (capped)
+      if (attempt <= 4) {
+        throw Object.assign(new Error('auth failed'), { status: attempt === 2 ? 403 : 401 });
+      }
+      // Attempt 5 succeeds -> resets auth backoff streak; then stream closes cleanly -> sleep 10
+      if (attempt === 5) {
+        return { cursor: 'c1', events: [], hasMore: false, mailReconcile: { hasMore: false } };
+      }
+      // Attempt 6 fails with 401 again -> must sleep 10 (reset!), NOT 35
+      throw Object.assign(new Error('auth failed again'), { status: 401 });
+    },
+    stream: async function* () {
+      // Stream completes cleanly without error on attempt 5
+    },
+    stage: async () => {},
+    loadCursor: async () => null,
+    saveCursor: async () => {},
+    admit: () => true,
+    dispatch: async () => {},
+    listStaged: async () => [],
+    getOwnership: () => ({ owner: 'push', generation: 1 }),
+  });
+
+  await rx.start();
+  await rx.stop();
+  assert.deepEqual(sleeps, [10, 20, 35, 35, 10, 10], '401/403 failures must back off exponentially (10, 20, 35, 35) and reset to retryMs (10) after success');
+});

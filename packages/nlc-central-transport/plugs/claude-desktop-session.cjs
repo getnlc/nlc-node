@@ -396,72 +396,117 @@ function sessionWatchDirs({ homeDir = os.homedir(), env = process.env } = {}) {
 }
 
 function readInstallationCredential(where = {}) {
-  for (const file of credentialFiles(where)) {
-    const cred = readJson(file);
-    if (!cred || typeof cred !== 'object') continue;
-    const exchangeUrl = cred.runtimeExchangeUrl || cred.NLC_CENTRAL_RUNTIME_EXCHANGE_URL;
-    const token = cred.installationToken || cred.runtimeInstallationToken || cred.NLC_CENTRAL_INSTALLATION_TOKEN;
-    const digest = cred.localPrincipalDigest || cred.NLC_CENTRAL_INSTALLATION_PRINCIPAL_DIGEST;
-    if (typeof exchangeUrl === 'string' && exchangeUrl && typeof token === 'string' && token && typeof digest === 'string' && digest) {
-      return { exchangeUrl, token, digest };
-    }
-  }
-  return null;
+  return profileDiscovery.readInstallationCredentials(where)[0] || null;
 }
 
-// Strictly read-only one-shot hydration: GET /runtime/agentmail/session-bindings (falling back on 403/404 to POST /runtime/agentmail/roster).
+// Strictly read-only one-shot hydration: GET /runtime/agentmail/session-bindings (falling back on 404 or legacy route-unsupported 403 to POST /runtime/agentmail/roster),
+// rotating across discovered profile credentials on HTTP 401 / auth-rejected 403 within one shared timeout budget.
 // Zero stub minting, zero writes, enforced HTTPS when using default fetch, bounded response size and timeout.
 async function fetchSessionBindings(sessionIds, where = {}, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_RESOLVE_TIMEOUT_MS) {
   if (typeof fetchImpl !== 'function') return null;
-  try {
-    const cred = readInstallationCredential(where);
-    if (!cred) return null;
-    const base = new URL(cred.exchangeUrl);
-    if (fetchImpl === globalThis.fetch && base.protocol !== 'https:') return null;
+  const creds = profileDiscovery.readInstallationCredentials(where);
+  if (!creds.length) return null;
+  const budgetMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_RESOLVE_TIMEOUT_MS;
+  const deadline = Date.now() + budgetMs;
+  const cleanSessionIds = Array.isArray(sessionIds) && sessionIds.length > 0
+    ? sessionIds.filter((id) => typeof id === 'string' && UUID.test(id)).slice(0, 200)
+    : [];
+
+  for (const cred of creds) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    let base;
+    try { base = new URL(cred.exchangeUrl); } catch { continue; }
+    if (fetchImpl === globalThis.fetch && base.protocol !== 'https:') continue;
     const bindingsUrl = new URL(base);
     bindingsUrl.pathname = bindingsUrl.pathname.replace(/\/(?:hook|event|mcp)$/, '/agentmail/session-bindings');
     bindingsUrl.search = '';
-    if (Array.isArray(sessionIds) && sessionIds.length > 0) {
-      const clean = sessionIds.filter((id) => typeof id === 'string' && UUID.test(id)).slice(0, 200);
-      if (clean.length) bindingsUrl.searchParams.set('sessionIds', clean.join(','));
-    }
+    if (cleanSessionIds.length) bindingsUrl.searchParams.set('sessionIds', cleanSessionIds.join(','));
     const headers = {
       authorization: 'Bearer ' + cred.token,
       'x-nlc-installation-principal-digest': cred.digest,
       'x-nlc-agentmail-receiver': 'node',
     };
-    const response = await fetchImpl(bindingsUrl.toString(), {
-      method: 'GET',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers,
-    });
-    if (response && response.ok) {
-      const text = await response.text();
-      if (Buffer.byteLength(text) > MAX_BINDINGS_BYTES) return null;
-      const parsed = JSON.parse(text);
-      return parsed && Array.isArray(parsed.bindings) ? { bindings: parsed.bindings } : null;
+    let response;
+    try {
+      response = await fetchImpl(bindingsUrl.toString(), {
+        method: 'GET',
+        signal: AbortSignal.timeout(remaining),
+        headers,
+      });
+    } catch {
+      return null;
     }
-    if (response && (response.status === 403 || response.status === 404)) {
-      try { await response.text(); } catch { /* drain */ }
+    if (!response) return null;
+    if (response.ok) {
+      try {
+        const text = await response.text();
+        if (Buffer.byteLength(text) > MAX_BINDINGS_BYTES) return null;
+        const parsed = JSON.parse(text);
+        if (parsed && Array.isArray(parsed.bindings)) {
+          profileDiscovery.rememberWorkingCredential(cred);
+          return { bindings: parsed.bindings };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+    if (response.status === 401) {
+      try { await response.text?.(); } catch { /* drain */ }
+      profileDiscovery.forgetWorkingCredential(cred);
+      continue;
+    }
+    if (response.status === 403 || response.status === 404) {
+      let errText = '';
+      try { errText = (await response.text?.()) || ''; } catch { /* drain */ }
+      if (response.status === 403 && profileDiscovery.isAuthRejection(403, errText)) {
+        profileDiscovery.forgetWorkingCredential(cred);
+        continue;
+      }
+      const remRoster = deadline - Date.now();
+      if (remRoster <= 0) return null;
       const rosterUrl = new URL(base);
       rosterUrl.pathname = rosterUrl.pathname.replace(/\/(?:hook|event|mcp)$/, '/agentmail/roster');
       rosterUrl.search = '';
-      const rosterResp = await fetchImpl(rosterUrl.toString(), {
-        method: 'POST',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: '{}',
-      });
-      if (!rosterResp || !rosterResp.ok) return null;
-      const rosterText = await rosterResp.text();
-      if (Buffer.byteLength(rosterText) > MAX_BINDINGS_BYTES) return null;
-      const roster = JSON.parse(rosterText);
-      return roster && Array.isArray(roster.recipients) ? { recipients: roster.recipients } : null;
+      let rosterResp;
+      try {
+        rosterResp = await fetchImpl(rosterUrl.toString(), {
+          method: 'POST',
+          signal: AbortSignal.timeout(remRoster),
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: '{}',
+        });
+      } catch {
+        return null;
+      }
+      if (!rosterResp) return null;
+      if (rosterResp.ok) {
+        try {
+          const rosterText = await rosterResp.text();
+          if (Buffer.byteLength(rosterText) > MAX_BINDINGS_BYTES) return null;
+          const roster = JSON.parse(rosterText);
+          if (roster && Array.isArray(roster.recipients)) {
+            profileDiscovery.rememberWorkingCredential(cred);
+            return { recipients: roster.recipients };
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      }
+      if (rosterResp.status === 401 || rosterResp.status === 403) {
+        try { await rosterResp.text?.(); } catch { /* drain */ }
+        profileDiscovery.forgetWorkingCredential(cred);
+        continue;
+      }
+      try { await rosterResp.text?.(); } catch { /* drain */ }
+      return null;
     }
-    return null;
-  } catch {
+    try { await response.text?.(); } catch { /* drain */ }
     return null;
   }
+  return null;
 }
 
 // The conversation record of a session: <config>/projects/<folder with every non-letter/digit as "-">/<sessionId>.jsonl. The Node signs for a post when its
@@ -980,4 +1025,4 @@ function inspectSessions({
 
 function _clearInspectCache() { transcriptCache.clear(); }
 
-module.exports = { isValidAgentId, isClaudeFamilyRuntime, doorbellSessionAgents, transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache };
+module.exports = { isValidAgentId, isClaudeFamilyRuntime, doorbellSessionAgents, transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache, _resetWorkingCredentialCache: profileDiscovery._resetWorkingCredentialCache };
