@@ -1,4 +1,5 @@
 Unicode true
+!include "FileFunc.nsh"
 ; Per-user install: no administrator rights and no UAC prompt. Everything lives under the current user's profile and HKCU.
 RequestExecutionLevel user
 Name "NLC Node"
@@ -81,9 +82,17 @@ Section "Install NLC Node"
   FileOpen $0 "$INSTDIR\install.complete" w
   FileWrite $0 "nlc-node.install/v1$\r$\n"
   FileClose $0
-  IfSilent skip_launch
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/NOLAUNCH" $R1
+  IfErrors 0 skip_launch
+  IfSilent silent_launch
   ; First run: start the Node, show its tray icon and open its window.
   Exec '"$INSTDIR\NLC Node.exe"'
+  Goto skip_launch
+  silent_launch:
+  ; Silent install or update: restore the tray icon quietly without opening a window.
+  Exec '"$INSTDIR\NLC Node.exe" --background'
   skip_launch:
 SectionEnd
 

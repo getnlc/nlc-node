@@ -46,7 +46,7 @@ if ($RequireTrust) {
 # The setup zip from a customer's NLC carries origin.txt beside the setup program; the installer must keep it.
 $sidecar = Join-Path (Split-Path -Parent $InstallerPath) "origin.txt"
 [System.IO.File]::WriteAllText($sidecar, "https://verify.example.test`n")
-$installProcess = Start-Process -FilePath $InstallerPath -ArgumentList "/S" -PassThru
+$installProcess = Start-Process -FilePath $InstallerPath -ArgumentList "/S", "/NOLAUNCH" -PassThru
 Wait-NlcProcess -Process $installProcess -Operation "silent install"
 $launcher = Join-Path $env:LOCALAPPDATA "Programs\NLC Node\NLC Node.exe"
 $hostPath = Join-Path $env:LOCALAPPDATA "Programs\NLC Node\NLC Node Host.exe"
@@ -96,7 +96,7 @@ if (-not (Test-Path $ready)) { throw "NLC Node did not create its generic ready 
 $firstHealth = & node (Join-Path $PSScriptRoot "..\..\..\scripts\nlc-node\loopback-health.cjs") --state-dir (Join-Path $env:LOCALAPPDATA "NLC Node") --timeout-ms 30000
 if ($LASTEXITCODE -ne 0) { throw "NLC Node did not answer ready on its loopback address after install." }
 Remove-Item -Force -Path $installMarker
-$upgradeProcess = Start-Process -FilePath $InstallerPath -ArgumentList "/S" -PassThru
+$upgradeProcess = Start-Process -FilePath $InstallerPath -ArgumentList "/S", "/NOLAUNCH" -PassThru
 Wait-NlcProcess -Process $upgradeProcess -Operation "in-place update"
 Wait-NlcPath -Path $installMarker -Operation "in-place update completion"
 $stoppedReadyState = Get-Content -Raw -Path $ready | ConvertFrom-Json

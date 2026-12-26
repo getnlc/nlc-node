@@ -891,7 +891,7 @@ static bool startHostAndWait() {
   CloseHandle(processInfo.hThread);
   const DWORD hostProcessId = processInfo.dwProcessId;
   CloseHandle(processInfo.hProcess);
-  for (int attempt = 0; attempt < 100; attempt++) {
+  for (int attempt = 0; attempt < 250; attempt++) {
     if (readyRecordMatches(readReadyRecord(), hostProcessId, launchIdUtf8)) return true;
     Sleep(100);
   }

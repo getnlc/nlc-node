@@ -111,6 +111,12 @@ function Install-NlcNode {
       $ready = Wait-NodeReady $StateDir 25
     }
     if (-not $ready) { Fail 'NLC Node did not start. Please run the same line again; if it still fails, tell your assistant.' }
+    # Ensure the tray app is resident even if cold-start took longer than its initial wait or the host fallback started it.
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $trayRunning = @(Get-Process -Name 'NLC Node' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId -and $_.Path -eq $Launcher }).Count -gt 0
+    if (-not $trayRunning) {
+      Start-Process -FilePath $Launcher -ArgumentList '--background' -WindowStyle Hidden
+    }
     $endpoint = Get-Content -Raw -LiteralPath (Join-Path $StateDir 'endpoint.json') | ConvertFrom-Json
     $port = [int]$endpoint.port
 
