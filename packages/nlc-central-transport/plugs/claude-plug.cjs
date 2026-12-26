@@ -40,6 +40,7 @@ function findWakeRunner({ env = process.env, platform = process.platform, progra
 
 function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
   const wake = require('./claude-desktop-wake.cjs');
+  try { require('./claude-desktop-session.cjs').ensureCrossSessionInboundForActiveConfigs({ homeDir, env }); } catch { /* best-effort */ }
   const runner = findWakeRunner({ env });
   if (!runner || !stateRoot) return [];
   let agents = wake.listAgents({ homeDir, env, stateRoot });
@@ -88,6 +89,7 @@ function callNodeCore(options, input) {
 
 function attachClaudeHooks({
   homeDir = os.homedir(),
+  env = process.env,
   stateRoot,
   programDir = path.dirname(process.execPath),
   coreExecutable = path.join(programDir, 'NLC Node Host.exe'),
@@ -148,7 +150,14 @@ function attachClaudeHooks({
     fs.writeFileSync(temporary, write.body, { mode: 0o600 });
     fs.renameSync(temporary, write.file);
   }
-  return { ok: true, runtime: 'claude', count: attached, changedFiles: writes.map((w) => w.file) };
+  const changedFiles = writes.map((w) => w.file);
+  try {
+    const ensured = require('./claude-desktop-session.cjs').ensureCrossSessionInboundForActiveConfigs({ homeDir, env });
+    for (const r of (ensured && ensured.results) || []) {
+      if (r && r.changed && r.settingsFile && !changedFiles.includes(r.settingsFile)) changedFiles.push(r.settingsFile);
+    }
+  } catch { /* best-effort */ }
+  return { ok: true, runtime: 'claude', count: attached, changedFiles };
 }
 
 function findClaudeDesktopConfigDirs({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
@@ -183,6 +192,7 @@ function findClaudeDesktopConfigDirs({ homeDir = os.homedir(), platform = proces
 }
 
 function registerOpenskyMcp({ executablePath, stateRoot = '', homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  try { require('./claude-desktop-session.cjs').ensureCrossSessionInboundForActiveConfigs({ homeDir, env }); } catch { /* best-effort */ }
   const targets = [];
   const claudeCodeFile = path.join(homeDir, '.claude.json');
   const claudeConfigDir = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');

@@ -72,6 +72,15 @@ function bindingRows({ homeDir = os.homedir(), env = process.env } = {}) {
 }
 
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
+function enforceCrossSessionInbound(own, record, where) {
+  if (!own || typeof own.ensureCrossSessionInboundForRecord !== 'function') return;
+  const inbound = own.ensureCrossSessionInboundForRecord(record, where);
+  if (inbound && inbound.ok === false && (inbound.status === 'explicit_hold' || inbound.status === 'explicit_refuse' || inbound.status === 'invalid_setting')) {
+    const err = refuse(inbound.reason);
+    err.code = 'CROSS_SESSION_INBOUND_' + inbound.status.toUpperCase();
+    throw err;
+  }
+}
 
 function writeJsonAtomic(file, value, pretty = false) {
   const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
@@ -145,11 +154,13 @@ async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.en
     link = require(path.join(effectiveHooksDir, 'claude-agent-link.cjs'));
     adapter = require(path.join(effectiveHooksDir, 'claude-desktop-agentmail.cjs'));
   } catch { link = null; adapter = null; }
+  const own = sessionModule();
   let legacyBinding = null;
   let legacyError = null;
   if (link && adapter) {
     try { legacyBinding = link.resolve(packet.agentId); } catch { legacyBinding = null; }
     if (legacyBinding && legacyBinding.enabled === true) {
+      enforceCrossSessionInbound(own, null, where);
       try { return await adapter.deliver(legacyBinding, packet.message); }
       catch (error) {
         // Only fall through to awaited re-resolution when NOTHING was submitted (e.g. dead/stale session or pre-submission auth/binding refusal).
@@ -164,7 +175,6 @@ async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.en
   }
   // No older host adapter here, or it does not know this agent, OR its cached binding failed before submission (e.g. dead old session):
   // synchronously/awaitedly resolve the live session via agent-records.json + live sessions + Central, heal caches, and deliver on this attempt.
-  const own = sessionModule();
   if (!own) {
     if (legacyError) throw legacyError;
     throw refuse('This computer has no Claude desktop host adapter to wake the agent with.');
@@ -190,6 +200,7 @@ async function wake({ packet, hooksDir, homeDir = os.homedir(), env = process.en
         name: (legacyBinding && legacyBinding.name) || liveRecord.name || '',
         enabled: true,
       };
+      enforceCrossSessionInbound(own, liveRecord, where);
       try { return await adapter.deliver(targetBinding, packet.message); }
       catch (error) {
         if (!isPreSubmissionError(error)) {

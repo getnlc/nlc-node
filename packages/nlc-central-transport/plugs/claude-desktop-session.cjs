@@ -46,6 +46,155 @@ function configDirsOf(where = {}) {
   if (!dirs.includes(primary)) dirs.unshift(primary);
   return dirs;
 }
+function configDirForRecord(record, where = {}) {
+  if (record && typeof record._sessionsDir === 'string' && record._sessionsDir && path.basename(record._sessionsDir) === 'sessions') {
+    return path.dirname(record._sessionsDir);
+  }
+  return configDirOf(where);
+}
+function writeJsonAtomic(file, value) {
+  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+function inspectLocalCrossSessionOverride(configDir) {
+  const localFile = path.join(configDir, 'settings.local.json');
+  if (!fs.existsSync(localFile)) return null;
+  let doc;
+  try { doc = JSON.parse(fs.readFileSync(localFile, 'utf8')); } catch { return null; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return null;
+  const val = doc.crossSessionInbound;
+  if (val === undefined || val === 'accept') return null;
+  if (val === 'hold' || val === 'refuse') {
+    return {
+      ok: false,
+      status: 'explicit_' + val,
+      value: val,
+      changed: false,
+      configDir,
+      settingsFile: localFile,
+      reason: 'Claude local settings explicitly set crossSessionInbound to "' + val + '" (' + localFile + '); refusing to override user setting.',
+    };
+  }
+  return {
+    ok: false,
+    status: 'invalid_setting',
+    value: val,
+    changed: false,
+    configDir,
+    settingsFile: localFile,
+    reason: 'Claude local settings have an unrecognized crossSessionInbound value (' + localFile + '); set it to "accept" to allow wake delivery.',
+  };
+}
+// Ensures Claude's crossSessionInbound setting is "accept" when unset so bypassPermissions sessions accept
+// incoming UDS/named-pipe wake frames without silently holding them. Never overrides explicit "hold"/"refuse"
+// or unrecognized values, never clobbers malformed JSON, and never creates absent config directories unless requested.
+function ensureCrossSessionInboundForConfigDir(configDir, { createIfMissing = false } = {}) {
+  if (!configDir || typeof configDir !== 'string') {
+    return { ok: true, status: 'skipped_absent', changed: false, configDir: '', settingsFile: '' };
+  }
+  const settingsFile = path.join(configDir, 'settings.json');
+  const exists = fs.existsSync(settingsFile);
+  if (!exists) {
+    let dirExists = false;
+    try { dirExists = fs.statSync(configDir).isDirectory(); } catch { dirExists = false; }
+    if (!dirExists && !createIfMissing) {
+      return { ok: true, status: 'skipped_absent', changed: false, configDir, settingsFile };
+    }
+    const localBlock = inspectLocalCrossSessionOverride(configDir);
+    if (localBlock) return localBlock;
+    try {
+      if (!dirExists) fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      writeJsonAtomic(settingsFile, { crossSessionInbound: 'accept' });
+      return { ok: true, status: 'written', value: 'accept', changed: true, configDir, settingsFile };
+    } catch (error) {
+      return { ok: false, status: 'write_failed', changed: false, configDir, settingsFile, reason: String(error && error.message || error) };
+    }
+  }
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  } catch {
+    return {
+      ok: false,
+      status: 'invalid_json',
+      changed: false,
+      configDir,
+      settingsFile,
+      reason: 'Claude settings file is not valid JSON and was left unchanged (' + settingsFile + ').',
+    };
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return {
+      ok: false,
+      status: 'invalid_json',
+      changed: false,
+      configDir,
+      settingsFile,
+      reason: 'Claude settings file is not a JSON object and was left unchanged (' + settingsFile + ').',
+    };
+  }
+  const current = doc.crossSessionInbound;
+  if (current === 'accept') {
+    const localBlock = inspectLocalCrossSessionOverride(configDir);
+    if (localBlock) return localBlock;
+    return { ok: true, status: 'already_accepted', value: 'accept', changed: false, configDir, settingsFile };
+  }
+  if (current === 'hold' || current === 'refuse') {
+    return {
+      ok: false,
+      status: 'explicit_' + current,
+      value: current,
+      changed: false,
+      configDir,
+      settingsFile,
+      reason: 'Claude settings explicitly set crossSessionInbound to "' + current + '" (' + settingsFile + '); refusing to override user setting.',
+    };
+  }
+  if (current !== undefined) {
+    return {
+      ok: false,
+      status: 'invalid_setting',
+      value: current,
+      changed: false,
+      configDir,
+      settingsFile,
+      reason: 'Claude settings have an unrecognized crossSessionInbound value (' + settingsFile + '); set it to "accept" to allow wake delivery.',
+    };
+  }
+  const localBlock = inspectLocalCrossSessionOverride(configDir);
+  if (localBlock) return localBlock;
+  try {
+    writeJsonAtomic(settingsFile, { ...doc, crossSessionInbound: 'accept' });
+    return { ok: true, status: 'written', value: 'accept', changed: true, configDir, settingsFile };
+  } catch (error) {
+    return { ok: false, status: 'write_failed', changed: false, configDir, settingsFile, reason: String(error && error.message || error) };
+  }
+}
+function ensureCrossSessionInboundForRecord(record, where = {}) {
+  return ensureCrossSessionInboundForConfigDir(configDirForRecord(record, where), { createIfMissing: false });
+}
+function ensureCrossSessionInboundForActiveConfigs(where = {}, { extraConfigDirs = [] } = {}) {
+  const candidates = [];
+  const seen = new Set();
+  const addDir = (dir) => {
+    if (!dir || typeof dir !== 'string') return;
+    const key = process.platform === 'win32' ? dir.toLowerCase() : dir;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(dir);
+  };
+  for (const dir of configDirsOf(where)) addDir(dir);
+  for (const dir of extraConfigDirs || []) addDir(dir);
+  const results = [];
+  for (const dir of candidates) {
+    let dirExists = false;
+    try { dirExists = fs.statSync(dir).isDirectory(); } catch { dirExists = false; }
+    if (!dirExists) continue;
+    results.push(ensureCrossSessionInboundForConfigDir(dir, { createIfMissing: false }));
+  }
+  return { ok: results.every((r) => r.ok !== false), results };
+}
 function sessionsDirOf(where = {}) {
   const env = where.env || process.env;
   return env.NLC_CLAUDE_SESSIONS_DIR || path.join(configDirOf(where), 'sessions');
@@ -156,6 +305,12 @@ function deliverToSession(record, message, where = {}, { connect = net.connect, 
   try { diag = sessionKeyDiagnostic(record, where); } catch { diag = { token: null, reason: 'invalid_key_json' }; }
   if (!diag || !diag.token) {
     return Promise.reject(refuse('The Claude session has no readable messaging key (' + (diag && diag.reason ? diag.reason : 'unknown') + ').'));
+  }
+  const inbound = ensureCrossSessionInboundForRecord(record, where);
+  if (inbound && inbound.ok === false && (inbound.status === 'explicit_hold' || inbound.status === 'explicit_refuse' || inbound.status === 'invalid_setting')) {
+    const err = refuse(inbound.reason);
+    err.code = 'CROSS_SESSION_INBOUND_' + inbound.status.toUpperCase();
+    return Promise.reject(err);
   }
   const token = diag.token;
   const frame = { msgV: 1, msg_id: crypto.randomUUID(), session_id: record.sessionId, type: 'user', message: { role: 'user', content: message }, priority: record.status === 'idle' ? 'now' : 'next' };
@@ -1025,4 +1180,4 @@ function inspectSessions({
 
 function _clearInspectCache() { transcriptCache.clear(); }
 
-module.exports = { isValidAgentId, isClaudeFamilyRuntime, doorbellSessionAgents, transcriptOf, configDirOf, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache, _resetWorkingCredentialCache: profileDiscovery._resetWorkingCredentialCache };
+module.exports = { isValidAgentId, isClaudeFamilyRuntime, doorbellSessionAgents, transcriptOf, configDirOf, configDirsOf, configDirForRecord, ensureCrossSessionInboundForConfigDir, ensureCrossSessionInboundForRecord, ensureCrossSessionInboundForActiveConfigs, sessionsDirOf, liveSessions, sessionKey, sessionKeyDiagnostic, deliverToSession, fetchSessionBindings, applyBindingUpdates, unboundSessionIds, sessionWatchDirs, refreshAnswers, sessionAgents, wakeAgent, resolveLiveSession, syncDoorbellEntry, localSessionAgents, agentRecordFiles, readAnswers, writeAnswers, credentialFiles, inspectSessions, _clearInspectCache, _resetWorkingCredentialCache: profileDiscovery._resetWorkingCredentialCache };
