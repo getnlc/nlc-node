@@ -18,10 +18,16 @@ const noopProtector = {
 
 test('NLC Node relays POST /v1/voice/transcribe to paired NLC server /api/node/voice/transcribe and serves SSE /v1/window/events', async (t) => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-voice-relay-'));
-  t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
+  let app = null;
+  let fakeNlc = null;
+  t.after(async () => {
+    if (app) await app.stop().catch(() => {});
+    if (fakeNlc) await new Promise((resolve) => fakeNlc.close(resolve));
+    fs.rmSync(stateRoot, { recursive: true, force: true });
+  });
 
   const serverCalls = [];
-  const fakeNlc = http.createServer((req, res) => {
+  fakeNlc = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
@@ -52,10 +58,9 @@ test('NLC Node relays POST /v1/voice/transcribe to paired NLC server /api/node/v
     });
   });
   await new Promise((resolve) => fakeNlc.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => fakeNlc.close(resolve)));
   const origin = `http://127.0.0.1:${fakeNlc.address().port}`;
 
-  const app = createNodeApp({
+  app = createNodeApp({
     stateRoot,
     origin,
     platform: 'win32',
@@ -69,7 +74,6 @@ test('NLC Node relays POST /v1/voice/transcribe to paired NLC server /api/node/v
     },
   });
   await app.start();
-  t.after(() => app.stop());
 
   // Pair so connection holds a real machine bearer token
   await app.connection.pair('ABCD1234');
