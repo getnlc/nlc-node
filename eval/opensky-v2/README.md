@@ -9,7 +9,7 @@ Unvarnished, zero-external-npm-dependency live & offline parity certifier for NL
 | `opensky-v2.eval.jsonl` | Canonical append-only JSONL parity & grievance corpus (`T0`–`T8`, 41 cases) |
 | `fixture-server.mjs` | Local deterministic loopback HTML/OS ground-truth calibration, safety, fault-injection, prompt-injection, clipboard, and Distractor Editor fixture server |
 | `run.mjs` | Multi-suite parity certifier (`--suite all\|t0,t1,... --mode live\|offline --live-target auto\|daemon\|spawn --skydive-repo <path> --nlc-server-repo <path> --nlc-server-evidence <path> --stress-cycles <n> --json --out <path>`) |
-| `replay.mjs` | Blind A/B agent-in-the-loop replay harness emitting Felix's 3 coupled metrics (`First-Try Clean-Turn Rate %`, `Rule Presence %`, `Tokens/USD per completed task`) + `--patch-reversed` RED control |
+| `replay.mjs` | Blind A/B agent-in-the-loop replay harness emitting the owner's 3 coupled metrics (`First-Try Clean-Turn Rate %`, `Rule Presence %`, `Tokens/USD per completed task`) + `--patch-reversed` RED control |
 | `../../tests/nlc-node/opensky-eval-v2.test.cjs` | Harness unit self-tests (`node --test`) |
 
 ## Parity Suites (`T0`–`T8`)
@@ -31,10 +31,10 @@ Unvarnished, zero-external-npm-dependency live & offline parity certifier for NL
 node --test tests/nlc-node/opensky-eval-v2.test.cjs
 
 # Offline parity check against local Skydive checkout (+ optional Track C NLC server checkout/evidence)
-node eval/opensky-v2/run.mjs --suite all --mode offline --skydive-repo C:\Users\User\nlc-skydive-wt --nlc-server-repo <path-to-nlc-server>
+node eval/opensky-v2/run.mjs --suite all --mode offline --skydive-repo <path-to-skydive-repo> --nlc-server-repo <path-to-nlc-server>
 
 # Full LIVE parity check on Windows desktop (daemon target launches fixtures + Notepad on WinSta0\Default via skydive_act open)
-node eval/opensky-v2/run.mjs --suite all --mode live --live-target auto --skydive-repo C:\Users\User\nlc-skydive-wt --stress-cycles 30 --json --out opensky-v2-baseline.json
+node eval/opensky-v2/run.mjs --suite all --mode live --live-target auto --skydive-repo <path-to-skydive-repo> --stress-cycles 30 --json --out opensky-v2-baseline.json
 
 # Blind A/B agent-in-the-loop replay harness + patch-reversed RED control
 node eval/opensky-v2/replay.mjs --mode ab --json

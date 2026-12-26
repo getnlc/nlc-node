@@ -1,7 +1,7 @@
 'use strict';
 // BUIL-2026-11-29-10 P3 (Lead 30 Nov 2026 2:12 PM SGT): NLC Node's receiver only handles agents that are on its Doorbell. A computer with a long mail
 // history must not replay it, and a refusal of an agent that is not on the Doorbell must not rewrite the state file (standards/no-sweep-or-scan.md).
-// Seen on Felix's PC: the receiver staged the installation's whole history, refused every recipient on every retry, and rewrote a 10-13 MB state
+// Seen on the owner's PC: the receiver staged the installation's whole history, refused every recipient on every retry, and rewrote a 10-13 MB state
 // file continuously (0.5 to 0.75 core, never ready).
 const test = require('node:test'), assert = require('node:assert/strict');
 const { createReceiver } = require('../../lib/carrier-receiver.cjs');
@@ -109,7 +109,7 @@ test('the real state file stays small over a long history for agents that are no
   await installation.receiver.stop();
 });
 
-// Found on Felix's PC 30 Nov 2026: a page mixing posts for other agents with one for an agent on the Doorbell was refused ("Recipient admission refused"),
+// Found on the owner's PC 30 Nov 2026: a page mixing posts for other agents with one for an agent on the Doorbell was refused ("Recipient admission refused"),
 // because the Node's provider checks a notification against the page it came in (its last event carries the page cursor) and the filtered page no longer is that page.
 test('a page that mixes other agents\' posts with one for a registered agent stages that one and moves the cursor', async (t) => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');

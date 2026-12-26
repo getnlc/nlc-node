@@ -76,7 +76,7 @@ test('wake recovers on the same attempt when legacy binding points to a dead ses
   fs.mkdirSync(hooks, { recursive: true });
   fs.mkdirSync(state, { recursive: true });
   const DEAD = '81d6f0b2-c3b2-4147-b0e7-c1a947c9f54e';
-  const LIVE = '56cb5276-3dbe-44eb-8d48-19f19a8a4ebf';
+  const LIVE = '22222222-2222-4222-8222-222222222222';
   const AGENT = '18c85f3a-17d9-473f-a61f-ad3cfdb65aaf';
   const HOST = 'local_985f2b6b-a08b-4b3a-b117-03e73845f83a';
   const TOKEN = 'peer-token-0123456789abcdef';
@@ -159,7 +159,7 @@ test('REPA-2026-12-23-44: legacy connection-source_<uuid>.json binding is listed
   const net = require('node:net'), crypto = require('node:crypto');
   const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
   const DEAD = '81d6f0b2-c3b2-4147-b0e7-c1a947c9f54e';
-  const LIVE = '56cb5276-3dbe-44eb-8d48-19f19a8a4ebf';
+  const LIVE = '22222222-2222-4222-8222-222222222222';
   const HOST = 'local_985f2b6b-a08b-4b3a-b117-03e73845f83a';
   const TOKEN = 'peer-token-0123456789abcdef';
 

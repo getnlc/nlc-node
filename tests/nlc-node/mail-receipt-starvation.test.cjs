@@ -13,8 +13,8 @@ const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 const { createNodeInstallation } = require('../../lib/carrier-receiver-node.cjs');
 const { markerFor } = require('../../lib/agent-mail-memo-delivery.cjs');
 
-const AGENT = '6e42f90d-41ec-4fca-8d37-3c8695e48950';
-const SESSION = '51192011-d058-4b75-9f23-0520a0546699';
+const AGENT = '11111111-1111-4111-8111-111111111111';
+const SESSION = '22222222-2222-4222-8222-222222222222';
 const hex = (n) => n.toString(16).padStart(64, '0');
 const makeRow = (n, { recipientId = AGENT, expiresAt = null } = {}) => ({
   version: 1,

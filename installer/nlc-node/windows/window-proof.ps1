@@ -143,7 +143,7 @@ try {
     Start-Sleep -Seconds 3
     if (@([NodeWin]::Find("NLCNodeWindow")).Count -ne 1) { throw "More than one NLC Node window is open ($theme)." }
     if (@(Get-Process -Name "NLC Node" -ErrorAction SilentlyContinue).Count -ne 1) { throw "More than one NLC Node tray app is running ($theme)." }
-    # Click-away: another program coming to the front closes the flyout (Felix, 30 Nov 11:16 PM SGT: it would not hide).
+    # Click-away: another program coming to the front closes the flyout (the owner, 30 Nov 11:16 PM SGT: it would not hide).
     $other = Start-Process -FilePath "notepad.exe" -PassThru
     $closed = $false
     for ($n = 0; $n -lt 20; $n++) { Start-Sleep -Milliseconds 500; if (@([NodeWin]::Find("NLCNodeWindow")).Count -eq 0) { $closed = $true; break } }

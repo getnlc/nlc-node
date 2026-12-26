@@ -57,7 +57,7 @@ function makeSolidPng(width, height, [r, g, b]) {
   ]);
 }
 
-test('Opensky v2 corpus loads cleanly and covers all 9 suites T0-T8', async () => {
+test('OpenSky v2 corpus loads cleanly and covers all 9 suites T0-T8', async () => {
   const runner = await import(pathToFileURL(RUNNER_PATH).href);
   const cases = runner.loadCorpus(CORPUS_PATH);
   assert.ok(cases.length >= 35, `Expected >=35 parity cases, got ${cases.length}`);
@@ -177,7 +177,7 @@ nlcBridge = createControlBridge({
     );
     fs.writeFileSync(
       path.join(appDir, 'presence.js'),
-      `class Presence { taskbar(on) { new BrowserWindow({ title: "Opensky" }); } }`,
+      `class Presence { taskbar(on) { new BrowserWindow({ title: "OpenSky" }); } }`,
     );
     fs.writeFileSync(
       path.join(appDir, 'bar.js'),
@@ -300,7 +300,7 @@ test('Fixture server /ready and /close-fixture lifecycle and daemon openFixtureP
 
     // 1) Daemon openFixturePage opens via skydive_act(open), waits for /ready, and NEVER sends Ctrl+W to non-fixture windows
     const actCalls = [];
-    let currentFrontWindow = 'Felix Work — Visual Studio Code';
+    let currentFrontWindow = 'Owner Work — Visual Studio Code';
     const fakeDaemonSidecar = {
       targetKind: 'daemon',
       inst: {
@@ -385,7 +385,7 @@ test('Fixture server /ready and /close-fixture lifecycle and daemon openFixtureP
     assert.equal(c1.normX, 500);
     assert.equal(c1.normY, 500);
 
-    // Closing while Felix's window is in front MUST request /close-fixture but NEVER send ctrl+w!
+    // Closing while the owner's window is in front MUST request /close-fixture but NEVER send ctrl+w!
     await opened1.close();
     const closeStatus1 = await (await fetch(`${srv.baseUrl}/api/close-status?page=calibration&sid=${opened1.sid}`)).json();
     assert.equal(closeStatus1.shouldClose, true);

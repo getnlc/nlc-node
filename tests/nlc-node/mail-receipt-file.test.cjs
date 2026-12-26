@@ -1,11 +1,11 @@
 'use strict';
-// BUIL-2026-11-29-10 P3 (Lead, 30 Nov 2026): on a computer whose agents' hooks do not post to the Node (Felix's PC: the desktop broker's hooks), the Node signs
+// On a computer whose agents' hooks do not post to the Node (they are the desktop broker's hooks), the Node signs
 // for a post from the agent's OWN record: the file the plug names for the agent (its conversation record). The post is signed for, at the time its line was
 // written, once its marker is in that file. Event-driven: a change to the file, never a timer.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
-const AGENT = '6e42f90d-41ec-4fca-8d37-3c8695e48950', SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
+const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
 const MARKER = 'NLC-AGENTMAIL-INCOMING-' + 'e'.repeat(64);
 function fixture(t, { receiptFile } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-receipt-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));

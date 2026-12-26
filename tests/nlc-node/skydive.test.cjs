@@ -267,7 +267,7 @@ test('window exposes Skydive toggle, settings, key save/clear without leaking se
 
   const view = await win.windowApi('GET', '/v1/window/view');
   assert.match(view.text, /data-action="toggle-skydive"/);
-  assert.match(view.text, /data-action="open-skydive"/);
+  assert.match(view.text, /data-action="open-skydive"/, 'the settings are there at once');
 
   const toggled = await win.windowApi('POST', '/v1/window/skydive/toggle', { enabled: false });
   assert.equal(toggled.json.ok, true);
@@ -433,7 +433,7 @@ test('cold-start auto-wait rejects cleanly on early exit and on readiness timeou
     const t0 = Date.now();
     await assert.rejects(
       () => crashInst.tools.skydive_capture({}),
-      (err) => err.code === 'OFFLINE' && /Opensky/i.test(err.message),
+      (err) => err.code === 'OFFLINE' && /OpenSky/i.test(err.message),
     );
     assert.ok(Date.now() - t0 < 2000, 'early exit must reject immediately without waiting for timeout');
   } finally {
@@ -452,7 +452,7 @@ test('cold-start auto-wait rejects cleanly on early exit and on readiness timeou
   try {
     await assert.rejects(
       () => hangInst.tools.skydive_capture({}),
-      (err) => err.code === 'OFFLINE' && /did not become ready in time/i.test(err.message) && /Opensky/.test(err.message),
+      (err) => err.code === 'OFFLINE' && /did not become ready in time/i.test(err.message) && /OpenSky/.test(err.message),
     );
   } finally {
     await hangInst.stop();
@@ -462,8 +462,8 @@ test('cold-start auto-wait rejects cleanly on early exit and on readiness timeou
 test('confirm safety gate catches risk tag even when benign intent is set, multi-word intents, flags, and cold-start confirm modal', async () => {
   const { spawn } = require('node:child_process');
 
-  // Exact Felix demo call: risk:'destructive' MUST NOT be shadowed by intent:'Click demo button'
-  const felixRisk = classifyRisk({
+  // Exact owner demo call: risk:'destructive' MUST NOT be shadowed by intent:'Click demo button'
+  const ownerRisk = classifyRisk({
     action: 'click',
     x: 500,
     y: 485,
@@ -471,8 +471,8 @@ test('confirm safety gate catches risk tag even when benign intent is set, multi
     label: 'Demo Safety Gate',
     intent: 'Click demo button',
   });
-  assert.equal(felixRisk.risky, true);
-  assert.match(felixRisk.reason, /destructive/i);
+  assert.equal(ownerRisk.risky, true);
+  assert.match(ownerRisk.reason, /destructive/i);
 
   // Additional risk, multi-word intent, and boolean flag checks
   assert.equal(classifyRisk({ action: 'click', intent: 'Delete the demo file' }).risky, true);
@@ -624,7 +624,7 @@ test('4xx sidecar error propagates as BAD_ARGUMENT with parsed message, while HT
   }
 });
 
-test('user-facing window UI and module error copy says Opensky while keeping internal skydive routes and attributes intact', async () => {
+test('user-facing window UI and module error copy says OpenSky while keeping internal skydive routes and attributes intact', async () => {
   const stateRoot = tmpDir('sky-copy-');
   const store = createLiveKeyStore({ stateRoot, protector: fakeProtector() });
   const inst = skydiveDescriptor({ stateRoot, liveKeyStore: store, resolveBinary: () => '' }).create({});
@@ -661,29 +661,29 @@ test('user-facing window UI and module error copy says Opensky while keeping int
     assert.doesNotMatch(attrMatch[1], /Skydive/, `attribute should say OpenSky, got: ${attrMatch[1]}`);
   }
   assert.match(view.text, /data-action="toggle-skydive"/);
-  assert.match(view.text, /data-action="open-skydive"/);
+  assert.match(view.text, /data-action="open-skydive"/, 'the settings are there at once');
 
   const toggledOff = await win.windowApi('POST', '/v1/window/skydive/toggle', { enabled: false });
   assert.match(toggledOff.json.message, /OpenSky/);
   assert.doesNotMatch(toggledOff.json.message, /Skydive/);
 
-  // Disabled module error says Opensky
+  // Disabled module error says OpenSky
   await assert.rejects(
     () => inst.tools.skydive_capture({}),
-    (err) => err.code === 'NOT_GRANTED' && /Opensky/.test(err.message) && !/Skydive/.test(err.message),
+    (err) => err.code === 'NOT_GRANTED' && /OpenSky/.test(err.message) && !/Skydive/.test(err.message),
   );
 
-  // Re-enable, not-installed module error says Opensky
+  // Re-enable, not-installed module error says OpenSky
   await inst.setEnabled(true);
   await assert.rejects(
     () => inst.tools.skydive_capture({}),
-    (err) => err.code === 'OFFLINE' && /Opensky/.test(err.message) && !/Skydive/.test(err.message),
+    (err) => err.code === 'OFFLINE' && /OpenSky/.test(err.message) && !/Skydive/.test(err.message),
   );
 
-  // Unknown action error says Opensky
+  // Unknown action error says OpenSky
   await assert.rejects(
     () => inst.tools.skydive_act({ action: 'fly' }),
-    (err) => err.code === 'BAD_ARGUMENT' && /Opensky/.test(err.message) && !/Skydive/.test(err.message),
+    (err) => err.code === 'BAD_ARGUMENT' && /OpenSky/.test(err.message) && !/Skydive/.test(err.message),
   );
 
   const settingsRes = await win.windowApi('POST', '/v1/window/skydive/settings', { mode: 'hybrid' });
@@ -695,7 +695,7 @@ test('user-facing window UI and module error copy says Opensky while keeping int
   assert.doesNotMatch(updRes.json.message, /Skydive/);
 });
 
-test('app boot auto-starts enabled Opensky sidecar after installSkydiveImpl resolves', async () => {
+test('app boot auto-starts enabled OpenSky sidecar after installSkydiveImpl resolves', async () => {
   const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
   const stateRoot = tmpDir('sky-app-');
   const nodeDir = tmpDir('sky-node-');
@@ -744,7 +744,7 @@ test('app boot auto-starts enabled Opensky sidecar after installSkydiveImpl reso
   }
 });
 
-test('OpenSky row tooltip never says the mouse or Esc pauses it, in either mode (REPA-2026-12-24-16)', async () => {
+test('OpenSky row tooltip never says the mouse or Esc pauses it, in either mode', async () => {
   for (const mode of ['hybrid', 'live']) {
     const win = createWindow({
       grants: { list: () => [], isPaused: () => false, setPaused: async () => {} },
@@ -754,8 +754,41 @@ test('OpenSky row tooltip never says the mouse or Esc pauses it, in either mode 
       skydiveState: { getStatus: async () => ({ enabled: true, mode }) },
     });
     const view = await win.windowApi('GET', '/v1/window/view');
-    const tip = /class="clip-label" data-tip="([^"]*)"[^>]*><span class="sky-dot/.exec(view.text)[1];
-    assert.match(tip, /^OpenSky on \(/);
+    const tip = /data-skydive="true"><span class="clip-label" data-tip="([^"]*)"/.exec(view.text)[1];
+    assert.equal(tip, 'On for your assistant. The microphone is off.');
     assert.doesNotMatch(tip, /mouse|\bEsc\b|pause/i);
   }
+});
+
+test('a yes is for the request it was asked for: not another click, not another value', async () => {
+  const forwarded = [];
+  const inst = skydiveDescriptor({
+    stateRoot: tmpDir('sky-exact-'),
+    platform: 'win32',
+    resolveBinary: () => '',
+    requestImpl: async (endpoint, payload) => {
+      forwarded.push({ endpoint, payload });
+      return { ok: true };
+    },
+  }).create({});
+  const asked = async (args) => {
+    let id = '';
+    await assert.rejects(() => inst.tools.skydive_act(args), (err) => {
+      id = /approvalId: ([a-f0-9]+)/.exec(err.message)?.[1];
+      return err.code === 'PAUSED' && Boolean(id);
+    });
+    assert.equal(inst.approveConfirmation(id), true);
+    return id;
+  };
+  for (const [yes, other] of [
+    [{ action: 'click', x: 10, y: 10, effect: 'send' }, { action: 'click', x: 500, y: 10, effect: 'send' }],
+    [{ action: 'set_value', x: 10, y: 10, text: '10', effect: 'pay' }, { action: 'set_value', x: 10, y: 10, text: '9000', effect: 'pay' }],
+  ]) {
+    const id = await asked(yes);
+    await assert.rejects(() => inst.tools.skydive_act({ ...other, localApprovalToken: id }), (err) => err.code === 'PAUSED');
+    assert.equal(forwarded.length, 0);
+  }
+  const id = await asked({ action: 'click', x: 10, y: 10, effect: 'send' });
+  await inst.tools.skydive_act({ action: 'click', x: 10, y: 10, effect: 'send', localApprovalToken: id });
+  assert.equal(forwarded.length, 1);
 });

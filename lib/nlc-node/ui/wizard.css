@@ -1,0 +1,61 @@
+/* OpenSky's setup wizard, inside the settings modal: the modal's own parts (window.css), laid out for one question at a time. */
+.w-root { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.w-root h4 { margin: 0 0 var(--space-3); font-size: 15px; font-weight: 600; }
+.w-root .se-tab:disabled { opacity: .55; cursor: default; }
+.w-root .se-tab:disabled:hover { background: transparent; color: var(--mute); }
+.w-root .os-row { margin-top: var(--space-3); }
+.w-root h4 + .os-row { margin-top: 0; }
+.w-root .os-note { font-size: 12px; }
+.w-root .os-seg { flex-wrap: wrap; }
+.w-root .os-seg button:disabled { opacity: .45; background: transparent; color: var(--mute); }
+.w-root .btn { flex: none; justify-content: center; height: 32px; padding: 0 var(--space-3); border-radius: 6px; font-size: 12px; font-weight: 600; background: transparent; cursor: pointer; }
+.w-root .btn:disabled { opacity: .55; cursor: default; }
+.w-root .btn.ghost { border-color: transparent; color: var(--mute); }
+.w-root .btn.w-next { min-width: 88px; background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.w-foot { flex: none; display: flex; align-items: center; gap: var(--space-2); padding-top: var(--space-3); }
+.w-progress { flex: 1; min-width: 0; text-align: right; font-size: 11px; color: var(--mute); }
+.w-error { max-width: 420px; margin-top: var(--space-2); font-size: 12px; line-height: 1.4; color: var(--bad); }
+
+.w-split { display: flex; gap: var(--space-5); }
+.w-split > div:first-child { flex: 1; min-width: 0; }
+/* The sphere reads these four colours, so it shows on the colours the person picked. */
+.w-sky, .w-sky[data-theme="dark"] { --ink: #eceef2; --paper: #1e2025; --panel: #272a31; --blue: #4c9bff; }
+.w-sky[data-theme="light"] { --ink: #141824; --paper: #f9f9f5; --panel: #ffffff; --blue: #2b50e2; }
+.w-orb { width: 100%; height: 100%; position: relative; --dark: 1; transform: translate(-8%, -8%); } /* the form sits a little low and right of its box's middle */
+.w-sky[data-theme="light"] .w-orb { --dark: 0; }
+@media (prefers-color-scheme: light) {
+  .w-sky[data-theme="system"] { --ink: #141824; --paper: #f9f9f5; --panel: #ffffff; --blue: #2b50e2; }
+  .w-sky[data-theme="system"] .w-orb { --dark: 0; }
+}
+.w-hero { flex: none; align-self: center; }
+.w-ball[data-side="work"] { width: 170px; height: 170px; }
+.w-ball[data-side="ready"] { width: 96px; height: 96px; }
+/* A small picture of the person's screen, with its taskbar, and OpenSky where it will appear. */
+.w-shown { flex: none; align-self: center; margin: 0; }
+.w-shown figcaption { text-align: center; }
+.w-screen { position: relative; width: 208px; height: 130px; overflow: hidden; border: 1px solid var(--mute); border-radius: 6px; background: var(--paper); }
+.w-screen::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 9px; background: color-mix(in srgb, var(--ink) 14%, var(--paper)); }
+.w-screen .w-ball { position: absolute; }
+.w-ball[data-side="screen-small"] { width: 46px; height: 46px; }
+.w-ball[data-side="screen-medium"] { width: 60px; height: 60px; }
+.w-ball[data-side="screen-large"] { width: 76px; height: 76px; }
+.w-screen[data-place="br"] .w-ball { right: 2px; bottom: 11px; }
+.w-screen[data-place="bl"] .w-ball { left: 2px; bottom: 11px; }
+.w-screen[data-place="tr"] .w-ball { right: 2px; top: 2px; }
+.w-screen[data-place="tl"] .w-ball { left: 2px; top: 2px; }
+.w-screen[data-place="c"] .w-ball { left: 50%; top: 50%; transform: translate(-50%, -55%); }
+
+.w-summary > div { display: flex; align-items: center; gap: var(--space-2); max-width: 480px; min-height: 30px; border-bottom: 1px solid var(--line); }
+.w-summary dt { flex: 0 0 132px; font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--mute); }
+.w-summary dd { flex: 1; min-width: 0; margin: 0; font-size: 13px; }
+.w-summary .btn { height: 26px; border-color: transparent; color: var(--accent); }
+
+@media (max-width: 520px) { .w-hero, .w-shown { display: none; } .w-foot { flex-wrap: wrap; } .w-progress { flex-basis: 100%; order: -1; } }
+/* Voice and look holds four choices and the sphere in the small window. */
+.w-split .os-row { margin-top: var(--space-2); }
+.w-split .os-row:first-child { margin-top: 0; }
+.w-split .os-row select { height: 32px; }
+/* The step names stay on one line each. */
+.w-root .se-left-col { width: auto; }
+.w-root .se-tab { white-space: nowrap; }
+.w-summary + .btn, .w-summary + .os-note + .btn { margin-top: var(--space-2); }

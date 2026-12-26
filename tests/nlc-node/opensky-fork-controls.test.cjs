@@ -72,7 +72,7 @@ test('fork-policy: skydive-config defaults autoAllow=false and permanently pins 
   assert.equal(fetched, 0);
 });
 
-test('window UI exposes Auto-allow toggle switch + upstream auto-updates off notice and persists autoAllow via /v1/window/skydive/settings', async () => {
+test('the window offers Prompt or Auto-Allow in OpenSky Settings; Auto-Allow is shown while on, and one click turns it off', async () => {
   let state = {
     ok: true,
     enabled: true,
@@ -103,23 +103,18 @@ test('window UI exposes Auto-allow toggle switch + upstream auto-updates off not
     },
   });
 
-  const htmlOff = await win.renderView();
-  assert.match(htmlOff, /data-action="skydive-auto-allow"/);
-  assert.match(htmlOff, /Auto-allow actions/i);
-  assert.match(htmlOff, /aria-checked="false"[^>]*aria-label="Auto-allow actions"/);
-  assert.match(htmlOff, /auto-updates:\s*off/i);
+  const quiet = await win.renderView();
+  assert.match(quiet, /data-action="opensky-mode" data-auto="false" aria-pressed="true">Prompt<[\s\S]*data-auto="true" aria-pressed="false">Auto-Allow</);
+  assert.doesNotMatch(quiet, /acts without asking/i);
 
-  const resOn = await win.windowApi('POST', '/v1/window/skydive/settings', { autoAllow: true });
-  assert.equal(resOn.json.ok, true);
-  assert.equal(resOn.json.skydive.autoAllow, true);
-  assert.deepEqual(patches[0], { autoAllow: true });
-
-  const htmlOn = await win.renderView();
-  assert.match(htmlOn, /aria-checked="true"[^>]*aria-label="Auto-allow actions"/);
+  state.autoAllow = true;
+  assert.match(await win.renderView(), /OpenSky acts without asking you[\s\S]*data-action="opensky-ask-again"/);
 
   const resOff = await win.windowApi('POST', '/v1/window/skydive/settings', { autoAllow: false });
   assert.equal(resOff.json.ok, true);
   assert.equal(resOff.json.skydive.autoAllow, false);
+  assert.deepEqual(patches, [{ autoAllow: false }]);
+  assert.doesNotMatch(await win.renderView(), /acts without asking/i);
 });
 
 test('skydive module end-to-end: toggle OFF prompts PAUSED & blocks spoofed autoAllow; toggle ON syncs /v1/config live and auto-allows routine delete/send/submit without Confirm modal', async () => {

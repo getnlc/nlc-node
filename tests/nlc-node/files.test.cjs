@@ -57,10 +57,10 @@ const w = (root, rel, data) => { const p = path.join(root, ...rel.split('/')); f
 const sha = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const code = async (promise) => { try { await promise; } catch (e) { return e; } assert.fail('expected a NodeError'); };
 
-test('descriptor is a valid module with id files and all ten tools', () => {
+test('descriptor is a valid module with id files and all its tools', () => {
   assert.equal(validateDescriptor(filesModule).manifest.id, 'files');
   const { t } = setup();
-  assert.deepEqual(Object.keys(t).sort(), ['copy', 'edit', 'list', 'make_folder', 'move', 'read_text', 'rename', 'search', 'stat', 'write_text']);
+  assert.deepEqual(Object.keys(t).sort(), ['copy', 'disk_space', 'edit', 'folder_summary', 'list', 'make_folder', 'move', 'read_binary', 'read_text', 'rename', 'search', 'search_content', 'stat', 'write_binary', 'write_text']);
 });
 
 test('F01 list returns exact names, types, sizes and modified times', async () => {

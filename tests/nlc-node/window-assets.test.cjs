@@ -15,18 +15,18 @@ test('the built program carries the window page files inside itself', () => {
   const bundle = renderBundle({ updatePublicKey: KEY });
   assert.match(bundle, /globalThis\.__NLC_NODE_UI__ = /);
   const assets = uiAssets(path.join(SRC));
-  assert.deepEqual(Object.keys(assets).sort(), ['app.js', 'index.html', 'tokens.css', 'window.css']);
+  assert.deepEqual(Object.keys(assets).sort(), ['app.js', 'form.js', 'index.html', 'tokens.css', 'window.css', 'wizard.css', 'wizard.js']);
   for (const [name, text] of Object.entries(assets)) assert.equal(text, fs.readFileSync(path.join(SRC, 'ui', name), 'utf8'));
 });
 
 test('the window page is served with no ui folder on disk, from the carried files', () => {
   const lonely = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-window-lonely-'));
-  fs.copyFileSync(path.join(SRC, 'window.cjs'), path.join(lonely, 'window.cjs'));
+  for (const name of ['window.cjs', 'opensky-voice.cjs']) fs.copyFileSync(path.join(SRC, name), path.join(lonely, name));
   globalThis.__NLC_NODE_UI__ = uiAssets(SRC);
   try {
     const { createWindow } = require(path.join(lonely, 'window.cjs'));
     const win = createWindow({ grants: { list: () => [], isPaused: () => false }, actionLog: { tools: {} }, connectionState: { getState: () => 'unpaired' } });
-    for (const route of ['/window', '/window/tokens.css', '/window/window.css', '/window/app.js']) {
+    for (const route of ['/window', '/window/tokens.css', '/window/window.css', '/window/app.js', '/window/form.js', '/window/wizard.js', '/window/wizard.css']) {
       const page = win.windowPage(route);
       assert.ok(page && page.body.length > 50, `${route} is served`);
     }

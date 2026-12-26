@@ -116,7 +116,7 @@ test('listAgents includes continue_agent-bound Antigravity agents from agent-rec
   fs.mkdirSync(convDir, { recursive: true });
   const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
   const P2 = '019fc74d-dc7f-7292-9107-ac85db9e355f', S2 = '0cd09a42-65bb-4f6e-9041-648072840097';
-  const P3 = '6e42f90d-41ec-4fca-8d37-3c8695e48950', S3 = '51192011-d058-4b75-9f23-0520a0546699';
+  const P3 = '11111111-1111-4111-8111-111111111111', S3 = '22222222-2222-4222-8222-222222222222';
   const P4 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', S4 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const db1 = path.join(convDir, S1 + '.db');
   const db2 = path.join(convDir, S2 + '.db');

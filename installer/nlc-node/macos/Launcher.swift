@@ -57,17 +57,72 @@ func openWindow(recordOnly: Bool) {
 
 // The Node window: the approved 422 x 372 flyout under the menu-bar icon holding the host's loopback page.
 // It follows the system light / dark setting by itself and never opens a browser tab.
-final class NodeWindow: NSObject, WKNavigationDelegate {
+final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, NSWindowDelegate {
     static let shared = NodeWindow()
     let popover = NSPopover()
     var webView: WKWebView?
     weak var anchor: NSStatusBarButton?
+    // OpenSky's settings have a window of their own beside the popover; there is only ever one.
+    var settingsWindow: NSWindow?
+    var settingsView: WKWebView?
+    var settingsAskedToClose = false
+
+    func makeView(width: CGFloat, height: CGFloat) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(self, name: "node")
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: configuration)
+        view.navigationDelegate = self
+        view.setValue(false, forKey: "drawsBackground")
+        return view
+    }
+
+    func settingsURL(_ url: URL) -> URL { URL(string: url.absoluteString + "#opensky") ?? url }
+
+    func openSettings() {
+        if let window = settingsWindow {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let url = windowURL() else { return }
+        let view = makeView(width: 768, height: 432)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 768, height: 432), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.title = "OpenSky"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentView = view
+        window.center()
+        settingsWindow = window
+        settingsView = view
+        settingsAskedToClose = false
+        view.load(URLRequest(url: settingsURL(url)))
+        // While it is open it has its own place in the Dock, like any program.
+        NSApplication.shared.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    // Closed by its title bar: the page is asked first, so that OpenSky hears of it. Asked twice, it just closes.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if settingsAskedToClose { return true }
+        settingsAskedToClose = true
+        settingsView?.evaluateJavaScript("window.nlcNode && window.nlcNode('close')", completionHandler: nil)
+        return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        settingsView?.configuration.userContentController.removeScriptMessageHandler(forName: "node")
+        settingsView = nil
+        settingsWindow = nil
+        NSApplication.shared.setActivationPolicy(.accessory)
+    }
 
     func show(_ url: URL) {
         if webView == nil {
-            let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 422, height: 372))
-            view.navigationDelegate = self
-            view.setValue(false, forKey: "drawsBackground")
+            let view = makeView(width: 422, height: 372)
             let controller = NSViewController()
             controller.view = view
             popover.contentViewController = controller
@@ -83,8 +138,23 @@ final class NodeWindow: NSObject, WKNavigationDelegate {
         try? "shown=\(popover.isShown)".write(to: stateRoot.appendingPathComponent("window-shown.txt"), atomically: true, encoding: .utf8)
     }
 
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let text = message.body as? String else { return }
+        let asking = message.webView
+        let inSettings = asking != nil && asking === settingsView
+        if text == "dismiss" { if inSettings { settingsWindow?.close() } else { popover.performClose(nil) } }
+        if text == "opensky" && !inSettings {
+            openSettings()
+            if settingsWindow != nil {
+                asking?.evaluateJavaScript("window.nlcNode && window.nlcNode('opensky')", completionHandler: nil)
+                popover.performClose(nil)
+            }
+        }
+    }
+
     // Records that the page finished loading inside the window (its title), for verification runs.
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === settingsView { return }
         webView.evaluateJavaScript("document.title") { value, _ in
             try? "loaded title=\(value as? String ?? "")".write(to: stateRoot.appendingPathComponent("window-loaded.txt"), atomically: true, encoding: .utf8)
         }

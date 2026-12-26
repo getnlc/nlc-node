@@ -7,7 +7,7 @@ const { createCentralConnector } = require('../../lib/nlc-node/central.cjs');
 const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 const { startLoopbackServer } = require('../../lib/nlc-node/loopback-server.cjs');
 const { markerFor } = require('../../lib/agent-mail-memo-delivery.cjs');
-const AGENT = '6e42f90d-41ec-4fca-8d37-3c8695e48950';
+const AGENT = '33333333-3333-4333-8333-333333333333';
 const DIGEST = 'a'.repeat(64);
 const OTHER_DIGEST = 'b'.repeat(64);
 

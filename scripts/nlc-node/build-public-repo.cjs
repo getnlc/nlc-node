@@ -15,17 +15,38 @@ const EXTRA_FILES = [
   ['ui/lib/node-install/install.sh', 'installer/nlc-node/one-line/install.sh'],
   ['ui/lib/node-install/install.ps1', 'installer/nlc-node/one-line/install.ps1'],
 ];
+// The shared receiver the Node's letterbox runs. Named one by one: nothing else of lib/ goes into the public repository by itself.
+for (const name of ['agent-mail-memo-delivery', 'carrier-memo-facade', 'carrier-memo-hook', 'carrier-receiver', 'carrier-receiver-delivery', 'carrier-receiver-node', 'carrier-receiver-owner', 'carrier-receiver-provider', 'carrier-receiver-state']) {
+  EXTRA_FILES.push([`lib/${name}.cjs`, `lib/${name}.cjs`]);
+}
 const WORKFLOW = /^nlc-node[^/]*\.yml$/;
 const TEXT = /\.(?:cjs|js|mjs|json|ps1|nsi|swift|sh|cpp|plist|md|txt|css|html|yml)$/;
 const FORBIDDEN = [
   [/require\(['"](?:\.\.\/)*(?:mcp-gateway|ui)\//, 'imports the NLC app'],
-  [new RegExp('\\/ro' + 'ot\\/|nexlevel' + 'claw\\.tech|nexlevel' + 'code\\.com\\/(?!node)', 'i'), 'names an NLC server or customer address'],
+  [new RegExp('\\/ro' + 'ot\\/|nexlevel' + 'code\\.com\\/(?!node)', 'i'), 'names an NLC server or customer address'],
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, 'holds a private key'],
-  [new RegExp(`\\b(?:${['fe' + 'lix', 'co' + 'co', 'ni' + 'ka', 'jan' + 'sen'].join('|')})\\b`, 'i'), 'names a person or customer'],
   [/\bghp_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[bp]-[A-Za-z0-9-]{10,}/, 'holds a token'],
   [/(?:password|secret|api[_-]?key)\s*[:=]\s*['"][A-Za-z0-9+/_-]{12,}['"]/i, 'holds a credential'],
   [/[A-Za-z0-9._%+-]+@(?!example\.|users\.noreply\.github\.com)[A-Za-z0-9-]+\.[A-Za-z]{2,}/, 'holds an email address'],
 ];
+
+// Private words, kept as fingerprints: this script is public, so it may not carry them itself.
+const HIDDEN = new Map([
+  ['960f984285701c6d', 'names a person or customer'],
+  ['4f682b71153ffa91', 'names a person or customer'],
+  ['75403b94d4b8e0e1', 'names a person or customer'],
+  ['4c617e204d9c1bf3', 'names a person or customer'],
+  ['e09ec88b83874ec0', 'names an NLC server or customer address'],
+]);
+const seenWords = new Map();
+function hiddenWords(text) {
+  const found = new Set();
+  for (const word of new Set(text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[a-z]{3,}/g) || [])) {
+    if (!seenWords.has(word)) seenWords.set(word, HIDDEN.get(crypto.createHash('sha256').update(word).digest('hex').slice(0, 16)) || '');
+    if (seenWords.get(word)) found.add(seenWords.get(word));
+  }
+  return found;
+}
 
 function walk(dir) {
   const out = [];
@@ -47,6 +68,8 @@ function collect(root) {
   const flows = path.join(root, '.github/workflows');
   if (fs.existsSync(flows)) for (const name of fs.readdirSync(flows)) if (WORKFLOW.test(name)) files.set(`.github/workflows/${name}`, path.join(flows, name));
   files.delete('scripts/nlc-node/build-public-repo.cjs.out');
+  // The try copy of OpenSky is a tool for trying it beside an installed one, with its test. It is no part of the program.
+  for (const name of files.keys()) if (name.startsWith('scripts/nlc-node/opensky-try/') || name === 'tests/nlc-node/opensky-try.test.cjs') files.delete(name);
   return files;
 }
 
@@ -57,6 +80,7 @@ function check(files) {
     if (!TEXT.test(repoPath)) { problems.push(`${repoPath}: not a text source file`); continue; }
     const text = fs.readFileSync(abs, 'utf8');
     for (const [pattern, why] of FORBIDDEN) if (pattern.test(text)) problems.push(`${repoPath}: ${why}`);
+    for (const why of hiddenWords(text)) problems.push(`${repoPath}: ${why}`);
     if (/\.(?:cjs|js|mjs)$/.test(repoPath)) {
       for (const m of text.matchAll(/require\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g)) {
         const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(repoPath), m[1]));
@@ -130,8 +154,12 @@ ${p.reads_and_changes}
 
 - ${p.refuses}
 - ${p.deletes}
-- It holds no API keys, no passwords and no AI models. ${p.holds}
+- It holds no passwords. ${p.holds} ${p.holds_if_chosen}
 - ${p.runs}
+
+## OpenSky: the screen and the microphone
+
+${p.opensky.map((t) => `- ${t}`).join('\n')}
 
 ## Where it installs
 
@@ -146,7 +174,7 @@ It needs no administrator rights, no sudo and no password.
 | --- | --- | --- |
 ${hosted.endpoints.map((e) => `| ${e.host} | ${e.when} | ${e.purpose} |`).join('\n')}
 
-It contacts nothing else.
+By itself it contacts nothing else. OpenSky opens web sites when the user or an agent asks it to.
 `;
   const checks = `# Checksums
 
@@ -232,4 +260,4 @@ if (require.main === module) {
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
 }
 
-module.exports = { buildPublicRepo, collect, check, readChecksums };
+module.exports = { buildPublicRepo, collect, check, hiddenWords, readChecksums };

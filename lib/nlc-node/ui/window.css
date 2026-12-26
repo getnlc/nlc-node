@@ -24,9 +24,9 @@ ul { list-style: none; }
 
 .views { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .view { position: absolute; inset: 0; display: flex; flex-direction: column; transition: transform .22s ease, opacity .22s ease; }
-.view.activity, .view.skydive { transform: translateX(100%); opacity: 0; pointer-events: none; background: var(--bg); }
-#app.show-activity .view.main, #app.show-skydive .view.main { transform: translateX(-12%); opacity: 0; pointer-events: none; }
-#app.show-activity .view.activity, #app.show-skydive .view.skydive { transform: none; opacity: 1; pointer-events: auto; }
+.view.activity { transform: translateX(100%); opacity: 0; visibility: hidden; pointer-events: none; background: var(--bg); }
+#app.show-activity .view.main { transform: translateX(-12%); opacity: 0; pointer-events: none; }
+#app.show-activity .view.activity { transform: none; opacity: 1; visibility: visible; pointer-events: auto; }
 
 .notice { flex: none; max-height: 55%; overflow-y: auto; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .folders-section { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -80,24 +80,58 @@ ul { list-style: none; }
 
 .clip-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--line); background: var(--bg); }
 .clip-label { font-size: 12.5px; color: var(--fg); display: inline-flex; align-items: center; gap: 6px; }
-.clip-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
-.sky-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mute); flex: none; }
+.clip-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 28px; } /* the same in every state, so the lines above never move */
+.sky-dot { width: 7px; height: 7px; margin: 0 4.5px 0 .5px; border-radius: 50%; background: var(--mute); flex: none; } /* as wide as the crossed microphone, so the name never moves */
 .sky-dot.on { background: var(--ok); }
-.sky-dot.live { background: var(--accent); }
-.sky-body { flex: 1; overflow: auto; padding: 10px 14px 14px; display: flex; flex-direction: column; gap: 12px; }
-.sky-row { display: flex; flex-direction: column; gap: 5px; }
-.sky-row label { font-size: 11.5px; color: var(--mute); font-weight: 600; }
-.sky-row input, .sky-row select { width: 100%; height: 30px; padding: 0 8px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 5px; font: inherit; font-size: 12.5px; outline: none; user-select: text; }
-.sky-row input:focus, .sky-row select:focus { border-color: var(--accent); }
-.sky-seg { display: flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
-.sky-seg button { flex: 1; height: 28px; font-size: 12px; color: var(--mute); background: transparent; border-right: 1px solid var(--line); }
-.sky-seg button:last-child { border-right: 0; }
-.sky-seg button.on { background: var(--btn); color: var(--fg); font-weight: 600; }
-.sky-pair { display: flex; gap: 8px; }
-.sky-pair .sky-row { flex: 1; min-width: 0; }
-.sky-key-row { display: flex; gap: 6px; align-items: center; }
-.sky-key-row input { flex: 1; min-width: 0; }
-.sky-meta { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--mute); }
+.sky-mute { width: 16px; height: 16px; margin-left: -4px; flex: none; fill: none; stroke: var(--mute); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.clip-actions * + .sky-note { margin-left: 4px; }
+.sky-note { font-size: 11.5px; color: var(--mute); }
+.clip-actions .btn, .os-signin .btn { height: 26px; padding: 0 10px; font-size: 12.5px; }
+.notice.mic { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 6px; }
+.notice.mic .btn { margin: 0; flex: none; }
+/* OpenSky's settings: the NLC App's settings modal (ui/public/css/style.css, #settings-modal-inner and .se-*), in this window's colours. */
+.view.skydive { position: fixed; inset: 0; z-index: 8; align-items: center; justify-content: center; background: var(--scrim); opacity: 0; visibility: hidden; pointer-events: none; }
+#app.show-skydive .view.skydive { opacity: 1; visibility: visible; pointer-events: auto; }
+.se-inner { position: relative; display: flex; flex-direction: column; width: 90%; max-width: 768px; height: 85%; max-height: 432px; padding: var(--space-5); overflow: hidden; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
+.se-inner h3 { flex: none; margin: 0 0 var(--space-4); font-size: 20px; font-weight: 700; }
+.se-inner .modal-close-btn { position: absolute; top: 16px; right: 16px; width: 32px; height: 32px; color: var(--mute); }
+.se-columns { flex: 1; min-height: 0; display: flex; gap: var(--space-5); overflow: hidden; }
+.se-left-col { width: 20%; min-width: 112px; flex: none; display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-1) var(--space-5) 0 0; border-right: 1px solid var(--line); }
+.se-tab { width: 100%; padding: var(--space-2) var(--space-3); border-radius: 6px; text-align: left; font-size: 13px; font-weight: 500; color: var(--mute); cursor: pointer; transition: background .15s, color .15s; }
+.se-tab:hover { background: var(--hover); color: var(--fg); }
+.se-tab.active, .os-seg button.on { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
+.se-right-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.se-panel { display: none; flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-1) var(--space-1) var(--space-2); }
+.se-panel.active { display: block; }
+.os-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin-top: var(--space-5); }
+.os-row[hidden] { display: none; }
+.os-row:first-child { margin-top: 0; }
+/* the one row OpenSky just spoke about */
+.os-row.os-point { border-radius: 6px; background: var(--hover); outline: var(--space-1) solid var(--hover); }
+.os-row label { flex: 0 0 100%; font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; color: var(--mute); }
+.os-row select, .os-row input { flex: 1; min-width: 0; height: 36px; border: 1px solid var(--line); border-radius: 6px; background: var(--bar); color: var(--fg); font: inherit; font-size: 14px; outline: none; }
+.os-row select { appearance: none; padding: 0 var(--space-6) 0 var(--space-3); cursor: pointer; background-image: linear-gradient(45deg, transparent 50%, var(--mute) 50%), linear-gradient(-45deg, transparent 50%, var(--mute) 50%); background-size: 5px 5px; background-position: right 15px center, right 10px center; background-repeat: no-repeat; }
+.os-row select option { color: var(--fg); background: var(--bg); }
+.os-row input { padding: 0 var(--space-3); user-select: text; }
+.os-row input[hidden] { display: none; }
+.os-row select:focus, .os-row input:focus { border-color: var(--accent); }
+.os-note { margin-top: var(--space-2); font-size: 11px; line-height: 1.4; color: var(--mute); }
+.os-row .os-note { flex: 0 0 100%; margin-top: var(--space-1); }
+.os-note[hidden] { display: none; }
+.os-seg { display: flex; gap: var(--space-2); }
+.os-seg button { padding: var(--space-2) var(--space-4); border-radius: 6px; font-size: 13px; font-weight: 500; color: var(--mute); cursor: pointer; }
+.os-seg button:not(.on):hover { background: var(--hover); color: var(--fg); }
+.se-inner .os-row .btn, .se-inner .os-signin .btn { height: 32px; padding: 0 var(--space-3); border-radius: 6px; background: transparent; color: var(--fg); font-size: 12px; font-weight: 600; }
+.os-row .btn:disabled { opacity: .55; cursor: default; }
+@media (max-width: 360px) { .clip-actions .sky-note { display: none; } } /* in a narrow window the switch stays in sight */
+/* In a window of its own (the launcher, or anything as small as the panel) the modal is the whole window. */
+@media (max-width: 520px) { .se-inner { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; padding: var(--space-4); } .se-columns, .se-left-col { gap: var(--space-2); } .se-left-col { min-width: 96px; padding-right: var(--space-2); } }
+.os-wizard { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: var(--space-3); }
+.modal-page .hdr, .modal-page .view.main, .modal-page .view.activity { display: none; }
+.modal-page .view.skydive { transition: none; }
+.modal-page .se-inner { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; }
+/* the window has no title bar of its own: it is moved by the modal's heading */
+.modal-page .se-inner h3 { app-region: drag; margin: calc(-1 * var(--space-5)) var(--space-6) var(--space-4) calc(-1 * var(--space-5)); padding: var(--space-5) 0 0 var(--space-5); }
 .switch { width: 34px; height: 20px; border-radius: 10px; border: 1px solid var(--line); background: var(--btn); padding: 2px; display: inline-flex; align-items: center; transition: background .15s ease, border-color .15s ease; flex: none; }
 .switch.on { background: var(--accent); border-color: var(--accent); }
 .switch .knob { width: 14px; height: 14px; border-radius: 50%; background: var(--mute); transition: transform .15s ease, background .15s ease; display: block; }
@@ -118,8 +152,8 @@ ul { list-style: none; }
 .ahead { height: 44px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .ahead h3 { margin: 0; font-size: 14px; font-weight: 600; flex: 1; }
 .alist { flex: 1; overflow: auto; padding: 4px 0 8px; user-select: text; }
-.alist::-webkit-scrollbar { width: 8px; }
-.alist::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+.alist::-webkit-scrollbar, .list::-webkit-scrollbar, .os-body::-webkit-scrollbar { width: 8px; }
+.alist::-webkit-scrollbar-thumb, .list::-webkit-scrollbar-thumb, .os-body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 .alist .day { padding: 10px 14px 4px; font-size: 11px; letter-spacing: .07em; text-transform: uppercase; color: var(--mute); font-weight: 600; }
 .alist .a { display: flex; gap: 12px; padding: 5px 14px; }
 .alist .a:hover { background: var(--hover); }
@@ -140,3 +174,4 @@ ul { list-style: none; }
 [data-tip][data-tip-pos="left"]::after { left: auto; right: 0; transform: none; }
 [data-tip][data-tip-pos="right"]::after { left: 0; transform: none; }
 .status[data-tip]::after { right: 0; left: auto; transform: none; bottom: auto; top: calc(100% + 4px); }
+.os-signin { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }

@@ -2,7 +2,7 @@
 /**
  * Opensky Parity Eval v2 — Blind A/B Agent-in-the-Loop Replay Harness
  *
- * Emits Felix's 3 coupled metrics:
+ * Emits the owner's 3 coupled metrics:
  *   1. First-Try Clean-Turn Rate (%)
  *   2. Rule Presence (%)
  *   3. Tokens / USD per Completed Task

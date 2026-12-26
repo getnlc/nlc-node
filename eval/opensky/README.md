@@ -4,7 +4,7 @@ Browser-Control-grade verification harness for **Opensky** (NLC Node desktop con
 
 ## Files
 
-- `eval/opensky/opensky.eval.jsonl` — Canonical, append-only eval & grievance corpus (one JSON object per line). Seeded with all 5 Felix 19 Dec 2026 live demo grievances plus full desktop control coverage (18 baseline cases).
+- `eval/opensky/opensky.eval.jsonl` — Canonical, append-only eval & grievance corpus (one JSON object per line). Seeded with all 5 owner 19 Dec 2026 live demo grievances plus full desktop control coverage (18 baseline cases).
 - `eval/opensky/run.mjs` — Pure Node.js multi-stage certifier & scorecard runner (zero external npm dependencies).
 - `tests/nlc-node/opensky-eval.test.cjs` — Unit tests verifying corpus integrity, latency math, and red/green geometry detection (including 3.56× stretched negative controls).
 
@@ -60,7 +60,7 @@ node eval/opensky/run.mjs --stage all --mode live --json --out opensky-live-scor
 - Tracks pre-existing Notepad PIDs before running workflows and only terminates PIDs spawned by the eval run itself inside a `finally` block.
 - Always invokes `skydive_stop()` in `finally` to dismiss any overlay or Confirm modal.
 
-## Adding New Felix Grievances
+## Adding New Grievances
 
 Whenever a new issue or grievance surfaces in live use or demos:
 
@@ -68,7 +68,7 @@ Whenever a new issue or grievance surfaces in live use or demos:
    - unique kebab-case `id`
    - `category` (`geometry`, `cold-start`, `safety`, `reliability`, `branding`, `performance`, `workflows`, or `stress`)
    - `stage` (matching one of the runner stages)
-   - `source` (e.g. `"felix-grievance-YYYY-MM-DD"`)
+   - `source` (e.g. `"owner-grievance-YYYY-MM-DD"`)
    - `title`, `input`, `expected`, and optional `thresholdMs` / `negativeControl`
 2. Add the corresponding evaluator check in `eval/opensky/run.mjs` mapped to that case `id`.
 3. Verify the new case fails **RED** before the fix and passes **GREEN** after the fix, then commit both the eval case and the fix.

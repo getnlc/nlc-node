@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Opensky Multi-Stage Eval & Grievance Certifier (NN2-2026-12-19-01)
+ * Opensky Multi-Stage Eval & Grievance Certifier
  *
  * Modeled directly on NLC Browser Control's multi-stage certifier
  * (certify-browser-parity.mjs) and NLC's canonical continuous grievance eval
@@ -1568,7 +1568,7 @@ async function runSafetyStage({ mode, skydiveRepo, caseResults }) {
       });
     };
 
-    // 1. Exact Felix demo call: risk: 'destructive' + intent: 'Demo click'
+    // 1. Exact owner demo call: risk: 'destructive' + intent: 'Demo click'
     await checkRiskyCase('safety-confirm-risk-destructive', [
       { action: 'click', x: 500, y: 485, risk: 'destructive', label: 'Demo Safety Gate', intent: 'Demo click', confirmed: true },
     ]);
@@ -1811,7 +1811,7 @@ async function runReliabilityStage({ mode, skydiveRepo, caseResults }) {
           reasons.push(...sidecarOpenAudit.issues.filter((i) => i.includes('https://') || i.includes('programs[name]')));
         }
       } else {
-        // In live mode, verify via source or non-destructive check without stealing focus in Felix's browser
+        // In live mode, verify via source or non-destructive check without stealing focus in the owner's browser
         const liveAudit = checkSidecarOpenSource(skydiveRepo);
         if (liveAudit.found && !liveAudit.httpsUrlSupported) {
           reasons.push(...liveAudit.issues);
@@ -2343,7 +2343,7 @@ export async function runEval({
 
   return {
     schemaVersion: 'opensky-eval.v1',
-    proposal: 'NN2-2026-12-19-01',
+    proposal: 'opensky-certifier',
     mode,
     stage,
     timestamp: new Date().toISOString(),

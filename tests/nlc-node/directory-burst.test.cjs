@@ -1,5 +1,5 @@
 'use strict';
-// Felix's PC, 30 Nov 2026: with 35 agents the receiver asked the Doorbell for its list once per post and per agent check, and every ask re-read the plug's agents
+// The owner's PC, 30 Nov 2026: with 35 agents the receiver asked the Doorbell for its list once per post and per agent check, and every ask re-read the plug's agents
 // (35 binding files), so a history pass of thousands of posts burned a core. A burst of asks is answered from one read of the plug. No timer: the first ask after the
 // short window reads again, and a register or ring always sees fresh data.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');

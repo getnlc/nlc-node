@@ -4,7 +4,7 @@ name: NLC Node unified build (unsigned)
 # Builds the Mac (Apple chip and Intel), Windows and Linux (x64 and arm64) downloads on standard GitHub-hosted runners, proves a connected Node takes
 # an update notice and updates itself, proves raea is in the payload and runs once the Node has put it in place,
 # and uploads the files that are published (payloads, setup program, dmgs, each with its .sha256).
-# Throwaway update key; the private Central transport is not part of this public build; no secrets.
+# Throwaway update key; the private Central transport is not part of this public build; its one secret is the address the OpenSky release is fetched from.
 on:
   workflow_dispatch:
     inputs:
@@ -64,16 +64,20 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm install --prefix ui --no-audit --no-fund --ignore-scripts
       - name: Unit tests (tray window, folders, raea step)
-        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/no-central-polling.test.cjs tests/nlc-node/core-names-no-runtime.test.cjs tests/nlc-node/macos-wake-and-sse-bindings.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/codex-desktop-wake.test.cjs tests/nlc-node/agentmail-conformance-7-scenarios.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/grants-follow.test.cjs tests/nlc-node/grants.test.cjs tests/nlc-node/path-guard.test.cjs tests/nlc-node/dispatcher.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/skydive.test.cjs tests/nlc-node/skydive-parity-v2.test.cjs tests/nlc-node/opensky-local-mcp.test.cjs tests/nlc-node/opensky-mcp-register.test.cjs tests/nlc-node/opensky-eval.test.cjs tests/nlc-node/opensky-eval-v2.test.cjs tests/nlc-node/opensky-fork-controls.test.cjs tests/nlc-node/opensky-speedups.test.cjs tests/nlc-node/opensky-uia-bg.test.cjs tests/nlc-node/link-page.test.cjs
+        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/opensky-voice.test.cjs tests/nlc-node/opensky-wizard.test.cjs tests/nlc-node/opensky-server-stt-and-sse.test.cjs tests/nlc-node/uninstall-retry.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/no-central-polling.test.cjs tests/nlc-node/core-names-no-runtime.test.cjs tests/nlc-node/macos-wake-and-sse-bindings.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/codex-desktop-wake.test.cjs tests/nlc-node/agentmail-conformance-7-scenarios.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/grants-follow.test.cjs tests/nlc-node/grants.test.cjs tests/nlc-node/path-guard.test.cjs tests/nlc-node/dispatcher.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/skydive.test.cjs tests/nlc-node/skydive-parity-v2.test.cjs tests/nlc-node/opensky-local-mcp.test.cjs tests/nlc-node/opensky-mcp-register.test.cjs tests/nlc-node/opensky-eval.test.cjs tests/nlc-node/opensky-eval-v2.test.cjs tests/nlc-node/opensky-fork-controls.test.cjs tests/nlc-node/opensky-speedups.test.cjs tests/nlc-node/opensky-uia-bg.test.cjs tests/nlc-node/link-page.test.cjs
       - name: Make a throwaway update key for this test build
         run: |
           node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519');console.log('NLC_NODE_UPDATE_PUBLIC_KEY_B64='+k.publicKey.export({format:'der',type:'spki'}).toString('base64'))" >> "${GITHUB_ENV}"
           echo "NLC_NODE_WITHOUT_CENTRAL_TRANSPORT=1" >> "${GITHUB_ENV}"
+      - name: Refuse private names and addresses, because this source is public
+        run: node --test tests/nlc-node/public-details.test.cjs
       - name: Fetch the pinned raea release (checked against its published checksum)
         run: |
           node scripts/nlc-node/fetch-raea.cjs darwin-${{ matrix.arch }} "${RUNNER_TEMP}/raea"
           if [ -f "${RUNNER_TEMP}/raea/raea.json" ]; then echo "NLC_NODE_RAEA_DIR=${RUNNER_TEMP}/raea" >> "${GITHUB_ENV}"; fi
       - name: Fetch the pinned Skydive sidecar (when published; checked against its SHA-256)
+        env:
+          SKYDIVE_RELEASE_BASE: ${{ secrets.SKYDIVE_RELEASE_BASE }}
         run: |
           node scripts/nlc-node/fetch-skydive.cjs darwin-${{ matrix.arch }} "${RUNNER_TEMP}/skydive"
           if [ -f "${RUNNER_TEMP}/skydive/skydive.json" ]; then echo "NLC_NODE_SKYDIVE_DIR=${RUNNER_TEMP}/skydive" >> "${GITHUB_ENV}"; fi
@@ -145,7 +149,7 @@ jobs:
       - name: Unit tests (tray window, raea step; the older folder tests compare 8.3 short temp paths on Windows)
         shell: pwsh
         continue-on-error: true
-        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/no-central-polling.test.cjs tests/nlc-node/macos-wake-and-sse-bindings.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/codex-desktop-wake.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/skydive.test.cjs tests/nlc-node/skydive-parity-v2.test.cjs tests/nlc-node/opensky-local-mcp.test.cjs tests/nlc-node/opensky-mcp-register.test.cjs tests/nlc-node/opensky-eval.test.cjs tests/nlc-node/opensky-eval-v2.test.cjs tests/nlc-node/opensky-fork-controls.test.cjs tests/nlc-node/opensky-speedups.test.cjs tests/nlc-node/opensky-uia-bg.test.cjs tests/nlc-node/link-page.test.cjs
+        run: node --test tests/nlc-node/tray-app.test.cjs tests/nlc-node/opensky-voice.test.cjs tests/nlc-node/opensky-wizard.test.cjs tests/nlc-node/opensky-server-stt-and-sse.test.cjs tests/nlc-node/uninstall-retry.test.cjs tests/nlc-node/central-connect.test.cjs tests/nlc-node/raea-install.test.cjs tests/nlc-node/reported-tools.test.cjs tests/nlc-node/desktop-agents.test.cjs tests/nlc-node/claude-desktop-wake.test.cjs tests/nlc-node/claude-desktop-session.test.cjs tests/nlc-node/no-central-polling.test.cjs tests/nlc-node/macos-wake-and-sse-bindings.test.cjs tests/nlc-node/antigravity-desktop-wake.test.cjs tests/nlc-node/antigravity-plug.test.cjs tests/nlc-node/kimi-desktop-wake.test.cjs tests/nlc-node/memo-hook.test.cjs tests/nlc-node/headless-worker-admission.test.cjs tests/nlc-node/codex-headless-workers-on-doorbell.test.cjs tests/nlc-node/codex-desktop-wake.test.cjs tests/nlc-node/mail-receipt-file.test.cjs tests/nlc-node/mail-receipt-starvation.test.cjs tests/nlc-node/stage-plugs.test.cjs tests/nlc-node/mail-wiring.test.cjs tests/nlc-node/plug-load.test.cjs tests/nlc-node/no-start-dialog.test.cjs tests/nlc-node/visual-inspection.test.cjs tests/nlc-node/write-binary.test.cjs tests/nlc-node/files-capabilities.test.cjs tests/nlc-node/documents.test.cjs tests/nlc-node/desktop-ux.test.cjs tests/nlc-node/skydive.test.cjs tests/nlc-node/skydive-parity-v2.test.cjs tests/nlc-node/opensky-local-mcp.test.cjs tests/nlc-node/opensky-mcp-register.test.cjs tests/nlc-node/opensky-eval.test.cjs tests/nlc-node/opensky-eval-v2.test.cjs tests/nlc-node/opensky-fork-controls.test.cjs tests/nlc-node/opensky-speedups.test.cjs tests/nlc-node/opensky-uia-bg.test.cjs tests/nlc-node/link-page.test.cjs
       - name: Strict no-polling and wake regression tests
         shell: pwsh
         run: |
@@ -156,6 +160,8 @@ jobs:
         run: |
           node -e "const c=require('crypto');const k=c.generateKeyPairSync('ed25519');console.log('NLC_NODE_UPDATE_PUBLIC_KEY_B64='+k.publicKey.export({format:'der',type:'spki'}).toString('base64'))" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "NLC_NODE_WITHOUT_CENTRAL_TRANSPORT=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Refuse private names and addresses, because this source is public
+        run: node --test tests/nlc-node/public-details.test.cjs
       - name: Fetch the pinned raea release (checked against its published checksum)
         shell: pwsh
         run: |
@@ -163,6 +169,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'raea fetch failed' }
           "NLC_NODE_RAEA_DIR=$env:RUNNER_TEMP\raea" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Fetch the pinned Skydive sidecar (when published; checked against its SHA-256)
+        env:
+          SKYDIVE_RELEASE_BASE: ${{ secrets.SKYDIVE_RELEASE_BASE }}
         shell: pwsh
         run: |
           node scripts/nlc-node/fetch-skydive.cjs win32-x64 "$env:RUNNER_TEMP\skydive"

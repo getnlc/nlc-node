@@ -46,7 +46,17 @@ $InstallerPath = Join-Path $OutputRoot $InstallerName
 $Version = (Get-Content -Raw (Join-Path $PSScriptRoot "../release.json") | ConvertFrom-Json).version
 $nsisArgs = @("/DOUTFILE=$InstallerPath", "/DLAUNCHER=$LauncherPath", "/DHOST=$HostPath", "/DVERSION=$Version")
 # Pack the folder only when something was staged: the setup program refuses an empty one.
-if ($ToolsDir -and (Test-Path $ToolsDir) -and (Get-ChildItem -Path $ToolsDir -Recurse -File -Force | Select-Object -First 1)) { $nsisArgs += "/DTOOLS_DIR=$((Resolve-Path $ToolsDir).Path)" }
+if ($ToolsDir -and (Test-Path $ToolsDir) -and (Get-ChildItem -Path $ToolsDir -Recurse -File -Force | Select-Object -First 1)) {
+  $toolsRoot = (Resolve-Path $ToolsDir).Path.TrimEnd('\')
+  # The uninstaller removes exactly what is packed here: each file by its own path, then each folder only if it is empty.
+  $inInstall = { param($item) '$INSTDIR\' + $item.FullName.Substring($toolsRoot.Length + 1).Replace('$', '$$') }
+  $list = @(Get-ChildItem -LiteralPath $toolsRoot -Recurse -File -Force | ForEach-Object { 'Delete "' + (& $inInstall $_) + '"' })
+  $list += @(Get-ChildItem -LiteralPath $toolsRoot -Recurse -Directory -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object { 'RMDir "' + (& $inInstall $_) + '"' })
+  $ToolsList = Join-Path $OutputRoot 'uninstall-tools.nsh'
+  Set-Content -LiteralPath $ToolsList -Value $list -Encoding utf8
+  $nsisArgs += "/DTOOLS_DIR=$toolsRoot"
+  $nsisArgs += "/DTOOLS_LIST=$ToolsList"
+}
 & makensis.exe @nsisArgs (Join-Path $PSScriptRoot "nlc-node.nsi")
 if ($LASTEXITCODE -ne 0) { throw "NLC Node installer build failed." }
 

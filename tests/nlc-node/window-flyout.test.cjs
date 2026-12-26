@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-30-18: the Node window is the approved mockup (Felix, 30 Nov 2026 9:17 PM SGT, "Approved. Send it.").
+// The Node window matches its design mockup.
 // JC-001 (header: one solid dot, no status word, tooltip, full border), JC-003 (dot colours per state),
 // protective: the states the mockup does not show, Activity page, Pause button, undo, Retry.
 const test = require('node:test');
@@ -112,7 +112,8 @@ test('states the mockup does not show keep working in the new look: a notice wit
   }
   const unpaired = visible(await make({ state: 'unpaired' }).win.renderView());
   assert.match(unpaired, /Not connected yet/);
-  assert.match(unpaired, /Press Allow on the Installations page in NLC Central/);
+  assert.match(unpaired, /This computer isn\u2019t connected to NLC yet\./);
+  assert.doesNotMatch(unpaired, /Press Allow/);
   assert.match(unpaired, /Only if someone gave you one, enter it here/);
   assert.match(visible(await make({ state: 'asking' }).win.renderView()), /Waiting for approval/);
   assert.match(visible(await make({ state: 'denied' }).win.renderView()), /Not allowed/);
@@ -134,5 +135,5 @@ test('Retry asks the connection to try again now, and says so plainly when it ca
 test('the page carries the Escape key and click-away hooks the Windows flyout listens for', () => {
   const app = fs.readFileSync(path.join(UI, 'app.js'), 'utf8');
   assert.match(app, /Escape/);
-  assert.match(app, /chrome\.webview\.postMessage/);
+  assert.match(app, /toLauncher\('dismiss'\)/);
 });

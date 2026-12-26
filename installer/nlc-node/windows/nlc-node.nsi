@@ -45,6 +45,10 @@ Section "Install NLC Node"
   File "/oname=NLC Node Host.exe" "${HOST}"
   ; The video and captioning programs (and their notices), laid out where the Node looks for them. Present when built with /DTOOLS_DIR.
   !ifdef TOOLS_DIR
+    ; An update that brings its own OpenSky takes the place of the earlier one, which has its version in its name.
+    !if /FileExists "${TOOLS_DIR}\skydive\skydive.json"
+      Delete "$INSTDIR\skydive\skydive-*.zip"
+    !endif
     File /r "${TOOLS_DIR}\*.*"
   !endif
   ; The setup zip from the customer's NLC carries origin.txt beside this program: keep it so the Node knows its server.
@@ -114,7 +118,16 @@ Section "Uninstall"
   Delete "$LOCALAPPDATA\NLC Node\stop.request"
   Delete "$LOCALAPPDATA\NLC Node\token"
   Delete "$LOCALAPPDATA\NLC Node\NLC-Node-Diagnostics.json"
+  ; A file in there can still be in use for a moment: try again for up to 10 seconds, and stop as soon as the folder is gone.
+  StrCpy $1 0
+  remove_state:
   RMDir /r "$LOCALAPPDATA\NLC Node"
+  IfFileExists "$LOCALAPPDATA\NLC Node\*.*" 0 state_done
+  IntCmp $1 20 state_done 0 state_done
+  IntOp $1 $1 + 1
+  Sleep 500
+  Goto remove_state
+  state_done:
   Delete "$SMPROGRAMS\NLC Node\NLC Node.lnk"
   Delete "$SMPROGRAMS\NLC Node\NLC Node Diagnostics.lnk"
   RMDir "$SMPROGRAMS\NLC Node"
@@ -127,5 +140,18 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\whisper"
   Delete "$INSTDIR\NOTICE-*.txt"
   Delete "$INSTDIR\LICENSE-*.txt"
+  ; Everything else this setup program put beside the Node, file by file (build.ps1 writes the list), then the folders if empty.
+  !ifdef TOOLS_LIST
+    !include "${TOOLS_LIST}"
+  !endif
+  Delete "$TEMP\opensky-voice-*.wav"
+  ; The OpenSky an earlier setup program left here, when this one carries none.
+  Delete "$INSTDIR\skydive\skydive-*.zip"
+  Delete "$INSTDIR\skydive\skydive.json"
+  RMDir "$INSTDIR\skydive"
   RMDir "$INSTDIR"
+  ; Say which folder stayed. A silent uninstall says nothing.
+  IfFileExists "$LOCALAPPDATA\NLC Node\*.*" 0 uninstall_done
+  MessageBox MB_ICONEXCLAMATION|MB_OK "NLC Node is uninstalled, but this folder could not be removed and is still on your computer: $LOCALAPPDATA\NLC Node" /SD IDOK
+  uninstall_done:
 SectionEnd

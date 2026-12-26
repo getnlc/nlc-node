@@ -2,13 +2,15 @@
    Every colour in window.css is one of these. */
 :root {
   --bg: #1e2025; --bar: #17181c; --fg: #eceef2; --mute: #8d939e; --line: #2d3037; --hover: #272a31;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px;
+  --scrim: rgba(0, 0, 0, .6);
   --accent: #4c9bff; --accent-fg: #06121f; --ok: #34c759; --warn: #f5a524; --warn-bg: #3a2c0e; --warn-fg: #ffc766;
   --bad: #ff5d5d; --btn: #2a2d34; --tip-bg: #0d0e11; --tip-fg: #eceef2; --toast-link: #7db8ff; --toast-hover: rgba(255, 255, 255, .1);
 }
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f3f4f7; --bar: #e9ebef; --fg: #1c1e22; --mute: #6a707b; --line: #d9dce2; --hover: #e6e9ee;
-    --accent: #1f6fe0; --accent-fg: #ffffff; --ok: #1f9d46; --warn: #b26a00; --warn-bg: #fdecc8; --warn-fg: #b26a00;
+    --bg: #f9f9f5; --bar: #f4f4ef; --fg: #141824; --mute: #4a5060; --line: #d7d7cb; --hover: #ecece3;
+    --accent: #2b50e2; --accent-fg: #f9f9f5; --ok: #1f9d46; --warn: #b26a00; --warn-bg: #fdecc8; --warn-fg: #b26a00;
     --bad: #d13438; --btn: #ffffff; --tip-bg: #25272c; --tip-fg: #f4f5f7; --toast-link: #7db8ff; --toast-hover: rgba(255, 255, 255, .1);
   }
 }

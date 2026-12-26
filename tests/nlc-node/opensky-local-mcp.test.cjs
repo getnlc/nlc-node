@@ -10,7 +10,6 @@ const { PassThrough } = require('node:stream');
 const { spawn } = require('node:child_process');
 
 const { createNodeApp, checkOpenskyEntitlement } = require('../../lib/nlc-node/app.cjs');
-const { ensurePrivateToken } = require('../../lib/nlc-node/local-state.cjs');
 const { writeLocalEndpoint } = require('../../lib/nlc-node/local-endpoint.cjs');
 const { serverKey } = require('../../lib/nlc-node/server-pairings.cjs');
 const { skydiveDescriptor } = require('../../lib/nlc-node/modules/skydive.cjs');
@@ -139,7 +138,7 @@ test('skydive_capture clamps quality (30..95) and skydive_controls clamps maxCon
   await inst.stop();
 });
 
-test('checkOpenskyEntitlement enforces Felix 19 Dec ruling (paired server token, active entitlement, fail-closed otherwise)', () => {
+test('checkOpenskyEntitlement enforces owner 19 Dec ruling (paired server token, active entitlement, fail-closed otherwise)', () => {
   const root = tmpDir('sky-ent-');
 
   // Unpaired + no entitlement -> false
@@ -235,7 +234,7 @@ test('/v1/skydive/local-call enforces entitlement, local pause, strips approved/
   await app.start();
   try {
     const ep = app.localEndpoint();
-    const token = ensurePrivateToken(stateRoot);
+    const token = fs.readFileSync(path.join(stateRoot, 'token'), 'utf8').trim();
     const localUrl = `http://${ep.host}:${ep.port}/v1/skydive/local-call`;
 
     // 1. Unauthenticated -> 401
@@ -424,7 +423,7 @@ test('opensky-mcp.cjs handles JSON-RPC lifecycle, tools/list, image content form
 
     const list = await harness.request(3, 'tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['skydive_status', 'skydive_capture', 'skydive_controls', 'skydive_draw', 'skydive_act', 'skydive_stop']);
+    assert.deepEqual(names, ['skydive_voice', 'skydive_status', 'skydive_capture', 'skydive_controls', 'skydive_draw', 'skydive_act', 'skydive_stop']);
     for (const tool of list.result.tools) {
       assert.equal('machine' in (tool.inputSchema.properties || {}), false, `${tool.name} must not require machine arg`);
     }
@@ -586,5 +585,5 @@ test('runtime.cjs CLI wires --opensky-mcp, --register-opensky-mcp, --unregister-
   const r1 = JSON.parse(lines[0]);
   const r2 = JSON.parse(lines[1]);
   assert.equal(r1.result.serverInfo.name, 'nlc-opensky');
-  assert.equal(r2.result.tools.length, 6);
+  assert.equal(r2.result.tools.length, 7);
 });

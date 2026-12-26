@@ -173,7 +173,7 @@ async function startMockCentral(t) {
 }
 
 // ============================================================================
-// 1. NO BLIND SILENCE TIMERS (Felix Dec 2-3 ruling / REPA-2026-12-02-18)
+// 1. NO BLIND SILENCE TIMERS (the owner's ruling, Dec 2-3 / REPA-2026-12-02-18)
 // ============================================================================
 
 test('1a. Idle Claude session silent for 45 min -> 0 kills, 0 events, 0 getProcesses calls', async (t) => {

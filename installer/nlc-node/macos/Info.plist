@@ -27,6 +27,8 @@
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>OpenSky listens for its name so you can talk to it. The sound stays on this Mac.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

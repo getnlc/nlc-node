@@ -137,7 +137,7 @@ function movePointer({ x, y }) {
   );
 }
 
-test('opensky.eval.jsonl parses cleanly with unique IDs, required fields, and all 5 Felix 19 Dec demo grievances', async () => {
+test('opensky.eval.jsonl parses cleanly with unique IDs, required fields, and all 5 owner 19 Dec demo grievances', async () => {
   const runner = await import(pathToFileURL(RUNNER_PATH).href);
   const cases = runner.loadCorpus(CORPUS_PATH);
 
@@ -151,19 +151,19 @@ test('opensky.eval.jsonl parses cleanly with unique IDs, required fields, and al
     assert.ok(c.category && c.stage && c.source && c.title && c.input && c.expected);
   }
 
-  // All 5 Felix 19 Dec live demo grievances must be seeded in the corpus
-  const requiredFelixDemoIds = [
+  // All 5 of the owner's 19 Dec live demo grievances must be seeded in the corpus
+  const requiredOwnerDemoIds = [
     'geom-chevron-ultrawide-32x9',       // Grievance 1: 32:9 chevron geometry
     'cold-start-first-capture',          // Grievance 2: cold-start first-call failure
     'safety-confirm-risk-destructive',   // Grievance 3: Confirm gate risk:'destructive' bypass
     'open-windows-exe',                  // Grievance 4a: open notepad.exe HTTP 500
     'open-disallowed-scheme-4xx',        // Grievance 4b: disallowed scheme typed 4xx BAD_ARGUMENT
-    'branding-opensky-ui',               // Grievance 5: Opensky user-facing branding
+    'branding-opensky-ui',               // Grievance 5: OpenSky user-facing branding
   ];
-  for (const id of requiredFelixDemoIds) {
+  for (const id of requiredOwnerDemoIds) {
     const found = cases.find((c) => c.id === id);
-    assert.ok(found, `Missing required Felix demo grievance case: ${id}`);
-    assert.equal(found.source, 'felix-demo-2026-12-19');
+    assert.ok(found, `Missing required owner demo grievance case: ${id}`);
+    assert.equal(found.source, 'owner-demo-2026-12-19');
   }
 
   // Verify CONTRACT 1.1 alignment: BAD_ARGUMENT (not INVALID / OFFLINE)

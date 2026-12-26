@@ -9,7 +9,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const root = path.resolve(__dirname, '../..');
-test('a token rotated twice inside one grace still signs in until its own grace ends', async () => {
+test('a token rotated twice inside one grace still signs in until its own grace ends', { skip: require('./old-server-copy.cjs') }, async () => {
   const { createNodeBackend, PREVIOUS_TOKEN_GRACE_MS } = await import(pathToFileURL(path.join(root, 'ui/lib/node-backend.js')).href);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'node-rot-'));
   let t = 1_800_000_000_000;

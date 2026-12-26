@@ -4,7 +4,7 @@
  *
  * Pure Node.js, zero external npm dependencies.
  * Modeled on NLC Browser Control's certify-browser-parity.mjs, OSWorld 2.1,
- * WindowsAgentArena, ScreenSpot-Pro, and Felix's 3-metric grievance standard.
+ * WindowsAgentArena, ScreenSpot-Pro, and the owner's 3-metric grievance standard.
  *
  * Usage:
  *   node eval/opensky-v2/run.mjs [--suite all|t0,t1,...] [--mode offline|live]

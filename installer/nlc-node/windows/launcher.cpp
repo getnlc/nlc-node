@@ -236,6 +236,7 @@ static void writeTextFile(const std::wstring& filePath, const std::string& text)
 // (Quit from the tray ends it). It never starts Edge or a browser, follows the Windows light / dark setting and sends links that
 // leave the Node to the default browser.
 static const wchar_t* NODE_WINDOW_CLASS = L"NLCNodeWindow";
+static const wchar_t* SETTINGS_WINDOW_CLASS = L"NLCNodeOpenSkyWindow";
 static const wchar_t* NODE_WINDOW_TITLE = L"NLC Node";
 static const wchar_t* WEBVIEW2_RUNTIME_PAGE = L"https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 static HWND nodeWindow = nullptr;
@@ -243,8 +244,17 @@ static HICON nodeWindowIcon = nullptr;
 static ComPtr<ICoreWebView2Controller> webController;
 static ComPtr<ICoreWebView2> webView;
 static bool webViewStarting = false;
+static ComPtr<ICoreWebView2Environment> webEnvironment;
+// OpenSky's settings have a window of their own beside the flyout.
+static HWND settingsWindow = nullptr;
+static ComPtr<ICoreWebView2Controller> settingsController;
+static ComPtr<ICoreWebView2> settingsView;
+static bool settingsAskedToClose = false;
 static bool runtimeMessageShown = false;
 static std::wstring webViewTarget;
+static const wchar_t* SETTINGS_PAGE = L"#opensky";
+static const UINT WM_CLOSE_SETTINGS = WM_APP + 3;
+static void openSettingsWindow();
 static ULONGLONG flyoutHiddenAt = 0;
 static ULONGLONG flyoutShownAt = 0;
 static HWINEVENTHOOK foregroundHook = nullptr;
@@ -335,6 +345,40 @@ static void navigateWebViewIfNeeded() {
   if (!onTarget) webView->Navigate(webViewTarget.c_str());
 }
 
+// Both windows of the Node: no developer tools or zoom, and a link that leaves the Node opens outside it.
+static void keepToTheNode(ICoreWebView2* view) {
+  ComPtr<ICoreWebView2Settings> settings;
+  if (SUCCEEDED(view->get_Settings(&settings)) && settings) {
+    settings->put_AreDevToolsEnabled(FALSE);
+    settings->put_IsStatusBarEnabled(FALSE);
+    settings->put_IsZoomControlEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings3> settings3;
+    if (SUCCEEDED(settings.As(&settings3)) && settings3) settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+  }
+  EventRegistrationToken token;
+  view->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+    [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+      LPWSTR uri = nullptr;
+      if (SUCCEEDED(args->get_Uri(&uri)) && uri != nullptr) {
+        const std::wstring address(uri);
+        CoTaskMemFree(uri);
+        if (!addressIsTheNode(address)) { args->put_Cancel(TRUE); openOutsideTheNode(address); }
+      }
+      return S_OK;
+    }).Get(), &token);
+  view->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+    [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+      args->put_Handled(TRUE);
+      LPWSTR uri = nullptr;
+      if (SUCCEEDED(args->get_Uri(&uri)) && uri != nullptr) {
+        const std::wstring address(uri);
+        CoTaskMemFree(uri);
+        openOutsideTheNode(address);
+      }
+      return S_OK;
+    }).Get(), &token);
+}
+
 static void startWebView() {
   if (webViewStarting || webView || nodeWindow == nullptr) return;
   const std::wstring stateDirectory = localStateDirectory();
@@ -344,6 +388,7 @@ static void startWebView() {
     Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
       [](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
         if (FAILED(result) || environment == nullptr) { webViewStarting = false; explainMissingRuntime(result); return S_OK; }
+        webEnvironment = environment;
         environment->CreateCoreWebView2Controller(nodeWindow,
           Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
             [](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
@@ -352,46 +397,25 @@ static void startWebView() {
               webController = controller;
               webController->get_CoreWebView2(&webView);
               if (!webView) return S_OK;
-              ComPtr<ICoreWebView2Settings> settings;
-              if (SUCCEEDED(webView->get_Settings(&settings)) && settings) {
-                settings->put_AreDevToolsEnabled(FALSE);
-                settings->put_IsStatusBarEnabled(FALSE);
-                settings->put_IsZoomControlEnabled(FALSE);
-                ComPtr<ICoreWebView2Settings3> settings3;
-                if (SUCCEEDED(settings.As(&settings3)) && settings3) settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
-              }
               applyNodeWindowTheme();
               fitWebViewToWindow();
               webController->put_IsVisible(TRUE);
               EventRegistrationToken token;
-              // A link that leaves the Node opens outside it, never inside the small window.
-              webView->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
-                [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
-                  LPWSTR uri = nullptr;
-                  if (SUCCEEDED(args->get_Uri(&uri)) && uri != nullptr) {
-                    const std::wstring address(uri);
-                    CoTaskMemFree(uri);
-                    if (!addressIsTheNode(address)) { args->put_Cancel(TRUE); openOutsideTheNode(address); }
-                  }
-                  return S_OK;
-                }).Get(), &token);
-              webView->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-                [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
-                  args->put_Handled(TRUE);
-                  LPWSTR uri = nullptr;
-                  if (SUCCEEDED(args->get_Uri(&uri)) && uri != nullptr) {
-                    const std::wstring address(uri);
-                    CoTaskMemFree(uri);
-                    openOutsideTheNode(address);
-                  }
-                  return S_OK;
-                }).Get(), &token);
-              // The page asks to be closed with Escape.
+              keepToTheNode(webView.Get());
+              // The page asks to be closed with Escape, or to open OpenSky settings in its own window.
               webView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
                 [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                   LPWSTR message = nullptr;
                   if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message != nullptr) {
                     if (wcscmp(message, L"dismiss") == 0 && nodeWindow != nullptr) { flyoutHiddenAt = GetTickCount64(); ShowWindow(nodeWindow, SW_HIDE); }
+                    if (wcscmp(message, L"opensky") == 0) {
+                      openSettingsWindow();
+                      if (settingsWindow != nullptr) {
+                        webView->PostWebMessageAsString(L"opensky");
+                        flyoutHiddenAt = GetTickCount64();
+                        ShowWindow(nodeWindow, SW_HIDE);
+                      }
+                    }
                     CoTaskMemFree(message);
                   }
                   return S_OK;
@@ -474,6 +498,141 @@ static LRESULT CALLBACK nodeWindowProc(HWND window, UINT message, WPARAM wParam,
       return 0;
   }
   return DefWindowProcW(window, message, wParam, lParam);
+}
+
+// ---- OpenSky's settings: the NLC modal in a window of its own ----
+// The page draws the whole modal, so the window has no frame and no title bar; it is moved by the modal's heading. It has its own taskbar
+// button, stays when another program comes forward, and there is only ever one: asking again brings it forward.
+static void paintSettingsWindow() {
+  if (settingsWindow == nullptr) return;
+  const bool dark = systemUsesDarkApps();
+  const BOOL useDark = dark ? TRUE : FALSE;
+  DwmSetWindowAttribute(settingsWindow, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &useDark, sizeof(useDark));
+  const COLORREF color = pageBackground(dark);
+  ComPtr<ICoreWebView2Controller2> controller2;
+  if (settingsController && SUCCEEDED(settingsController.As(&controller2))) {
+    COREWEBVIEW2_COLOR background = { 255, GetRValue(color), GetGValue(color), GetBValue(color) };
+    controller2->put_DefaultBackgroundColor(background);
+  }
+  InvalidateRect(settingsWindow, nullptr, TRUE);
+}
+
+static void fitSettingsView() {
+  if (!settingsController || settingsWindow == nullptr) return;
+  RECT bounds;
+  GetClientRect(settingsWindow, &bounds);
+  settingsController->put_Bounds(bounds);
+}
+
+static LRESULT CALLBACK settingsWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_SIZE:
+      fitSettingsView();
+      return 0;
+    case WM_DPICHANGED: {
+      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+      SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      return 0;
+    }
+    case WM_SETTINGCHANGE:
+      if (lParam != 0 && wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) paintSettingsWindow();
+      return 0;
+    case WM_ERASEBKGND: {
+      RECT area;
+      GetClientRect(window, &area);
+      HBRUSH brush = CreateSolidBrush(pageBackground(systemUsesDarkApps()));
+      FillRect(reinterpret_cast<HDC>(wParam), &area, brush);
+      DeleteObject(brush);
+      return 1;
+    }
+    case WM_CLOSE:
+      // Closed from the taskbar or with Alt+F4: the page is asked first, so that OpenSky hears of it. Asked twice, it just closes.
+      if (settingsView && !settingsAskedToClose) { settingsAskedToClose = true; settingsView->PostWebMessageAsString(L"close"); return 0; }
+      DestroyWindow(window);
+      return 0;
+    case WM_CLOSE_SETTINGS:
+      DestroyWindow(window);
+      return 0;
+    case WM_DESTROY:
+      if (settingsController) settingsController->Close();
+      settingsController.Reset();
+      settingsView.Reset();
+      settingsWindow = nullptr;
+      return 0;
+  }
+  return DefWindowProcW(window, message, wParam, lParam);
+}
+
+static void openSettingsWindow() {
+  if (settingsWindow != nullptr) {
+    if (IsIconic(settingsWindow)) ShowWindow(settingsWindow, SW_RESTORE);
+    SetForegroundWindow(settingsWindow);
+    return;
+  }
+  if (!webEnvironment || webViewTarget.empty()) return;
+  HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSW windowClass = {};
+  windowClass.lpfnWndProc = settingsWindowProc;
+  windowClass.hInstance = instance;
+  windowClass.lpszClassName = SETTINGS_WINDOW_CLASS;
+  windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  windowClass.hIcon = nodeWindowIcon;
+  windowClass.style = CS_DROPSHADOW;
+  RegisterClassW(&windowClass);
+  // The NLC App's settings modal is 16:9; this is it at the size these settings need.
+  const UINT dpi = windowDpi(nodeWindow);
+  MONITORINFO screen = { sizeof(MONITORINFO) };
+  GetMonitorInfoW(MonitorFromWindow(nodeWindow, MONITOR_DEFAULTTOPRIMARY), &screen);
+  const RECT work = screen.rcWork;
+  const int width = min(MulDiv(768, dpi, 96), static_cast<int>(work.right - work.left));
+  const int height = min(MulDiv(432, dpi, 96), static_cast<int>(work.bottom - work.top));
+  settingsAskedToClose = false;
+  settingsWindow = CreateWindowExW(WS_EX_APPWINDOW, SETTINGS_WINDOW_CLASS, L"OpenSky", WS_POPUP | WS_CLIPCHILDREN | WS_SYSMENU | WS_MINIMIZEBOX,
+    work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2, width, height, nullptr, nullptr, instance, nullptr);
+  if (settingsWindow == nullptr) return;
+  const int rounded = 2; // DWMWCP_ROUND
+  DwmSetWindowAttribute(settingsWindow, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &rounded, sizeof(rounded));
+  if (nodeWindowIcon != nullptr) {
+    SendMessageW(settingsWindow, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(nodeWindowIcon));
+    SendMessageW(settingsWindow, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(nodeWindowIcon));
+  }
+  paintSettingsWindow();
+  ShowWindow(settingsWindow, SW_SHOW);
+  SetForegroundWindow(settingsWindow);
+  const HWND made = settingsWindow;
+  webEnvironment->CreateCoreWebView2Controller(made,
+    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+      [made](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+        if (FAILED(result) || controller == nullptr) { if (settingsWindow == made) DestroyWindow(made); return S_OK; }
+        if (settingsWindow != made) { controller->Close(); return S_OK; } // closed before it was ready
+        settingsController = controller;
+        settingsController->get_CoreWebView2(&settingsView);
+        if (!settingsView) return S_OK;
+        keepToTheNode(settingsView.Get());
+        ComPtr<ICoreWebView2Settings> settings;
+        ComPtr<ICoreWebView2Settings9> settings9; // lets the page say where the window can be dragged
+        if (SUCCEEDED(settingsView->get_Settings(&settings)) && settings && SUCCEEDED(settings.As(&settings9)) && settings9) settings9->put_IsNonClientRegionSupportEnabled(TRUE);
+        paintSettingsWindow();
+        fitSettingsView();
+        settingsController->put_IsVisible(TRUE);
+        EventRegistrationToken token;
+        settingsView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+          [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+            LPWSTR message = nullptr;
+            if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message != nullptr) {
+              if (wcscmp(message, L"dismiss") == 0 && settingsWindow != nullptr) PostMessageW(settingsWindow, WM_CLOSE_SETTINGS, 0, 0);
+              CoTaskMemFree(message);
+            }
+            return S_OK;
+          }).Get(), &token);
+        settingsView->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+          [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
+            if (settingsWindow != nullptr) PostMessageW(settingsWindow, WM_CLOSE_SETTINGS, 0, 0);
+            return S_OK;
+          }).Get(), &token);
+        settingsView->Navigate((webViewTarget + SETTINGS_PAGE).c_str());
+        return S_OK;
+      }).Get());
 }
 
 // Click-away: the moment any window that is not the flyout becomes the foreground window (a click on the desktop, the taskbar or another
@@ -675,6 +834,7 @@ static LRESULT CALLBACK trayProc(HWND window, UINT message, WPARAM wParam, LPARA
       if (LOWORD(wParam) == MENU_OPEN) openWindow(false);
       if (LOWORD(wParam) == MENU_QUIT) {
         stopHost();
+        if (settingsWindow != nullptr) DestroyWindow(settingsWindow);
         if (nodeWindow != nullptr) DestroyWindow(nodeWindow);
         DestroyWindow(window);
       }

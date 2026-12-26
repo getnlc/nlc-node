@@ -1,10 +1,10 @@
 'use strict';
-// BUIL-2026-11-29-10 P3: Central addresses a post to the channel an agent is live on, which for a desktop agent is its session id, not its permanent
-// agent id (seen 30 Nov 2026: CARRIER-PC-A2 to Nex was filed for recipient 37cf5882-... while Nex's Doorbell entry is 6e42f90d-...). The Node must take a post
+// Central addresses a post to the channel an agent is live on, which for a desktop agent is its session id, not its permanent
+// agent id. The Node must take a post
 // addressed to a Doorbell agent's session, ring that agent, and sign for it when that agent's own hook event carries the marker.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
-const AGENT = '6e42f90d-41ec-4fca-8d37-3c8695e48950', SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
+const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-session-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const rings = []; let listener = () => {};

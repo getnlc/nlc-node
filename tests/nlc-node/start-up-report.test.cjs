@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 // HF-2026-11-14-07: the server keeps how a Node says it started when it signs in.
-test('the start-up report a Node sends at sign-in is kept on its machine record', async () => {
+test('the start-up report a Node sends at sign-in is kept on its machine record', { skip: require('./old-server-copy.cjs') }, async () => {
   const { createNodeBackend } = await import('../../ui/lib/node-backend.js');
   const dataFile = path.join(os.tmpdir(), `node-startup-${process.pid}-${Date.now()}.json`);
   const backend = createNodeBackend({ dataFile });

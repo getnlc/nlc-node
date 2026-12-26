@@ -62,22 +62,32 @@ test('the shipped source table covers the three targets and never lists a GPL bu
   }
 });
 
-// ---- Q1b: our own LGPL artifacts (macOS built by .github/workflows/nlc-node-ffmpeg.yml), pinned BtbN LGPL zip (Windows) ----
-const { buildSources, BLOCKED_HOSTS } = require('../../scripts/nlc-node/fetch-ffmpeg.cjs');
+// ---- Q1b: our own LGPL artifacts (macOS built by .github/workflows/nlc-node-ffmpeg.yml), the newest BtbN LGPL zip of the pinned series (Windows) ----
+const { buildSources, resolveSource, BLOCKED_HOSTS } = require('../../scripts/nlc-node/fetch-ffmpeg.cjs');
 const BASE = 'https://example.invalid/nlc-ffmpeg/ffmpeg-8.1.3-1';
 
-test('Windows entry is the pinned BtbN LGPL zip with the SHA-256 read from the release checksums file', () => {
-  const s = buildSources({});
-  assert.strictEqual(s['win32-x64'].sha256, 'd4c2a42673917b4a97104a3e9f082729a9730796b98664e37c0b7eba6c6c613d');
-  assert.match(s['win32-x64'].url, /autobuild-2026-10-31-12-59\/ffmpeg-n8\.1\.3-27-g8dca1586f4-win64-lgpl-8\.1\.zip$/);
+const WIN_ZIP = 'ffmpeg-n8.1-latest-win64-lgpl-8.1.zip';
+test('Windows takes the newest LGPL build of the pinned series, with the SHA-256 GitHub records for exactly that file', async () => {
+  const sources = buildSources({});
+  const answer = (assets) => async () => ({ ok: true, json: async () => ({ assets }) });
+  const url = `https://example.invalid/${WIN_ZIP}`;
+  const found = await resolveSource('win32-x64', sources, answer([
+    { name: 'ffmpeg-n8.1-latest-win64-gpl-8.1.zip', digest: `sha256:${'b'.repeat(64)}`, browser_download_url: 'https://example.invalid/other.zip' },
+    { name: WIN_ZIP, digest: `sha256:${'A'.repeat(64)}`, browser_download_url: url },
+  ]));
+  assert.deepStrictEqual([found.url, found.sha256], [url, 'a'.repeat(64)]);
+  await assert.rejects(resolveSource('win32-x64', sources, answer([{ name: WIN_ZIP, browser_download_url: url }])), /no SHA-256/);
+  await assert.rejects(resolveSource('win32-x64', sources, answer([])), /A person must check/);
 });
 
-test('NLC_FFMPEG_RELEASE_BASE points every target at our own storage and keeps the pinned hash', () => {
+test('NLC_FFMPEG_RELEASE_BASE points every target at our own storage, and nothing loads from there without a pinned hash', async () => {
   const s = buildSources({ NLC_FFMPEG_RELEASE_BASE: BASE });
   assert.strictEqual(s['darwin-arm64'].url, BASE + '/ffmpeg-8.1.3-darwin-arm64-lgpl.tar.gz');
   assert.strictEqual(s['darwin-x64'].url, BASE + '/ffmpeg-8.1.3-darwin-x64-lgpl.tar.gz');
-  assert.strictEqual(s['win32-x64'].url, BASE + '/ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-8.1.zip');
-  assert.strictEqual(s['win32-x64'].sha256, 'd4c2a42673917b4a97104a3e9f082729a9730796b98664e37c0b7eba6c6c613d');
+  assert.strictEqual(s['win32-x64'].url, `${BASE}/${WIN_ZIP}`);
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'q1b-win-'));
+  await assert.rejects(fetchFfmpeg({ target: 'win32-x64', destDir: dest, sources: s, fetch: () => assert.fail('nothing is asked') }), /pin/i);
+  assert.strictEqual(buildSources({ NLC_FFMPEG_RELEASE_BASE: BASE, NLC_FFMPEG_WIN32_X64_SHA256: 'c'.repeat(64) })['win32-x64'].sha256, 'c'.repeat(64));
   for (const t of ['darwin-arm64', 'darwin-x64']) assert.match(s[t].licence, /^LGPL/);
 });
 

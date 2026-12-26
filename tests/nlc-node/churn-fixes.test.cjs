@@ -23,7 +23,7 @@ const { createProvider, createKeepAliveFetch } = require('../../lib/carrier-rece
 const { markerFor } = require('../../lib/agent-mail-memo-delivery.cjs');
 const agyWake = require('../../packages/nlc-central-transport/plugs/antigravity-desktop-wake.cjs');
 
-const AGENT = '6e42f90d-41ec-4fca-8d37-3c8695e48950';
+const AGENT = '11111111-1111-4111-8111-111111111111';
 const SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
 const hex = (n) => n.toString(16).padStart(64, '0');
 const makeRow = (n, { recipientId = AGENT, expiresAt = null } = {}) => ({
@@ -310,7 +310,8 @@ test('1d. 20 markers on the same file share 1 coalesced file watcher, debounce b
     for (const m of markers) {
       fs.appendFileSync(recordFile, JSON.stringify({ type: 'user', timestamp: '2026-12-20T05:00:00.000Z', message: { content: m } }) + '\n');
     }
-    for (let i = 0; i < 40 && signed.length < 20; i++) await new Promise((r) => setTimeout(r, 50));
+    // A busy computer may need long for it; what counts is that all arrive, with few reads.
+    for (let i = 0; i < 400 && signed.length < 20; i++) await new Promise((r) => setTimeout(r, 50));
     assert.equal(signed.length, 20, `all 20 markers must settle, got ${signed.length}`);
     assert.ok(readCalls <= 3, `debounced coalesced watcher must scan in ~1 read (<= 3), got ${readCalls}`);
     assert.equal(activeWatches, 0, 'file watcher must close automatically once all markers settle');

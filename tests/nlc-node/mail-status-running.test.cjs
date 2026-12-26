@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-11-30-36 (30 Nov 2026): on Felix's PC mail-status.json said "starting" for hours while the receiver polled and delivered, because the Node wrote
+// REPA-2026-11-30-36 (30 Nov 2026): on the owner's PC mail-status.json said "starting" for hours while the receiver polled and delivered, because the Node wrote
 // "running" only when the receiver's start() resolved, and start() is the receiver's whole run loop: it never resolves while the receiver works.
 // The status is "running" as soon as the receiver's stream is open, whether or not start() ever returns.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');

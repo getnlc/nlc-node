@@ -107,7 +107,8 @@ test('first run: the pairing box shows only while unpaired, with the plain instr
   try {
     const before = await t.view();
     assert.equal(count(before, /<form/g), 1);
-    assert.match(visible(before), /Your NLC has been asked to connect this computer\. Press Allow on the Installations page in NLC Central, next to this computer\./);
+    assert.match(visible(before), /This computer isn\u2019t connected to NLC yet\./);
+    assert.doesNotMatch(visible(before), /has been asked|Press Allow/, 'nothing was asked, so nothing says it was');
     assert.doesNotMatch(visible(before), /your assistant gave you/);
     assert.equal(count(before, /<details/g), 1, 'the code box is a small secondary option');
     assert.match(visible(before), /Were you given a code or link\?/);
@@ -234,7 +235,7 @@ function declarations(css) {
   return out;
 }
 
-test('U01: every colour in the window is a token from tokens.css, the colours of the approved mockup (Felix, 30 Nov 2026); no raw colour in window.css', () => {
+test('U01: every colour in the window is a token from tokens.css, the colours of the approved mockup (the owner, 30 Nov 2026); no raw colour in window.css', () => {
   const tokenNames = new Set(declarations(tokensCss).filter(([n]) => n.startsWith('--')).map(([n]) => n));
   assert.ok(tokenNames.size >= 15);
   const decls = declarations(windowCss);
@@ -377,7 +378,7 @@ for (const state of ['unpaired', 'asking', 'disconnected', 'denied', 'expired'])
       const text = visible(await t.view());
       assert.doesNotMatch(text, /(code|link) (that )?your assistant gave you/i);
       assert.doesNotMatch(text, /Enter the code/);
-      if (['unpaired', 'asking', 'disconnected'].includes(state)) assert.match(text, /Allow on the Installations page in NLC Central/);
+      if (['asking', 'disconnected'].includes(state)) assert.match(text, /Allow on the Installations page in NLC Central/);
     } finally { await t.server.close(); }
   });
 }
