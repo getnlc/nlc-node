@@ -336,6 +336,63 @@ test('self-update.checkNow handles multi-platform maps (payloads, sha256s, build
   assert.deepEqual(r3, { status: 'started', sha256: SHA_A });
 });
 
+test('self-update.checkNow aligns 1:1 with server node_update_available sha256 & checksums maps including payload-macos-* keys', async (t) => {
+  const SHA_WIN = '1'.repeat(64);
+  const SHA_MAC_ARM = '2'.repeat(64);
+  const SHA_MAC_X64 = '3'.repeat(64);
+  const SHA_LIN_X64 = '4'.repeat(64);
+  const SHA_LIN_ARM = '5'.repeat(64);
+  const serverEvent = {
+    type: 'node_update_available',
+    version: '0.2.7',
+    tag: 'node-unified-0123456789',
+    sha256: {
+      'payload-win-x64.zip': SHA_WIN,
+      'payload-macos-arm64.tar.gz': SHA_MAC_ARM,
+      'payload-macos-x64.tar.gz': SHA_MAC_X64,
+      'payload-linux-x64.tar.gz': SHA_LIN_X64,
+      'payload-linux-arm64.tar.gz': SHA_LIN_ARM,
+    },
+    checksums: {
+      'payload-win-x64.zip': SHA_WIN,
+      'payload-macos-arm64.tar.gz': SHA_MAC_ARM,
+      'payload-macos-x64.tar.gz': SHA_MAC_X64,
+      'payload-linux-x64.tar.gz': SHA_LIN_X64,
+      'payload-linux-arm64.tar.gz': SHA_LIN_ARM,
+    },
+    at: '2026-12-26T15:00:00.000Z',
+  };
+
+  // Already on exact SHA -> skips cleanly with 0 HTTP fetches (no fallback .sha256 fetch!).
+  const macArmCurrent = createUpdaterHarness(t, { platform: 'darwin', arch: 'arm64' });
+  fs.writeFileSync(path.join(macArmCurrent.stateRoot, BUILD_FILE), `${SHA_MAC_ARM}\n`, 'utf8');
+  assert.deepEqual(await macArmCurrent.updater.checkNow(serverEvent), { status: 'current' });
+  assert.equal(macArmCurrent.fetches.length, 0, 'must not do fallback .sha256 fetch when already current');
+  assert.equal(macArmCurrent.launches.length, 0);
+
+  // Different SHA on macOS arm64 -> starts update directly with exact platform SHA and zero fallback .sha256 fetch.
+  const macArmUpdate = createUpdaterHarness(t, { platform: 'darwin', arch: 'arm64' });
+  assert.deepEqual(await macArmUpdate.updater.checkNow(serverEvent), { status: 'started', sha256: SHA_MAC_ARM });
+  assert.deepEqual(macArmUpdate.fetches, ['https://updates.example/downloads/nlc-node/install.sh']);
+  assert.equal(macArmUpdate.launches.length, 1);
+  assert.equal(macArmUpdate.launches[0].sha256, SHA_MAC_ARM);
+
+  // Checksums-only event on macOS x64 (without sha256 object) also extracts payload-macos-x64.tar.gz directly.
+  const macX64Checksums = createUpdaterHarness(t, { platform: 'darwin', arch: 'x64' });
+  assert.deepEqual(
+    await macX64Checksums.updater.checkNow({ type: 'node_update_available', checksums: serverEvent.checksums }),
+    { status: 'started', sha256: SHA_MAC_X64 },
+  );
+  assert.deepEqual(macX64Checksums.fetches, ['https://updates.example/downloads/nlc-node/install.sh']);
+  assert.equal(macX64Checksums.launches[0].sha256, SHA_MAC_X64);
+
+  // Windows x64 and Linux x64/arm64 also match directly from serverEvent.sha256 map with zero fallback fetch.
+  const winUpdate = createUpdaterHarness(t, { platform: 'win32', arch: 'x64' });
+  assert.deepEqual(await winUpdate.updater.checkNow(serverEvent), { status: 'started', sha256: SHA_WIN });
+  assert.deepEqual(winUpdate.fetches, ['https://updates.example/downloads/nlc-node/install.ps1']);
+  assert.equal(winUpdate.launches[0].sha256, SHA_WIN);
+});
+
 test('self-update.checkNow ping without sha256 fetches .sha256, checks installedBuild, and enforces 5m/1h cooldowns', async (t) => {
   const h = createUpdaterHarness(t, { platform: 'linux', arch: 'x64' });
 
