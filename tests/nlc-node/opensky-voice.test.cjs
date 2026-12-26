@@ -731,6 +731,31 @@ test('skydive_status propagates /v1/health lastError and voice while degrading c
   assert.equal(nestedErr.lastError, 'Microphone stream stalled');
   assert.deepEqual(nestedErr.voice, { state: 'degraded', microphone: 'silent', lastError: 'Microphone stream stalled' });
 
+  // Wake telemetry fields (lastTranscript, lastWakeMatch) forward from nested voice or top-level /v1/health
+  healthReply.json = {
+    ok: true,
+    lastError: '',
+    voice: { state: 'listening', microphone: 'ready', lastTranscript: 'hey open sky', lastWakeMatch: true },
+  };
+  const nestedWake = await one.inst.tools.skydive_status();
+  assert.equal(nestedWake.lastTranscript, 'hey open sky');
+  assert.equal(nestedWake.lastWakeMatch, true);
+  assert.equal(nestedWake.voice.lastTranscript, 'hey open sky');
+  assert.equal(nestedWake.voice.lastWakeMatch, true);
+
+  healthReply.json = {
+    ok: true,
+    lastError: '',
+    lastTranscript: 'check the weather',
+    lastWakeMatch: false,
+    voice: { state: 'listening', microphone: 'ready' },
+  };
+  const topWake = await one.inst.tools.skydive_status();
+  assert.equal(topWake.lastTranscript, 'check the weather');
+  assert.equal(topWake.lastWakeMatch, false);
+  assert.equal(topWake.voice.lastTranscript, 'check the weather');
+  assert.equal(topWake.voice.lastWakeMatch, false);
+
   // Health HTTP 500 degrades cleanly without throwing
   healthReply.status = 500;
   healthReply.json = { ok: false };
