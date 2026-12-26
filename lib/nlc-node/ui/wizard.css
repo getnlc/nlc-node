@@ -64,3 +64,13 @@
 .w-root .se-left-col { width: auto; }
 .w-root .se-tab { white-space: nowrap; }
 .w-summary + .btn, .w-summary + .os-note + .btn { margin-top: var(--space-2); }
+
+/* Train wake word step: symmetric up-and-down live speaking waveform + 3 sample pills. */
+.w-train-prompt { margin-top: 0; margin-bottom: var(--space-3); }
+.w-wave { height: 78px; margin-bottom: var(--space-3); gap: 6px; }
+.w-wave .os-wave-bar { flex-basis: 7px; }
+.w-train-meta { display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3); }
+.w-train-status { font-size: 12.5px; color: var(--fg); line-height: 1.35; }
+.w-train-status.is-error { color: var(--bad); }
+.w-train-status.is-done { color: var(--ok); font-weight: 600; }
+.w-train-actions { display: flex; align-items: center; gap: var(--space-2); }

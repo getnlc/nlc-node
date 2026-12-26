@@ -54,7 +54,7 @@ async function open(options) {
 
 test('only pressing Next keeps the name Hey OpenSky and starts the walkthrough as the wizard', async () => {
   const one = await open();
-  for (let n = 0; n < 5; n++) await one.press('next');
+  for (let n = 0; n < 6; n++) await one.press('next');
   assert.match(one.html(), /data-w="start"/);
   assert.deepEqual(one.sent.filter(([route]) => route === 'voice'), [], 'what is already so is not changed');
   await one.press('start');
@@ -100,6 +100,8 @@ test('NLC subscription needs no extra browser sign-in or model selection through
   assert.match(one.html(), /Uses your NLC subscription directly/);
   await one.press('next');
   assert.match(one.html(), /Voice &amp; Placement/);
+  await one.press('next');
+  assert.match(one.html(), /Train wake word/);
   await one.press('next');
   await one.press('next');
   assert.match(one.html(), /My NLC subscription/);
@@ -159,7 +161,7 @@ test('choosing goes on working while the sample voice is still playing', async (
   await settle();
   screen.press('next');
   await settle();
-  assert.match(screen.root.innerHTML, /Should it ask before it sends/);
+  assert.match(screen.root.innerHTML, /Train wake word/);
   one.destroy();
 });
 
@@ -207,6 +209,8 @@ test('Voice & Placement renders Microphone dropdown with sound settings button, 
   assert.deepEqual(one.sent.at(-1), ['microphone', { page: 'sound' }]);
 
   await one.press('next');
+  assert.match(one.html(), /<h4>Train wake word<\/h4>/);
+  await one.press('next');
   assert.match(one.html(), /Should it ask before it sends/);
   await one.press('next');
   assert.match(one.html(), /<h4>Ready<\/h4>/);
@@ -241,4 +245,85 @@ test('Voice & Placement gives #w-microphone full width on its own row with Open 
   const css = fs.readFileSync(path.join(__dirname, '../../lib/nlc-node/ui/wizard.css'), 'utf8');
   assert.match(css, /\.w-split\s+\.w-mic-row\s+select\s*\{[^}]*flex:\s*0\s+0\s+100%;[^}]*width:\s*100%;/);
   assert.match(css, /\.w-split\s+\.w-mic-row\s+\.w-mic-btn\s*\{/);
+});
+
+test('Train wake word passes reset:true on sample 1 and resets stale 3/3 Trained state after Back -> Call sign change', async () => {
+  let sampleCount = 0;
+  let enrolled = false;
+  const screen = page();
+  const sky = {
+    enabled: true,
+    autoAllow: false,
+    voice: {
+      wizard: { done: false, step: 'train' },
+      speech: { have: true },
+      signin: null,
+      usable: [],
+      needsKey: false,
+      setUp: false,
+      voices: [],
+      microphones: [],
+      models: [],
+      model: '',
+      wakeProfile: { enrolled: false, sampleCount: 0, requiredSamples: 3, callSign: 'Hey OpenSky', trainedAt: '', matchesCallSign: false, recording: false, micTesting: false },
+      ais: [{ id: 'none', label: 'None' }],
+      settings: { callSign: 'Hey OpenSky', voice: 'default', microphone: 'default', ai: { kind: 'none' }, look: { theme: 'system', size: 132, place: 'br' } },
+    },
+  };
+  const recordBodies = [];
+  const ctx = {
+    close: () => {},
+    act: async (method, url, body) => {
+      if (method === 'GET') {
+        sky.voice.wakeProfile.enrolled = enrolled;
+        sky.voice.wakeProfile.sampleCount = sampleCount;
+        sky.voice.wakeProfile.callSign = sky.voice.settings.callSign;
+        return { status: 'connected', skydive: JSON.parse(JSON.stringify(sky)) };
+      }
+      if (url === '/v1/window/skydive/voice' && body.callSign) {
+        sky.voice.settings.callSign = body.callSign;
+        enrolled = false;
+        sampleCount = 0;
+        return { ok: true };
+      }
+      if (url === '/v1/window/skydive/wake/record') {
+        recordBodies.push(body);
+        if (body.reset === true) sampleCount = 0;
+        sampleCount += 1;
+        enrolled = sampleCount >= 3;
+        return { ok: true, callSign: sky.voice.settings.callSign, sampleIndex: sampleCount, sampleCount, requiredSamples: 3, completed: enrolled };
+      }
+      return { ok: true };
+    },
+  };
+
+  const one = wizard.create(screen.el, ctx);
+  await one.ready;
+
+  // Train all 3 samples for "Hey OpenSky"
+  screen.press('wake-start');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(recordBodies.length, 3);
+  assert.deepEqual(recordBodies.map((b) => b.reset), [true, false, false], 'only sample 1 passes reset: true');
+  assert.match(screen.root.innerHTML, /All 3 samples trained/);
+  assert.match(screen.root.innerHTML, /data-w="wake-start">Re-record<\/button>/);
+
+  // Navigate Back to Call sign and switch to "OpenSky"
+  screen.press('go', 'name');
+  await settle();
+  screen.press('name', 'OpenSky');
+  await settle();
+
+  // Navigate forward back to Train wake word -> stale 3/3 Trained state MUST be cleared!
+  screen.press('next');
+  await settle();
+  screen.press('next');
+  await settle();
+  screen.press('next');
+  await settle();
+  assert.match(screen.root.innerHTML, /<h4>Train wake word<\/h4>/);
+  assert.match(screen.root.innerHTML, /Say “OpenSky” 3 times/);
+  assert.match(screen.root.innerHTML, /data-w="wake-start">Start recording<\/button>/);
+  assert.doesNotMatch(screen.root.innerHTML, /All 3 samples trained/);
+  one.destroy();
 });
