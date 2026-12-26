@@ -182,7 +182,7 @@ ul { list-style: none; }
 .se-panel[data-panel="voice"] .os-row select { height: 34px; }
 .os-wave { display: flex; align-items: center; justify-content: center; gap: 5px; height: 64px; padding: 6px 12px; border-radius: 8px; background: var(--bar); border: 1px solid var(--line); }
 .os-wave.os-wave-compact { height: 40px; padding: 4px 10px; gap: 4px; }
-.os-wave-bar { flex: 0 0 6px; height: 10%; min-height: 4px; max-height: 92%; border-radius: 999px; background: color-mix(in srgb, var(--mute) 55%, transparent); transition: height 65ms linear, background-color 120ms ease; }
+.os-wave-bar { flex: 0 0 6px; height: 8%; min-height: 4px; max-height: 94%; border-radius: 999px; background: color-mix(in srgb, var(--mute) 55%, transparent); transition: height 65ms linear, background-color 120ms ease; }
 .os-wave.os-wave-compact .os-wave-bar { flex-basis: 5px; }
 .os-wave.speaking .os-wave-bar { background: var(--accent); }
 .os-mic-drawer, .os-wake-drawer { margin-top: var(--space-2); padding: var(--space-2) var(--space-3); border-radius: 8px; background: var(--bar); border: 1px solid var(--line); }

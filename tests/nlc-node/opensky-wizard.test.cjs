@@ -300,13 +300,19 @@ test('Train wake word passes reset:true on sample 1 and resets stale 3/3 Trained
   const one = wizard.create(screen.el, ctx);
   await one.ready;
 
-  // Train all 3 samples for "Hey OpenSky"
+  // Train all 3 samples for "Hey OpenSky" — initially only 1 Skip for now button (in .w-foot), zero inline wake-skip
+  assert.equal((screen.root.innerHTML.match(/Skip for now/g) || []).length, 1);
+  assert.doesNotMatch(screen.root.innerHTML, /data-w="wake-skip"/);
+  assert.match(screen.root.innerHTML, /<div class="w-foot">[\s\S]*data-w="next"[^>]*>Skip for now<\/button>/);
+
   screen.press('wake-start');
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(recordBodies.length, 3);
   assert.deepEqual(recordBodies.map((b) => b.reset), [true, false, false], 'only sample 1 passes reset: true');
   assert.match(screen.root.innerHTML, /All 3 samples trained/);
   assert.match(screen.root.innerHTML, /data-w="wake-start">Re-record<\/button>/);
+  assert.equal((screen.root.innerHTML.match(/Skip for now/g) || []).length, 0);
+  assert.match(screen.root.innerHTML, /<div class="w-foot">[\s\S]*data-w="next"[^>]*>Next<\/button>/);
 
   // Navigate Back to Call sign and switch to "OpenSky"
   screen.press('go', 'name');

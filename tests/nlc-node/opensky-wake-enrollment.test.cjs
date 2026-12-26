@@ -563,25 +563,52 @@ test('wizard Train wake word step runs 3-sample enrollment, retries on too_quiet
     assert.match(root.innerHTML, /<h4>Train wake word<\/h4>/);
     assert.match(root.innerHTML, /class="os-wave/);
     assert.match(root.innerHTML, /data-w="wake-start"/);
-    assert.match(root.innerHTML, /data-w="wake-skip"/);
+    assert.doesNotMatch(root.innerHTML, /data-w="wake-skip"/, 'inline duplicate Skip button must not be rendered');
+    assert.equal((root.innerHTML.match(/Skip for now/g) || []).length, 1, 'Train wake word must render exactly 1 Skip for now button (in footer)');
+    assert.match(root.innerHTML, /<div class="w-foot">[\s\S]*data-w="next"[^>]*>Skip for now<\/button>/);
 
-    // Dispatch live audio level event -> updates waveform bar heights & .speaking class
+    // Quiet-room FFT hum -> ALL 12 bars rest flat & identical (<= 10%, zero left-side bass tilt)
     globalThis.window.dispatchEvent(new globalThis.CustomEvent('nlc-node-audio', {
-      detail: { type: 'level', level: 0.9, rms: 0.85, bars: [0.1, 0.3, 0.6, 0.9, 1.0, 0.8, 0.9, 1.0, 0.7, 0.5, 0.3, 0.2], speaking: true },
+      detail: {
+        type: 'level',
+        level: 0.002,
+        rms: 0.002,
+        speaking: false,
+        bars: [0.45, 0.42, 0.36, 0.29, 0.14, 0.12, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.05, 0.04, 0.04, 0.04],
+      },
+    }));
+    assert.equal(waveEl.classList.contains('speaking'), false);
+    const quietHeights = waveBars.map((b) => parseFloat(b.style.height));
+    assert.ok(quietHeights.every((h) => h <= 10 && h === quietHeights[0]), `quiet room bars must be flat & equal <= 10%, got ${quietHeights.join(',')}`);
+
+    // Dispatch live speaking audio level event -> updates waveform bar heights symmetrically & .speaking class
+    globalThis.window.dispatchEvent(new globalThis.CustomEvent('nlc-node-audio', {
+      detail: {
+        type: 'level',
+        level: 0.75,
+        rms: 0.68,
+        speaking: true,
+        bars: [0.9, 0.85, 0.78, 0.7, 0.62, 0.55, 0.48, 0.4, 0.34, 0.28, 0.22, 0.18, 0.15, 0.12, 0.10, 0.08],
+      },
     }));
     assert.equal(waveEl.classList.contains('speaking'), true);
-    const midHeight = parseFloat(waveBars[4].style.height);
-    assert.ok(midHeight >= 80, `expected peak bar height >= 80%, got ${waveBars[4].style.height}`);
+    const speakHeights = waveBars.map((b) => parseFloat(b.style.height));
+    for (let i = 0; i < 6; i += 1) {
+      assert.equal(speakHeights[i], speakHeights[11 - i], `wizard waveform bar[${i}] must mirror bar[${11 - i}]`);
+    }
+    assert.ok(speakHeights[5] > speakHeights[0] * 1.8, `center bar (${speakHeights[5]}%) must exceed edge (${speakHeights[0]}%) * 1.8`);
 
     // Start recording: 1st attempt returns too_quiet -> shows retry prompt
     listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'wake-start' : null) }) } });
     await new Promise((r) => setTimeout(r, 30));
     assert.match(root.innerHTML, /Could not hear you clearly/);
 
-    // Retry -> automatically captures samples 1, 2, 3 and marks enrolled
+    // Retry -> automatically captures samples 1, 2, 3 and marks enrolled, switching footer button from Skip for now to Next
     listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'wake-start' : null) }) } });
     await until(() => enrolled && /All 3 samples trained/i.test(root.innerHTML), 'all 3 samples trained');
     assert.equal(sent.filter(([u]) => u === '/v1/window/skydive/wake/record').length, 4);
+    assert.equal((root.innerHTML.match(/Skip for now/g) || []).length, 0, 'Skip for now switches to Next once 3/3 complete');
+    assert.match(root.innerHTML, /<div class="w-foot">[\s\S]*data-w="next"[^>]*>Next<\/button>/);
 
     // Advance to Ready -> shows Wake word summary row
     listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'next' : null) }) } });
@@ -688,12 +715,17 @@ test('wizard Train wake word step cancels recording on Back/Skip and derives sym
     assert.ok(sent.some(([u]) => u === '/v1/window/skydive/wake/cancel'), 'Back while recording must cancel wake capture');
     assert.match(root.innerHTML, /<h4>Voice &amp; Placement<\/h4>/);
 
-    // Return to train, click Skip for now -> advances to Agent actions
+    // Return to train, start recording, then click single footer Skip for now (data-w="next") -> cancels capture & advances to Agent actions
     listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'next' : null) }) } });
     await new Promise((r) => setTimeout(r, 30));
     assert.match(root.innerHTML, /<h4>Train wake word<\/h4>/);
-    listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'wake-skip' : null) }) } });
+    assert.equal((root.innerHTML.match(/Skip for now/g) || []).length, 1);
+    const cancelsBeforeSkip = sent.filter(([u]) => u === '/v1/window/skydive/wake/cancel').length;
+    listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'wake-start' : null) }) } });
+    await new Promise((r) => setTimeout(r, 20));
+    listeners.click({ target: { closest: () => ({ disabled: false, getAttribute: (n) => (n === 'data-w' ? 'next' : null) }) } });
     await new Promise((r) => setTimeout(r, 30));
+    assert.ok(sent.filter(([u]) => u === '/v1/window/skydive/wake/cancel').length > cancelsBeforeSkip, 'footer Skip while recording must cancel wake capture');
     assert.match(root.innerHTML, /Should it ask before it sends/);
 
     if (resolvePendingRecord) resolvePendingRecord({ ok: false, reason: 'cancelled' });
@@ -1119,17 +1151,140 @@ test('skydive v0.2.9 wire alignment: accepted:false fails cleanly, summary profi
       }),
     });
     await one.ready;
-    const sixteenBars = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.8, 0.6, 0.4, 0.2, 0.1, 1.0];
+    const quietHum = [0.45, 0.42, 0.36, 0.29, 0.14, 0.12, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.05, 0.04, 0.04, 0.04];
     globalThis.window.dispatchEvent(new globalThis.CustomEvent('nlc-node-audio', {
-      detail: { type: 'level', level: 0.5, rms: 0.5, bars: sixteenBars, speaking: true },
+      detail: { type: 'level', level: 0.002, rms: 0.002, bars: quietHum, speaking: false },
     }));
-    // Index 0 maps to sixteenBars[0] (0.0 -> 10%), Index 11 maps to sixteenBars[15] (1.0 -> 92%)!
-    assert.equal(waveBars[0].style.height, '10%');
-    assert.equal(waveBars[11].style.height, '92%');
+    const quietWizardHeights = waveBars.map((b) => parseFloat(b.style.height));
+    assert.ok(quietWizardHeights.every((h) => h <= 10 && h === quietWizardHeights[0]), `16-bar quiet room hum must stay flat <= 10%, got ${quietWizardHeights.join(',')}`);
+
+    const activeSpeech = [0.9, 0.85, 0.78, 0.7, 0.62, 0.55, 0.48, 0.4, 0.34, 0.28, 0.22, 0.18, 0.15, 0.12, 0.10, 0.08];
+    globalThis.window.dispatchEvent(new globalThis.CustomEvent('nlc-node-audio', {
+      detail: { type: 'level', level: 0.75, rms: 0.68, bars: activeSpeech, speaking: true },
+    }));
+    const activeWizardHeights = waveBars.map((b) => parseFloat(b.style.height));
+    for (let i = 0; i < 6; i += 1) {
+      assert.equal(activeWizardHeights[i], activeWizardHeights[11 - i], `16-bar speech must mirror symmetrically at index ${i}`);
+    }
+    assert.ok(activeWizardHeights[5] > activeWizardHeights[0] * 1.8, `center (${activeWizardHeights[5]}%) must exceed edge (${activeWizardHeights[0]}%) * 1.8`);
     one.destroy();
   } finally {
     globalThis.window = prevWin;
     globalThis.document = prevDoc;
     globalThis.CustomEvent = prevCE;
   }
+});
+
+test('app.js Settings waveform gates quiet-room FFT hum flat and expands speaking bars symmetrically center-outward', async () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, '../../lib/nlc-node/ui/app.js'), 'utf8');
+  const winListeners = {};
+  const appListeners = {};
+  const micBars = Array.from({ length: 12 }, () => ({ style: { height: '' } }));
+  const micWave = {
+    classes: new Set(),
+    classList: {
+      toggle(name, on) { if (on) micWave.classes.add(name); else micWave.classes.delete(name); },
+      contains(name) { return micWave.classes.has(name); },
+    },
+    querySelectorAll: (sel) => (sel === '.os-wave-bar' ? micBars : []),
+  };
+  const micDrawer = {
+    hidden: true,
+    querySelector: (sel) => (sel === '[data-wave="mic"]' ? micWave : null),
+  };
+  const micStatus = { textContent: '' };
+  const micBtn = { textContent: 'Test mic' };
+  const appEl = {
+    innerHTML: '',
+    classList: { add() {}, remove() {}, toggle() {} },
+    contains: () => false,
+    querySelector: (sel) => (sel === '[data-action="opensky-mic-test"]' ? micBtn : null),
+    addEventListener: (type, fn) => { (appListeners[type] ||= []).push(fn); },
+  };
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Math,
+    Number,
+    Array,
+    Boolean,
+    String,
+    Object,
+    Promise,
+    JSON,
+    location: { hash: '', pathname: '/window' },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => '', setItem() {} },
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    fetch: async (url) => {
+      if (url === '/v1/window/view') return { ok: true, text: async () => '' };
+      if (url === '/v1/window/skydive/mic-test') return { ok: true, json: async () => ({ ok: true, active: true }) };
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    document: {
+      body: { classList: { add() {} } },
+      visibilityState: 'visible',
+      activeElement: null,
+      hasFocus: () => true,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: (id) => {
+        if (id === 'app') return appEl;
+        if (id === 'toast') return { classList: { add() {}, remove() {} } };
+        if (id === 'toast-text') return { textContent: '' };
+        if (id === 'toast-undo') return { hidden: true, addEventListener() {} };
+        if (id === 'os-mic-drawer') return micDrawer;
+        if (id === 'os-mic-status') return micStatus;
+        if (id === 'os-microphone') return { value: 'default' };
+        return null;
+      },
+      addEventListener() {},
+    },
+    window: null,
+  };
+  sandbox.window = {
+    addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent: (ev) => { for (const fn of (winListeners[ev.type] || [])) fn(ev); },
+  };
+  vm.runInNewContext(appSrc, sandbox);
+
+  // Click Test mic to open drawer and activate micTesting
+  for (const fn of (appListeners.click || [])) {
+    fn({ target: { closest: () => ({ getAttribute: (n) => (n === 'data-action' ? 'opensky-mic-test' : null) }) } });
+  }
+  await until(() => micDrawer.hidden === false, 'settings mic drawer opened');
+
+  // Quiet-room FFT hum -> ALL 12 bars flat & equal <= 10%
+  sandbox.window.dispatchEvent(new sandbox.CustomEvent('nlc-node-audio', {
+    detail: {
+      type: 'level',
+      level: 0.002,
+      rms: 0.002,
+      speaking: false,
+      bars: [0.45, 0.42, 0.36, 0.29, 0.14, 0.12, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.05, 0.04, 0.04, 0.04],
+    },
+  }));
+  const quietSettings = micBars.map((b) => parseFloat(b.style.height));
+  assert.ok(quietSettings.every((h) => h <= 10 && h === quietSettings[0]), `Settings quiet room bars must be flat & equal <= 10%, got ${quietSettings.join(',')}`);
+  assert.equal(micWave.classList.contains('speaking'), false);
+
+  // Active speaking -> symmetric center-outward expansion
+  sandbox.window.dispatchEvent(new sandbox.CustomEvent('nlc-node-audio', {
+    detail: {
+      type: 'level',
+      level: 0.75,
+      rms: 0.68,
+      speaking: true,
+      bars: [0.9, 0.85, 0.78, 0.7, 0.62, 0.55, 0.48, 0.4, 0.34, 0.28, 0.22, 0.18, 0.15, 0.12, 0.10, 0.08],
+    },
+  }));
+  const speakSettings = micBars.map((b) => parseFloat(b.style.height));
+  assert.equal(micWave.classList.contains('speaking'), true);
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(speakSettings[i], speakSettings[11 - i], `Settings waveform bar[${i}] must mirror bar[${11 - i}]`);
+  }
+  assert.ok(speakSettings[5] > speakSettings[0] * 1.8, `Settings center (${speakSettings[5]}%) must exceed edge (${speakSettings[0]}%) * 1.8`);
 });
