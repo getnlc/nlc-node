@@ -585,7 +585,7 @@ static void openSettingsWindow() {
   GetMonitorInfoW(MonitorFromWindow(nodeWindow, MONITOR_DEFAULTTOPRIMARY), &screen);
   const RECT work = screen.rcWork;
   const int width = min(MulDiv(768, dpi, 96), static_cast<int>(work.right - work.left));
-  const int height = min(MulDiv(432, dpi, 96), static_cast<int>(work.bottom - work.top));
+  const int height = min(MulDiv(500, dpi, 96), static_cast<int>(work.bottom - work.top));
   settingsAskedToClose = false;
   settingsWindow = CreateWindowExW(WS_EX_APPWINDOW, SETTINGS_WINDOW_CLASS, L"OpenSky", WS_POPUP | WS_CLIPCHILDREN | WS_SYSMENU | WS_MINIMIZEBOX,
     work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2, width, height, nullptr, nullptr, instance, nullptr);

@@ -92,7 +92,7 @@ ul { list-style: none; }
 /* OpenSky's settings: the NLC App's settings modal (ui/public/css/style.css, #settings-modal-inner and .se-*), in this window's colours. */
 .view.skydive { position: fixed; inset: 0; z-index: 8; align-items: center; justify-content: center; background: var(--scrim); opacity: 0; visibility: hidden; pointer-events: none; }
 #app.show-skydive .view.skydive { opacity: 1; visibility: visible; pointer-events: auto; }
-.se-inner { position: relative; display: flex; flex-direction: column; width: 90%; max-width: 768px; height: 85%; max-height: 432px; padding: var(--space-5); overflow: hidden; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
+.se-inner { position: relative; display: flex; flex-direction: column; width: 90%; max-width: 768px; height: 85%; max-height: 500px; padding: var(--space-5); overflow: hidden; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
 .se-inner h3 { flex: none; margin: 0 0 var(--space-4); font-size: 20px; font-weight: 700; }
 .se-inner .modal-close-btn { position: absolute; top: 16px; right: 16px; width: 32px; height: 32px; color: var(--mute); }
 .se-columns { flex: 1; min-height: 0; display: flex; gap: var(--space-5); overflow: hidden; }
@@ -126,7 +126,7 @@ ul { list-style: none; }
 @media (max-width: 360px) { .clip-actions .sky-note { display: none; } } /* in a narrow window the switch stays in sight */
 /* In a window of its own (the launcher, or anything as small as the panel) the modal is the whole window. */
 @media (max-width: 520px) { .se-inner { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; padding: var(--space-4); } .se-columns, .se-left-col { gap: var(--space-2); } .se-left-col { min-width: 96px; padding-right: var(--space-2); } }
-.os-wizard { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: var(--space-3); }
+.os-wizard { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .modal-page .hdr, .modal-page .view.main, .modal-page .view.activity { display: none; }
 .modal-page .view.skydive { transition: none; }
 .modal-page .se-inner { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; }

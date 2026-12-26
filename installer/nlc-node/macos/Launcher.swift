@@ -86,8 +86,8 @@ final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, 
             return
         }
         guard let url = windowURL() else { return }
-        let view = makeView(width: 768, height: 432)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 768, height: 432), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        let view = makeView(width: 768, height: 500)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 768, height: 500), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "OpenSky"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
