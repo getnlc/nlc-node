@@ -15,7 +15,7 @@ const { readSkydiveConfig, writeSkydiveConfig } = require('../../lib/nlc-node/sk
 const until = async (check, what) => { for (let i = 0; i < 150; i += 1) { const got = await check(); if (got) return got; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`never happened: ${what}`); };
 const flip = { protect: async (b) => Buffer.from(b).map((x) => x ^ 0x5a), unprotect: async (b) => Buffer.from(b).map((x) => x ^ 0x5a) };
 
-function setup(t, { voice, config = {}, allowed = () => true, hasVoice = true, answer = {}, besideMs, modelFetch, hasProgram = async () => true, nodeEndpoint, agentLink } = {}) {
+function setup(t, { voice, config = {}, allowed = () => true, hasVoice = true, answer = {}, besideMs, modelFetch, hasProgram = async () => true, nodeEndpoint, agentLink, env } = {}) {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'os-voice-'));
   writeSkydiveConfig(stateRoot, { enabled: true, ...config, ...(voice ? { voice } : {}) });
   const seen = [];
@@ -25,7 +25,7 @@ function setup(t, { voice, config = {}, allowed = () => true, hasVoice = true, a
   let app = null;
   let shown = 0;
   const inst = descriptor({
-    stateRoot, platform: 'win32', resolveBinary: () => 'opensky', voiceAllowed: allowed, restartDelaysMs: [10, 20], besideMs, modelFetch, hasProgram, nodeEndpoint, agentLink, onShowSettings: () => { shown += 1; },
+    stateRoot, platform: 'win32', resolveBinary: () => 'opensky', voiceAllowed: allowed, restartDelaysMs: [10, 20], besideMs, modelFetch, hasProgram, nodeEndpoint, agentLink, env, onShowSettings: () => { shown += 1; },
     aiKeyStore: createAiKeyStore({ stateRoot, protector: flip }),
     spawnImpl: (_bin, _args, options) => {
       const child = Object.assign(new EventEmitter(), { pid: 999999, exitCode: null, killed: false, stdout: Object.assign(new EventEmitter(), { setEncoding() {} }), stderr: null });
@@ -739,4 +739,261 @@ test('skydive_status propagates /v1/health lastError and voice while degrading c
   assert.equal(degraded.running, true);
   assert.equal(degraded.lastError, '');
   assert.equal('voice' in degraded, false);
+});
+
+test('switching OpenRouter -> My NLC subscription -> OpenRouter preserves and reuses saved key and surfaces hasOpenRouterKey', async (t) => {
+  const { OPENSKY_DEFAULT_OPENROUTER_MODEL } = require('../../lib/nlc-node/opensky-voice.cjs');
+  const one = setup(t, {
+    voice: READY,
+    env: {},
+    nodeEndpoint: () => ({ url: 'http://127.0.0.1:41234', token: 'node-loopback-secret' }),
+  });
+  await one.inst.start();
+  await until(() => one.posts('/v1/voice').length === 1, 'ready');
+
+  assert.equal((await one.inst.voiceSnapshot()).hasOpenRouterKey, false);
+
+  assert.equal((await one.inst.changeVoice({ ai: { kind: 'key', provider: 'openrouter' } }, { aiKey: 'sk-or-saved-123456' })).ok, true);
+  assert.equal((await one.inst.voiceSnapshot()).hasOpenRouterKey, true);
+  assert.equal((await one.inst.voiceSnapshot()).needsKey, false);
+
+  // Switch to My NLC subscription: must NOT wipe the saved OpenRouter key
+  assert.equal((await one.inst.changeVoice({ ai: { kind: 'subscription', provider: 'nlc' } })).ok, true);
+  assert.equal(fs.existsSync(path.join(one.stateRoot, 'opensky-ai-key.bin')), true, 'switching to NLC subscription must preserve saved OpenRouter key');
+  assert.equal(one.posts('/v1/voice').at(-1).ai.provider, 'nlc');
+  assert.equal((await one.inst.voiceSnapshot()).hasOpenRouterKey, true);
+
+  // Switch back to OpenRouter without sending a new aiKey: must reuse saved key
+  assert.equal((await one.inst.changeVoice({ ai: { kind: 'key', provider: 'openrouter' } })).ok, true);
+  assert.deepEqual(one.posts('/v1/voice').at(-1).ai, {
+    kind: 'key',
+    provider: 'openrouter',
+    model: OPENSKY_DEFAULT_OPENROUTER_MODEL,
+    key: 'sk-or-saved-123456',
+  });
+  assert.equal((await one.inst.voiceSnapshot()).hasOpenRouterKey, true);
+  assert.equal((await one.inst.voiceSnapshot()).needsKey, false);
+
+  // Environment-provided OpenRouter key also reports hasOpenRouterKey: true while on NLC subscription
+  const envOne = setup(t, {
+    voice: { ...READY, ai: { kind: 'subscription', provider: 'nlc' } },
+    env: { OPENROUTER_API_KEY: 'sk-or-env-987654' },
+  });
+  await envOne.inst.start();
+  await until(() => envOne.posts('/v1/voice').length === 1, 'env ready');
+  assert.equal((await envOne.inst.voiceSnapshot()).hasOpenRouterKey, true);
+
+  // Sidecar listing OpenRouter in live.choices without hasKey: true must NOT falsely report hasOpenRouterKey: true
+  const noKeyChoices = setup(t, {
+    voice: { ...READY, ai: { kind: 'subscription', provider: 'nlc' } },
+    env: {},
+  });
+  noKeyChoices.live.choices = [{ kind: 'key', provider: 'openrouter', label: 'OpenRouter API key' }];
+  await noKeyChoices.inst.start();
+  await until(() => noKeyChoices.posts('/v1/voice').length === 1, 'noKeyChoices ready');
+  const noKeySnap = await noKeyChoices.inst.voiceSnapshot();
+  assert.equal(noKeySnap.hasOpenRouterKey, false, 'live.choices entry without hasKey: true must not imply key exists');
+  const noKeyHtml = await page({}, noKeySnap);
+  assert.match(noKeyHtml, /<select id="os-ai"[^>]*data-has-openrouter-key="false"/);
+});
+
+test('Settings AI switcher saves key:openrouter immediately when key exists, keeps Change key accessible, and prompts when no key exists', async () => {
+  const vm = require('node:vm');
+  const appSource = fs.readFileSync(path.join(__dirname, '../../lib/nlc-node/ui/app.js'), 'utf8');
+
+  // Verify rendered HTML exposes data-has-openrouter-key and Change key button in the right states
+  const activeWithKey = await page({}, { settings: { ...READY, ai: { kind: 'key', provider: 'openrouter' } }, needsKey: false, hasOpenRouterKey: true });
+  assert.match(activeWithKey, /<select id="os-ai"[^>]*data-has-openrouter-key="true"/);
+  assert.match(activeWithKey, /data-action="opensky-change-key">Change key<\/button>/);
+
+  const nlcWithKey = await page({}, { settings: { ...READY, ai: { kind: 'subscription', provider: 'nlc' } }, needsKey: false, hasOpenRouterKey: true });
+  assert.match(nlcWithKey, /<select id="os-ai"[^>]*data-has-openrouter-key="true"/);
+  assert.doesNotMatch(nlcWithKey, /data-action="opensky-change-key"/);
+
+  const nlcWithoutKey = await page({}, { settings: { ...READY, ai: { kind: 'subscription', provider: 'nlc' } }, needsKey: false, hasOpenRouterKey: false });
+  assert.match(nlcWithoutKey, /<select id="os-ai"[^>]*data-has-openrouter-key="false"/);
+  assert.doesNotMatch(nlcWithoutKey, /data-action="opensky-change-key"/);
+
+  // Fallback without explicit hasOpenRouterKey: NLC subscription with live.choices (no hasKey) and needsKey: false must stay false
+  const nlcFallbackNoKey = await page({}, {
+    settings: { ...READY, ai: { kind: 'subscription', provider: 'nlc' } },
+    needsKey: false,
+    choices: [{ kind: 'key', provider: 'openrouter', label: 'OpenRouter API key' }],
+  });
+  assert.match(nlcFallbackNoKey, /<select id="os-ai"[^>]*data-has-openrouter-key="false"/);
+
+  const activeMissingKey = await page({}, { settings: { ...READY, ai: { kind: 'key', provider: 'openrouter' } }, needsKey: true, hasOpenRouterKey: false });
+  assert.match(activeMissingKey, /<select id="os-ai"[^>]*data-has-openrouter-key="false"/);
+  assert.doesNotMatch(activeMissingKey, /data-action="opensky-change-key"/);
+
+  // Execute real app.js in a minimal DOM harness to verify live event handling
+  function runAppHarness({ hasOpenRouterKey, initialAi }) {
+    const listeners = {};
+    const posts = [];
+    let currentAi = initialAi;
+    let keyExists = hasOpenRouterKey;
+
+    function makeNode(id, tag, attrs = {}) {
+      const node = {
+        id,
+        tagName: tag,
+        value: '',
+        hidden: false,
+        focused: false,
+        parentElement: null,
+        attrs: { ...attrs },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+        setAttribute(name, val) { this.attrs[name] = String(val); },
+        focus() { this.focused = true; document.activeElement = this; },
+        blur() { this.focused = false; if (document.activeElement === this) document.activeElement = null; },
+        closest(sel) {
+          if (sel === '[data-action]' && this.attrs['data-action']) return this;
+          return null;
+        },
+        classList: { add() {}, remove() {}, toggle() {} },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        contains() { return false; },
+      };
+      return node;
+    }
+
+    const keyRow = makeNode('os-key-row', 'DIV');
+    keyRow.hidden = true;
+    const osKey = makeNode('os-key', 'INPUT');
+    osKey.hidden = true;
+    osKey.parentElement = keyRow;
+
+    const osOnline = makeNode('os-online', 'P');
+    osOnline.hidden = initialAi !== 'key:openrouter';
+    const osNone = makeNode('os-none', 'P');
+    osNone.hidden = true;
+
+    const osAi = makeNode('os-ai', 'SELECT', {
+      'data-opensky': 'ai',
+      'data-has-openrouter-key': keyExists ? 'true' : 'false',
+    });
+    osAi.value = currentAi;
+
+    const changeKeyBtn = makeNode('os-change-key', 'BUTTON', { 'data-action': 'opensky-change-key' });
+
+    const appEl = makeNode('app', 'MAIN');
+    appEl.addEventListener = (type, fn) => {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    };
+    const toastEl = makeNode('toast', 'DIV');
+    const toastTextEl = makeNode('toast-text', 'SPAN');
+    const toastUndoEl = makeNode('toast-undo', 'BUTTON');
+    toastUndoEl.addEventListener = () => {};
+
+    const byId = {
+      app: appEl,
+      toast: toastEl,
+      'toast-text': toastTextEl,
+      'toast-undo': toastUndoEl,
+      'os-ai': osAi,
+      'os-key': osKey,
+      'os-online': osOnline,
+      'os-none': osNone,
+    };
+
+    const document = {
+      activeElement: null,
+      visibilityState: 'visible',
+      body: { classList: { add() {}, remove() {} } },
+      hasFocus: () => true,
+      querySelector: () => null,
+      getElementById: (id) => byId[id] || null,
+      addEventListener: () => {},
+      createElement: () => ({ content: { querySelector: () => null }, getContext: () => ({ measureText: () => ({}) }) }),
+    };
+
+    const windowObj = {
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+      chrome: null,
+      webkit: null,
+    };
+
+    const fetchFn = async (url, opts = {}) => {
+      if (opts.method === 'POST' && url === '/v1/window/skydive/voice') {
+        const body = JSON.parse(opts.body);
+        posts.push(body);
+        if (body.ai) currentAi = body.ai;
+        if (body.aiKey) keyExists = true;
+        osAi.value = currentAi;
+        osAi.setAttribute('data-has-openrouter-key', keyExists ? 'true' : 'false');
+        osKey.hidden = true;
+        keyRow.hidden = true;
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      if (url === '/v1/window/view') {
+        return { ok: true, text: async () => `<div data-ai="${currentAi}" data-has-key="${keyExists}"></div>` };
+      }
+      return { ok: true, json: async () => ({ ok: true }), text: async () => '' };
+    };
+
+    const sandbox = {
+      window: windowObj,
+      document,
+      location: { hash: '', pathname: '/window' },
+      history: { replaceState: () => {} },
+      sessionStorage: { getItem: () => '', setItem: () => {} },
+      fetch: fetchFn,
+      setTimeout: (fn, ms) => { const t = setTimeout(fn, Math.min(ms, 5)); if (t.unref) t.unref(); return t; },
+      clearTimeout,
+      Date,
+      Number,
+      String,
+      Promise,
+      CustomEvent: function CustomEvent(name) { this.type = name; },
+    };
+    vm.runInNewContext(appSource, sandbox);
+
+    const emitChange = (target) => {
+      for (const fn of listeners.change || []) fn({ target });
+    };
+    const emitClick = (target) => {
+      for (const fn of listeners.click || []) fn({ target });
+    };
+    return { posts, osAi, osKey, keyRow, osOnline, changeKeyBtn, emitChange, emitClick };
+  }
+
+  // 1a: Key already exists -> switch key:openrouter -> subscription:nlc -> key:openrouter saves immediately without prompting
+  const withKey = runAppHarness({ hasOpenRouterKey: true, initialAi: 'key:openrouter' });
+  await new Promise((r) => setTimeout(r, 20));
+  withKey.osAi.value = 'subscription:nlc';
+  withKey.emitChange(withKey.osAi);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(withKey.posts, [{ ai: 'subscription:nlc' }]);
+
+  withKey.osAi.value = 'key:openrouter';
+  withKey.emitChange(withKey.osAi);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(withKey.posts, [{ ai: 'subscription:nlc' }, { ai: 'key:openrouter' }], 'must immediately save key:openrouter when key already exists');
+  assert.equal(withKey.osKey.hidden, true, 'key input must remain hidden when reusing existing key');
+
+  // Clicking Change key opens the key input and allows replacing the key
+  withKey.emitClick(withKey.changeKeyBtn);
+  assert.equal(withKey.keyRow.hidden, false, 'Change key must unhide the key row');
+  assert.equal(withKey.osKey.hidden, false, 'Change key must unhide the key input');
+  assert.equal(withKey.osKey.focused, true, 'Change key must focus the key input');
+  assert.equal(withKey.osKey.getAttribute('data-ai'), 'key:openrouter');
+  withKey.osKey.value = 'sk-or-replaced-999999';
+  withKey.emitChange(withKey.osKey);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(withKey.posts.at(-1), { ai: 'key:openrouter', aiKey: 'sk-or-replaced-999999' });
+
+  // 1b: No key exists -> selecting key:openrouter opens the key input and does NOT blindly save without a key
+  const noKey = runAppHarness({ hasOpenRouterKey: false, initialAi: 'subscription:nlc' });
+  await new Promise((r) => setTimeout(r, 20));
+  noKey.osAi.value = 'key:openrouter';
+  noKey.emitChange(noKey.osAi);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(noKey.posts, [], 'must not save key:openrouter without a key when none is configured');
+  assert.equal(noKey.osOnline.hidden, false);
+  assert.equal(noKey.keyRow.hidden, false);
+  assert.equal(noKey.osKey.hidden, false);
+  assert.equal(noKey.osKey.focused, true);
 });

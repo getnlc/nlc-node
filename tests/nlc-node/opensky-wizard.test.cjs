@@ -223,3 +223,22 @@ test('Voice & Placement renders Microphone dropdown with sound settings button, 
   assert.match(unpluggedSelect, /value="Saved External Mic" selected>Saved External Mic/);
   unplugged.end();
 });
+
+test('Voice & Placement gives #w-microphone full width on its own row with Open sound settings stacked cleanly below', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const one = await open({
+    step: 'look',
+    microphones: [{ id: 'usb-condenser-1', name: 'Microphone (USB Condenser Mic) (1234:5678)' }],
+    microphone: 'usb-condenser-1',
+  });
+  const html = one.html();
+  const micRow = /<div class="os-row w-mic-row"><label for="w-microphone">Microphone<\/label>[\s\S]*?<\/div>/.exec(html);
+  assert.ok(micRow, 'Microphone row in wizard must use .w-mic-row stacked layout');
+  assert.match(micRow[0], /<select id="w-microphone" data-w="microphone">[\s\S]*?<\/select><button type="button" class="btn w-mic-btn" data-w="sound">Open sound settings<\/button>/);
+  one.end();
+
+  const css = fs.readFileSync(path.join(__dirname, '../../lib/nlc-node/ui/wizard.css'), 'utf8');
+  assert.match(css, /\.w-split\s+\.w-mic-row\s+select\s*\{[^}]*flex:\s*0\s+0\s+100%;[^}]*width:\s*100%;/);
+  assert.match(css, /\.w-split\s+\.w-mic-row\s+\.w-mic-btn\s*\{/);
+});

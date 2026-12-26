@@ -52,10 +52,14 @@
 
 @media (max-width: 520px) { .w-hero, .w-shown { display: none; } .w-foot { flex-wrap: wrap; } .w-progress { flex-basis: 100%; order: -1; } }
 /* Voice and look holds five choices and the sphere in the small window. */
-.w-split .os-row { margin-top: 6px; gap: 2px var(--space-2); }
+.w-root h4:has(+ .w-split) { margin-bottom: var(--space-2); }
+.w-split .os-row { margin-top: 4px; gap: 2px var(--space-2); }
 .w-split .os-row:first-child { margin-top: 0; }
-.w-split .os-row select { height: 30px; }
-.w-split .os-row .btn { height: 30px; white-space: nowrap; }
+.w-split .os-row select { height: 28px; }
+.w-split .os-row .btn { height: 28px; white-space: nowrap; }
+.w-split .w-mic-row select { flex: 0 0 100%; width: 100%; }
+.w-split .w-mic-row .w-mic-btn { height: 24px; margin-top: 2px; padding: 0 var(--space-2); font-size: 11.5px; }
+.w-split + .w-error { margin-top: 6px; }
 /* The step names stay on one line each. */
 .w-root .se-left-col { width: auto; }
 .w-root .se-tab { white-space: nowrap; }
