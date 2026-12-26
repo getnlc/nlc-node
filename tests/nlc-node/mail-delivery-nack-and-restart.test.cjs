@@ -1,0 +1,732 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+
+const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
+const { createState } = require('../../lib/carrier-receiver-state.cjs');
+const { markerFor, identity } = require('../../lib/agent-mail-memo-delivery.cjs');
+const claudeSession = require('../../packages/nlc-central-transport/plugs/claude-desktop-session.cjs');
+
+const AGENT_LIVE = '11111111-1111-4111-8111-111111111111';
+const AGENT_ABSENT = '22222222-2222-4222-8222-222222222222';
+const SESSION_1 = '33333333-3333-4333-8333-333333333333';
+const HOST_ID = 'local_99999999-9999-4999-8999-999999999999';
+const PEER_TOKEN = 'peer-token-0123456789abcdef';
+const hex = (n) => n.toString(16).padStart(64, '0');
+
+function tmpDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function makeRow(n, { recipientId = AGENT_LIVE, filename = `decision-${hex(n)}.json`, mode = 'agentmail', expiresAt = null, cursor = `cur-${n}` } = {}) {
+  return {
+    version: 1,
+    eventId: `ev-${n}`,
+    cursor,
+    recipientId,
+    filename,
+    digest: hex(n + 5000),
+    mode,
+    expiresAt,
+  };
+}
+
+function makeFakeProvider({ catchUpPages = [], streamPages = [], onStreamOpen = null } = {}) {
+  const nacks = [];
+  const acks = [];
+  const blocked = [];
+  let catchUpIdx = 0;
+
+  const provider = {
+    admit: () => true,
+    admitNotification: () => true,
+    catchUp: async ({ cursor }) => {
+      const next = catchUpPages[catchUpIdx++];
+      if (next) return next;
+      return { events: [], cursor: cursor || 'cur-0', hasMore: false, mailReconcile: { hasMore: false, cursor: null } };
+    },
+    stream: async function* ({ signal }) {
+      if (onStreamOpen) onStreamOpen();
+      for (const page of streamPages) {
+        if (signal?.aborted) return;
+        yield page;
+      }
+      await new Promise((resolve) => {
+        if (signal?.aborted) return resolve();
+        signal?.addEventListener('abort', resolve, { once: true });
+      });
+    },
+    content: async (row) => ({
+      recipientId: row.recipientId,
+      filename: row.filename,
+      digest: row.digest,
+      marker: markerFor(row.recipientId, row.filename, row.digest),
+      prompt: `mail body ${markerFor(row.recipientId, row.filename, row.digest)}`,
+    }),
+    deliveryAck: async (payload) => { acks.push(payload); return { ok: true }; },
+    received: async (payload) => { acks.push(payload); return { ok: true }; },
+    deliveryNack: async (payload) => { nacks.push(payload); return { ok: true }; },
+    blocked: async (payload, meta) => { blocked.push({ payload, meta }); return { ok: true }; },
+  };
+  return { provider, nacks, acks, blocked };
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return false;
+}
+
+// Boundary A: unadmitted live agentmail NACK on catchup (persisted cursor), live stream, and drain;
+// zero NACK on cold-start history sweep (cursor === null), memo, expired row, or admitted agent skipped by deliverable().
+test('Boundary A: unadmitted live agentmail rows emit delivery-nack on persisted catchup, stream, and drain without NACKing cold-start history, memos, expired rows, or deliverable-filtered backlog', async (t) => {
+  // 1) Cold-start (cursor === null): catchup skips unadmitted agentmail with ZERO NACKs;
+  //    then once stream opens, live stream unadmitted agentmail DOES emit delivery-nack,
+  //    while memo, expired row, and old timestamped backlog for an admitted agent do NOT NACK.
+  const stateRoot = tmpDir(t, 'nlc-mail-nack-a1-');
+  const registeredAt = '2026-12-26T10:00:00.000Z';
+  const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
+  let bellEntries = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }];
+
+  const coldHistoryRow = makeRow(1, { recipientId: AGENT_ABSENT, cursor: 'cur-1' });
+  const liveUnadmittedRow = makeRow(2, { recipientId: AGENT_ABSENT, cursor: 'cur-2' });
+  const liveMemoRow = makeRow(3, { recipientId: AGENT_ABSENT, mode: 'memo', cursor: 'cur-3' });
+  const liveExpiredRow = makeRow(4, { recipientId: AGENT_ABSENT, expiresAt: '2026-12-26T11:00:00.000Z', cursor: 'cur-4' });
+  const oldBacklogForLiveAgent = makeRow(5, { recipientId: AGENT_LIVE, filename: '20261225T090000_old.json', cursor: 'cur-5' });
+
+  const { provider, nacks } = makeFakeProvider({
+    catchUpPages: [{ events: [coldHistoryRow], cursor: 'cur-1', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }],
+    streamPages: [{ events: [liveUnadmittedRow, liveMemoRow, liveExpiredRow, oldBacklogForLiveAgent], cursor: 'cur-5' }],
+  });
+
+  const mail = createNodeMail({
+    stateRoot,
+    credential: {},
+    provider,
+    doorbell: {
+      list: () => bellEntries,
+      listCached: () => bellEntries,
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+    now: () => nowMs,
+  });
+  t.after(() => mail.stop().catch(() => {}));
+
+  mail.start();
+  const gotLiveNack = await waitFor(() => nacks.length >= 1);
+  assert.equal(gotLiveNack, true, 'expected live unadmitted stream row to emit delivery-nack');
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(nacks.length, 1, 'only the live non-expired unadmitted agentmail row should NACK');
+  assert.equal(nacks[0].recipientId, AGENT_ABSENT);
+  assert.equal(nacks[0].filename, liveUnadmittedRow.filename);
+  assert.equal(nacks[0].digest, liveUnadmittedRow.digest);
+  assert.equal(nacks[0].reason, 'no_live_session');
+  assert.equal(nacks[0].wakeMethod, 'doorbell-admission');
+  assert.equal(nacks[0].detail, 'recipient_not_on_doorbell_ingest');
+
+  // 2) Persisted cursor catchup + drain NACK: seed delivery.json with a saved cursor and an already-staged row
+  //    whose recipient then leaves the Doorbell before drain.
+  const stateRoot2 = tmpDir(t, 'nlc-mail-nack-a2-');
+  const deliveryFile = path.join(stateRoot2, 'mail', 'delivery.json');
+  const preStagedRow = makeRow(10, { recipientId: AGENT_ABSENT, cursor: 'cur-10' });
+  const persistedCatchUpRow = makeRow(11, { recipientId: AGENT_ABSENT, cursor: 'cur-11' });
+
+  const st = createState(deliveryFile, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  const initial = st.load();
+  st.save({
+    ...initial,
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-10',
+    rows: {
+      [identity(preStagedRow)]: { row: preStagedRow, status: 'staged', owner: 'push', generation: 1 },
+    },
+  });
+
+  const fx2 = makeFakeProvider({
+    catchUpPages: [{ events: [persistedCatchUpRow], cursor: 'cur-11', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }],
+    streamPages: [],
+  });
+
+  const mail2 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    provider: fx2.provider,
+    doorbell: {
+      list: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      listCached: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+    now: () => nowMs,
+  });
+  t.after(() => mail2.stop().catch(() => {}));
+
+  mail2.start();
+  const gotBoth = await waitFor(() => fx2.nacks.length >= 2);
+  assert.equal(gotBoth, true, 'expected both persisted-catchup ingest NACK and departed-recipient drain NACK');
+  await new Promise((r) => setTimeout(r, 40));
+
+  const byFile = new Map(fx2.nacks.map((n) => [n.filename, n]));
+  assert.equal(byFile.get(persistedCatchUpRow.filename)?.reason, 'no_live_session');
+  assert.equal(byFile.get(persistedCatchUpRow.filename)?.detail, 'recipient_not_on_doorbell_ingest');
+  assert.equal(byFile.get(preStagedRow.filename)?.reason, 'no_live_session');
+  assert.equal(byFile.get(preStagedRow.filename)?.detail, 'recipient_not_on_doorbell_drain');
+  assert.equal(fx2.nacks.length, 2, 'NACKs must be deduped');
+});
+
+// Boundary B: persisted-cursor restart delivers decision-<hash>.json during catchup -> delivery-ack,
+// while cold-start (cursor === null) still skips decision-<hash>.json before stream opens.
+test('Boundary B: persisted-cursor restart delivers decision-<hash>.json in catchup and sends delivery-ack while cold-start still skips pre-stream history', async (t) => {
+  const base = tmpDir(t, 'nlc-mail-restart-b-');
+  const plugsDir = path.join(base, 'plugs');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugsDir, 'mockrt-plug.cjs'),
+    'module.exports = { desktop: { receivedInput: (row, marker) => typeof row.text === "string" && row.text.includes(marker) } };',
+  );
+
+  const stateRoot = path.join(base, 'state');
+  const receiptFile = path.join(base, 'transcript.jsonl');
+  fs.writeFileSync(receiptFile, '');
+  const deliveryFile = path.join(stateRoot, 'mail', 'delivery.json');
+  const st = createState(deliveryFile, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  const snap = st.load();
+  st.save({ ...snap, owner: 'push', generation: 1, cursor: 'cur-20' });
+
+  const decisionRow = makeRow(21, { recipientId: AGENT_LIVE, cursor: 'cur-21' });
+  const expectedMarker = markerFor(decisionRow.recipientId, decisionRow.filename, decisionRow.digest);
+  const bell = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile, registeredAt: '2026-12-26T10:00:00.000Z' }];
+
+  const rung = [];
+  const fx = makeFakeProvider({
+    catchUpPages: [{ events: [decisionRow], cursor: 'cur-21', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }],
+    streamPages: [],
+  });
+
+  const mail = createNodeMail({
+    stateRoot,
+    credential: {},
+    provider: fx.provider,
+    plugsDirs: [plugsDir],
+    watchDebounceMs: 10,
+    doorbell: {
+      list: () => bell,
+      listCached: () => bell,
+      ring: async (packet) => {
+        rung.push(packet);
+        fs.appendFileSync(receiptFile, JSON.stringify({ timestamp: '2026-12-26T12:01:00.000Z', text: packet.message }) + '\n');
+        return { ok: true };
+      },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail.stop().catch(() => {}));
+
+  mail.start();
+  const acked = await waitFor(() => fx.acks.some((a) => a.marker === expectedMarker));
+  assert.equal(acked, true, 'decision-<hash>.json arriving in persisted-cursor catchup must be rung and delivery-acked');
+  assert.equal(rung.length, 1);
+
+  // Contrast: fresh install (cursor === null) must NOT ring decision-<hash>.json during initial catchup.
+  const coldRoot = path.join(base, 'cold-state');
+  const coldRung = [];
+  let allowStream = false;
+  const fxCold = makeFakeProvider({
+    catchUpPages: [{ events: [decisionRow], cursor: 'cur-21', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }],
+    streamPages: [],
+    onStreamOpen: () => { allowStream = true; },
+  });
+  const coldMail = createNodeMail({
+    stateRoot: coldRoot,
+    credential: {},
+    provider: fxCold.provider,
+    plugsDirs: [plugsDir],
+    doorbell: {
+      list: () => bell,
+      listCached: () => bell,
+      ring: async (packet) => { coldRung.push(packet); return { ok: true }; },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => coldMail.stop().catch(() => {}));
+
+  coldMail.start();
+  await waitFor(() => allowStream);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(coldRung.length, 0, 'fresh install (cursor === null) must skip pre-stream decision-<hash>.json');
+});
+
+// Boundary C: exit-3 and SIGTERM uncertain submits attach watchRecord + armStall
+// -> transcript receipt triggers delivery-ack; missing receipt triggers stall -> delivery-nack.
+test('Boundary C: exit-3 and SIGTERM uncertain submits arm watchRecord and stall timer for delivery-ack and delivery-nack', async (t) => {
+  const base = tmpDir(t, 'nlc-mail-exit3-c-');
+  const plugsDir = path.join(base, 'plugs');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugsDir, 'mockrt-plug.cjs'),
+    'module.exports = { desktop: { receivedInput: (row, marker) => typeof row.text === "string" && row.text.includes(marker) } };',
+  );
+
+  // C1: exitCode: 3 -> never appears in transcript -> stall timer fires delivery-nack.
+  const stateRoot1 = path.join(base, 'state1');
+  const receipt1 = path.join(base, 'receipt1.jsonl');
+  fs.writeFileSync(receipt1, '');
+  const bell1 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt1, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const row1 = makeRow(31, { recipientId: AGENT_LIVE, cursor: 'cur-31' });
+  const fx1 = makeFakeProvider({
+    catchUpPages: [],
+    streamPages: [{ events: [row1], cursor: 'cur-31' }],
+  });
+
+  const mail1 = createNodeMail({
+    stateRoot: stateRoot1,
+    credential: {},
+    provider: fx1.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 35,
+    watchDebounceMs: 10,
+    inspectSessionState: async () => 'idle',
+    doorbell: {
+      list: () => bell1,
+      listCached: () => bell1,
+      ring: async () => ({ ok: false, exitCode: 3, signal: null, error: 'uncertain exit 3' }),
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail1.stop().catch(() => {}));
+
+  mail1.start();
+  const gotNack1 = await waitFor(() => fx1.nacks.some((n) => n.filename === row1.filename), 2500);
+  assert.equal(gotNack1, true, 'exit-3 uncertain submit must arm stall timer and emit delivery-nack when unreceived');
+  assert.equal(fx1.nacks.find((n) => n.filename === row1.filename).reason, 'agent_cannot_start_turn');
+
+  // C2: SIGTERM -> transcript receives marker shortly after -> watchRecord signs it and triggers delivery-ack!
+  const stateRoot2 = path.join(base, 'state2');
+  const receipt2 = path.join(base, 'receipt2.jsonl');
+  fs.writeFileSync(receipt2, '');
+  const bell2 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt2, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const row2 = makeRow(32, { recipientId: AGENT_LIVE, cursor: 'cur-32' });
+  const expectedMarker2 = markerFor(row2.recipientId, row2.filename, row2.digest);
+  const fx2 = makeFakeProvider({
+    catchUpPages: [],
+    streamPages: [{ events: [row2], cursor: 'cur-32' }],
+  });
+
+  const mail2 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    provider: fx2.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 500,
+    watchDebounceMs: 10,
+    doorbell: {
+      list: () => bell2,
+      listCached: () => bell2,
+      ring: async (packet) => {
+        setTimeout(() => {
+          fs.appendFileSync(receipt2, JSON.stringify({ timestamp: '2026-12-26T12:02:00.000Z', text: packet.message }) + '\n');
+        }, 25);
+        return { ok: false, exitCode: null, signal: 'SIGTERM', error: 'killed on timeout' };
+      },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail2.stop().catch(() => {}));
+
+  mail2.start();
+  const gotAck2 = await waitFor(() => fx2.acks.some((a) => a.marker === expectedMarker2), 2500);
+  assert.equal(gotAck2, true, 'SIGTERM uncertain submit must watch transcript and emit delivery-ack when marker arrives');
+  assert.equal(fx2.nacks.length, 0, 'receipt-confirmed SIGTERM submit must not emit delivery-nack');
+});
+
+// Boundary D: restarted uncertain row with persisted attemptedAt triggers delivery-nack
+// (both when elapsed >= blockedStallMs and when elapsed < blockedStallMs via remaining-time timer).
+test('Boundary D: restarted uncertain rows with persisted attemptedAt emit delivery-nack without waiting 10 minutes', async (t) => {
+  const base = tmpDir(t, 'nlc-mail-uncertain-d-');
+  const plugsDir = path.join(base, 'plugs');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugsDir, 'mockrt-plug.cjs'),
+    'module.exports = { desktop: { receivedInput: () => false } };',
+  );
+
+  // D1: elapsed >= blockedStallMs -> immediate delivery-nack on reconcile observe().
+  const stateRoot1 = path.join(base, 'state1');
+  const receipt1 = path.join(base, 'receipt1.jsonl');
+  fs.writeFileSync(receipt1, '');
+  const now1 = Date.now();
+  const row1 = makeRow(41, { recipientId: AGENT_LIVE, cursor: 'cur-41' });
+  const deliveryFile1 = path.join(stateRoot1, 'mail', 'delivery.json');
+  const st1 = createState(deliveryFile1, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  st1.save({
+    ...st1.load(),
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-41',
+    rows: {
+      [identity(row1)]: {
+        row: row1,
+        status: 'uncertain',
+        owner: 'push',
+        generation: 1,
+        attemptedAt: now1 - 90_000, // 90s ago (> 60s stall threshold, < 10m grace)
+        nativeBinding: { agentId: AGENT_LIVE, sessionId: SESSION_1, runtime: 'mockrt', nativeSessionId: SESSION_1, nativeTranscriptPath: receipt1 },
+      },
+    },
+  });
+
+  const bell1 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt1, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const fx1 = makeFakeProvider();
+  const mail1 = createNodeMail({
+    stateRoot: stateRoot1,
+    credential: {},
+    provider: fx1.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 60_000,
+    now: () => now1,
+    inspectSessionState: async () => 'idle',
+    doorbell: { list: () => bell1, listCached: () => bell1, ring: async () => ({ ok: true }) },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail1.stop().catch(() => {}));
+
+  mail1.start();
+  const gotImmediate = await waitFor(() => fx1.nacks.some((n) => n.filename === row1.filename), 2000);
+  assert.equal(gotImmediate, true, 'restarted uncertain row past blockedStallMs must emit delivery-nack immediately on reconcile');
+  assert.equal(fx1.nacks.find((n) => n.filename === row1.filename).reason, 'agent_cannot_start_turn');
+
+  // D2: elapsed < blockedStallMs -> arms remaining-time timer and emits delivery-nack when remaining window elapses.
+  const stateRoot2 = path.join(base, 'state2');
+  const receipt2 = path.join(base, 'receipt2.jsonl');
+  fs.writeFileSync(receipt2, '');
+  const now2 = Date.now();
+  const row2 = makeRow(42, { recipientId: AGENT_LIVE, cursor: 'cur-42' });
+  const deliveryFile2 = path.join(stateRoot2, 'mail', 'delivery.json');
+  const st2 = createState(deliveryFile2, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  st2.save({
+    ...st2.load(),
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-42',
+    rows: {
+      [identity(row2)]: {
+        row: row2,
+        status: 'uncertain',
+        owner: 'push',
+        generation: 1,
+        attemptedAt: now2 - 40, // 40ms elapsed out of 80ms stall window -> ~40ms left
+        nativeBinding: { agentId: AGENT_LIVE, sessionId: SESSION_1, runtime: 'mockrt', nativeSessionId: SESSION_1, nativeTranscriptPath: receipt2 },
+      },
+    },
+  });
+
+  const bell2 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt2, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const fx2 = makeFakeProvider();
+  const mail2 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    provider: fx2.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 80,
+    inspectSessionState: async () => 'idle',
+    doorbell: { list: () => bell2, listCached: () => bell2, ring: async () => ({ ok: true }) },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail2.stop().catch(() => {}));
+
+  mail2.start();
+  const gotDelayed = await waitFor(() => fx2.nacks.some((n) => n.filename === row2.filename), 2000);
+  assert.equal(gotDelayed, true, 'restarted uncertain row within blockedStallMs must arm remaining-time stall timer and emit delivery-nack');
+});
+
+// Boundary E: claude-desktop-session.cjs deliverToSession detects explicit JSON error/rejection frames
+// with notSubmitted: true and sanitized non-secret error message, while clean 0-byte half-open sockets still succeed.
+test('Boundary E: deliverToSession rejects explicit JSON error/rejection socket frames with notSubmitted: true and preserves clean half-open sockets', async (t) => {
+  const dir = tmpDir(t, 'nlc-claude-socket-reject-');
+  const socketPath = process.platform === 'win32'
+    ? '\\\\.\\pipe\\LOCAL\\cc-rej-' + crypto.randomBytes(8).toString('hex')
+    : path.join(dir, 'cc-rej-' + crypto.randomBytes(4).toString('hex') + '.sock');
+
+  const sessionsDir = path.join(dir, '.claude', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const procStart = '134419391583791121';
+  const pidDomain = process.platform + ':reject-test';
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
+    pid: process.pid,
+    sessionId: SESSION_1,
+    cwd: dir,
+    startedAt: Date.now(),
+    procStart,
+    version: '2.1.355',
+    peerProtocol: 1,
+    kind: 'interactive',
+    entrypoint: 'claude-desktop',
+    hostSessionId: HOST_ID,
+    pidDomain,
+    messagingSocketPath: socketPath,
+    name: 'Worker',
+    status: 'idle',
+  }));
+  const digest = crypto.createHash('sha256').update(socketPath.toLowerCase()).digest('hex');
+  fs.writeFileSync(path.join(sessionsDir, process.pid + '.' + digest + '.key'), JSON.stringify({
+    peerToken: PEER_TOKEN,
+    procStartFt: procStart,
+    pidDomain,
+  }));
+  const record = claudeSession.liveSessions({ homeDir: dir, env: {} })[0];
+
+  const cases = [
+    { label: 'ok:false', reply: JSON.stringify({ ok: false, error: `cross_session_denied token=${PEER_TOKEN}` }) + '\n', expectMatch: /cross_session_denied/ },
+    { label: 'type:error', reply: JSON.stringify({ type: 'error', message: 'Bearer secret-abc-123 auth rejected' }) + '\n', expectMatch: /auth rejected/ },
+    { label: 'status:rejected', reply: JSON.stringify({ status: 'rejected', reason: 'session_busy_refused' }) + '\n', expectMatch: /session_busy_refused/ },
+    { label: 'status:held without trailing newline', reply: JSON.stringify({ status: 'held', reason: 'inbound_held_by_policy' }), expectMatch: /inbound_held_by_policy/ },
+  ];
+
+  for (const c of cases) {
+    await assert.rejects(
+      claudeSession.deliverToSession(record, 'wake payload', { homeDir: dir, env: {} }, {
+        halfOpenGraceMs: 60,
+        connect: () => {
+          const s = new EventEmitter();
+          s.setTimeout = () => {};
+          s.destroy = () => {};
+          s.end = () => {
+            process.nextTick(() => {
+              s.emit('finish');
+              s.emit('data', Buffer.from(c.reply, 'utf8'));
+              s.emit('end');
+              s.emit('close');
+            });
+          };
+          process.nextTick(() => s.emit('connect'));
+          return s;
+        },
+      }),
+      (err) => {
+        assert.equal(err.notSubmitted, true, `${c.label}: rejection must set notSubmitted: true`);
+        assert.match(err.message, c.expectMatch, `${c.label}: sanitized reason must be surfaced`);
+        assert.equal(err.message.includes(PEER_TOKEN), false, `${c.label}: must never leak peerToken`);
+        assert.equal(err.message.includes('secret-abc-123'), false, `${c.label}: must never leak Bearer secret`);
+        return true;
+      },
+    );
+  }
+
+  // Real local socket/named-pipe returning JSON error frame upon receiving the newline-delimited auth+user frames.
+  const server = net.createServer({ allowHalfOpen: true }, (sock) => {
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      if (buf.split('\n').length >= 3) {
+        sock.end(JSON.stringify({ ok: false, error: 'policy_hold_active' }) + '\n');
+      }
+    });
+    sock.on('error', () => {});
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(() => new Promise((done) => server.close(done)));
+
+  await assert.rejects(
+    claudeSession.deliverToSession(record, 'wake over real pipe', { homeDir: dir, env: {} }, { halfOpenGraceMs: 100 }),
+    (err) => err.notSubmitted === true && /policy_hold_active/.test(err.message),
+  );
+
+  // Clean 0-byte half-open socket still resolves { submitted: true }.
+  const cleanHalfOpen = await claudeSession.deliverToSession(record, 'clean half-open', { homeDir: dir, env: {} }, {
+    halfOpenGraceMs: 30,
+    connect: () => {
+      const s = new EventEmitter();
+      s.setTimeout = () => {};
+      s.destroy = () => {};
+      s.end = () => { process.nextTick(() => s.emit('finish')); };
+      process.nextTick(() => s.emit('connect'));
+      return s;
+    },
+  });
+  assert.deepEqual(cleanHalfOpen, { submitted: true });
+
+  // Benign {"ok":true} reply also resolves { submitted: true }.
+  const benignAck = await claudeSession.deliverToSession(record, 'benign ack', { homeDir: dir, env: {} }, {
+    halfOpenGraceMs: 30,
+    connect: () => {
+      const s = new EventEmitter();
+      s.setTimeout = () => {};
+      s.destroy = () => {};
+      s.end = () => {
+        process.nextTick(() => {
+          s.emit('finish');
+          s.emit('data', Buffer.from('{"ok":true}\n', 'utf8'));
+          s.emit('end');
+          s.emit('close');
+        });
+      };
+      process.nextTick(() => s.emit('connect'));
+      return s;
+    },
+  });
+  assert.deepEqual(benignAck, { submitted: true });
+});
+
+// Boundary F: connection-<thisSourceId> single unambiguous live Claude Desktop session fallback in sessionAgents() & wakeAgent(),
+// fail-closed on 0 or 2+ sessions (triggering delivery-nack no_live_session), and explicit binding precedence.
+test('Boundary F: single unambiguous live Claude Desktop session maps connection-<thisSourceId>, while 0/2+ sessions fail closed with delivery-nack and explicit binding wins', async (t) => {
+  const SOURCE_ID = 'source_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const CONN_AGENT = 'connection-' + SOURCE_ID;
+  const SESSION_A = '66666666-6666-4666-8666-666666666666';
+  const SESSION_B = '77777777-7777-4777-8777-777777777777';
+  const OTHER_AGENT = '88888888-8888-4888-8888-888888888888';
+
+  const makeSocketPath = (dir, tag) => (process.platform === 'win32'
+    ? '\\\\.\\pipe\\LOCAL\\cc-conn-' + tag + '-' + crypto.randomBytes(6).toString('hex')
+    : path.join(dir, 'cc-conn-' + tag + '-' + crypto.randomBytes(4).toString('hex') + '.sock'));
+
+  const writeCred = (dir) => {
+    const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
+    fs.mkdirSync(credsDir, { recursive: true });
+    fs.writeFileSync(path.join(credsDir, 'nlc-central-installation.json'), JSON.stringify({
+      runtimeExchangeUrl: 'https://central.example/runtime/event',
+      runtimeInstallationToken: 'tok-test',
+      localPrincipalDigest: 'a'.repeat(64),
+      sourceId: SOURCE_ID,
+    }));
+    return credsDir;
+  };
+
+  const writeLive = (dir, { pid, sessionId, socketPath }) => {
+    const sessionsDir = path.join(dir, '.claude', 'sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const procStart = '134419391583791121';
+    const pidDomain = process.platform + ':conn-fallback-test';
+    fs.writeFileSync(path.join(sessionsDir, pid + '.json'), JSON.stringify({
+      pid,
+      sessionId,
+      cwd: dir,
+      startedAt: Date.now(),
+      procStart,
+      version: '2.1.355',
+      peerProtocol: 1,
+      kind: 'interactive',
+      entrypoint: 'claude-desktop',
+      hostSessionId: HOST_ID,
+      pidDomain,
+      messagingSocketPath: socketPath,
+      name: 'Fresh Session',
+      status: 'idle',
+    }));
+    const digest = crypto.createHash('sha256').update(socketPath.toLowerCase()).digest('hex');
+    fs.writeFileSync(path.join(sessionsDir, pid + '.' + digest + '.key'), JSON.stringify({
+      peerToken: PEER_TOKEN,
+      procStartFt: procStart,
+      pidDomain,
+    }));
+  };
+
+  // 1) Single unambiguous live Claude Desktop session + sourceId known + no explicit binding -> sessionAgents() includes connection-<sourceId> and wakeAgent delivers!
+  const dir1 = tmpDir(t, 'nlc-conn-single-');
+  const state1 = path.join(dir1, 'state');
+  const sock1 = makeSocketPath(dir1, 'single');
+  writeCred(dir1);
+  writeLive(dir1, { pid: process.pid, sessionId: SESSION_A, socketPath: sock1 });
+
+  const listed1 = claudeSession.sessionAgents({ homeDir: dir1, env: {}, stateRoot: state1, isAlive: () => true });
+  assert.equal(listed1.length, 1, 'single live unbound session must map to connection-<sourceId>');
+  assert.equal(listed1[0].agentId, CONN_AGENT);
+  assert.equal(listed1[0].sessionId, SESSION_A);
+
+  const received = [];
+  const srv = net.createServer((sock) => {
+    let text = '';
+    sock.on('data', (c) => { text += c; });
+    sock.on('end', () => {
+      const [, frame] = text.split('\n');
+      if (frame) received.push(JSON.parse(frame));
+      sock.end();
+    });
+    sock.on('error', () => {});
+  });
+  await new Promise((resolve) => srv.listen(sock1, resolve));
+  t.after(() => new Promise((done) => srv.close(done)));
+
+  const woke = await claudeSession.wakeAgent(
+    { agentId: CONN_AGENT, message: 'wake fresh single session' },
+    { homeDir: dir1, env: {}, stateRoot: state1 },
+    { isAlive: () => true, fetchBindings: async () => null },
+  );
+  assert.equal(woke.submitted, true);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].message.content, 'wake fresh single session');
+
+  // 1b) Do NOT steal a single session already explicitly bound to a different permanent agent.
+  const creds1 = path.join(dir1, '.claude', 'nlc-central-v2', 'credentials');
+  fs.writeFileSync(path.join(creds1, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: {
+      [OTHER_AGENT]: { id: OTHER_AGENT, runtime: 'claude', linkedSessionId: SESSION_A, updatedAt: new Date().toISOString() },
+    },
+  }));
+  const listedOther = claudeSession.sessionAgents({ homeDir: dir1, env: {}, stateRoot: state1, isAlive: () => true });
+  assert.deepEqual(listedOther.map((r) => r.agentId), [OTHER_AGENT], 'must not steal a session explicitly bound to another permanent agent');
+
+  // 2) 0 live sessions -> fail-closed (empty list).
+  const dir0 = tmpDir(t, 'nlc-conn-zero-');
+  writeCred(dir0);
+  assert.deepEqual(claudeSession.sessionAgents({ homeDir: dir0, env: {}, stateRoot: path.join(dir0, 'state'), isAlive: () => true }), []);
+
+  // 3) 2+ ambiguous live sessions with no explicit binding -> fail-closed (connection-<sourceId> NOT bound) -> live mail emits delivery-nack no_live_session!
+  const dir2 = tmpDir(t, 'nlc-conn-two-');
+  const state2 = path.join(dir2, 'state');
+  writeCred(dir2);
+  writeLive(dir2, { pid: 10001, sessionId: SESSION_A, socketPath: makeSocketPath(dir2, 'a') });
+  writeLive(dir2, { pid: 10002, sessionId: SESSION_B, socketPath: makeSocketPath(dir2, 'b') });
+  const listedAmbig = claudeSession.sessionAgents({ homeDir: dir2, env: {}, stateRoot: state2, isAlive: () => true });
+  assert.equal(listedAmbig.some((r) => r.agentId === CONN_AGENT), false, '2+ ambiguous live sessions must NOT guess connection-<sourceId>');
+
+  // Prove end-to-end that mail for unadmitted connection-<sourceId> emits delivery-nack no_live_session.
+  const mailRow = makeRow(61, { recipientId: CONN_AGENT, cursor: 'cur-61' });
+  const fxAmbig = makeFakeProvider({
+    catchUpPages: [],
+    streamPages: [{ events: [mailRow], cursor: 'cur-61' }],
+  });
+  const mailAmbig = createNodeMail({
+    stateRoot: state2,
+    credential: {},
+    provider: fxAmbig.provider,
+    doorbell: {
+      list: () => listedAmbig.map((r) => ({ ...r, plug: 'claude', registeredAt: '2026-12-26T10:00:00.000Z' })),
+      listCached: () => listedAmbig.map((r) => ({ ...r, plug: 'claude', registeredAt: '2026-12-26T10:00:00.000Z' })),
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mailAmbig.stop().catch(() => {}));
+  mailAmbig.start();
+  const gotAmbigNack = await waitFor(() => fxAmbig.nacks.some((n) => n.recipientId === CONN_AGENT && n.reason === 'no_live_session'));
+  assert.equal(gotAmbigNack, true, 'unadmitted connection-<sourceId> under 2+ ambiguous sessions must emit delivery-nack no_live_session');
+
+  // 4) Explicit connection-<sourceId> binding present among 2 live sessions -> explicit binding still wins!
+  const creds2 = path.join(dir2, '.claude', 'nlc-central-v2', 'credentials');
+  fs.writeFileSync(path.join(creds2, 'agent-records.json'), JSON.stringify({
+    version: 1,
+    agents: {
+      [CONN_AGENT]: { id: CONN_AGENT, runtime: 'claude', linkedSessionId: SESSION_B, updatedAt: new Date().toISOString() },
+    },
+  }));
+  const listedExplicit = claudeSession.sessionAgents({ homeDir: dir2, env: {}, stateRoot: state2, isAlive: () => true });
+  assert.equal(listedExplicit.length, 1);
+  assert.equal(listedExplicit[0].agentId, CONN_AGENT);
+  assert.equal(listedExplicit[0].sessionId, SESSION_B, 'explicit connection-<sourceId> binding must win');
+});

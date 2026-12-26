@@ -297,9 +297,53 @@ function sessionKey(record, where = {}) {
 
 function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
 
+function sanitizeSocketReason(raw, secretToken = '') {
+  let text = typeof raw === 'string' ? raw : '';
+  if (!text) return 'rejected';
+  if (secretToken && text.includes(secretToken)) text = text.split(secretToken).join('[redacted]');
+  text = text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/Bearer\s+[^\s"',;]+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{6,}){0,2})\b/g, '[redacted]')
+    .replace(/\b(?:token|secret|password|passwd|api[_-]?key)\s*[:=]\s*[^\s"',;}]+/gi, '[redacted]')
+    .replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^\\/\s"',;]+(?:[\\/][^\s"',;]+)*/gi, '[user-path]')
+    .replace(/[^\x20-\x7E]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text ? text.slice(0, 160) : 'rejected';
+}
+
+function parseSocketRejection(rawText, secretToken = '') {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const lines = rawText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+    const rejected = obj.ok === false
+      || obj.type === 'error'
+      || Boolean(obj.error)
+      || obj.status === 'rejected'
+      || obj.status === 'held';
+    if (!rejected) continue;
+    const rawDetail = (typeof obj.error === 'string' && obj.error)
+      || (obj.error && typeof obj.error === 'object' && (obj.error.message || obj.error.code))
+      || (typeof obj.reason === 'string' && obj.reason)
+      || (typeof obj.message === 'string' && obj.message)
+      || (typeof obj.code === 'string' && obj.code)
+      || (typeof obj.status === 'string' && obj.status)
+      || 'rejected';
+    const code = typeof obj.code === 'string' && /^[A-Z0-9_.-]{1,64}$/i.test(obj.code)
+      ? obj.code
+      : 'CLAUDE_SOCKET_REJECTED';
+    return { reason: sanitizeSocketReason(String(rawDetail), secretToken), code };
+  }
+  return null;
+}
+
 // Writes the message to the live session: the auth line, then one user frame, to the socket the record names. Resolves only when the whole
 // write was handed to the socket and it closed cleanly (or flushed cleanly across a brief half-open Unix socket grace window); a failure before
-// connect says notSubmitted: true so nothing is believed sent.
+// connect or an explicit JSON error/rejection frame from the socket says notSubmitted: true so nothing is believed sent.
 function deliverToSession(record, message, where = {}, { connect = net.connect, timeoutMs = 5000, halfOpenGraceMs = DEFAULT_HALF_OPEN_GRACE_MS } = {}) {
   let diag;
   try { diag = sessionKeyDiagnostic(record, where); } catch { diag = { token: null, reason: 'invalid_key_json' }; }
@@ -317,14 +361,42 @@ function deliverToSession(record, message, where = {}, { connect = net.connect, 
   const bytes = JSON.stringify({ type: 'auth', token }) + '\n' + JSON.stringify(frame) + '\n';
   if (Buffer.byteLength(bytes) > 256 * 1024) return Promise.reject(refuse('The message is too large for a Claude session.'));
   return new Promise((resolve, reject) => {
+    const MAX_REPLY_BYTES = 4096;
     let connected = false, submitted = false, done = false, graceTimer = null;
+    const replyChunks = [];
+    let replyBytes = 0;
     const socket = connect(record.messagingSocketPath);
     const finish = (error) => {
       if (done) return; done = true;
       if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
       try { socket.destroy(); } catch { /* closed */ }
-      if (error) { error.notSubmitted = !submitted; reject(error); } else resolve({ submitted: true });
+      if (error) {
+        if (typeof error.notSubmitted !== 'boolean') error.notSubmitted = !submitted;
+        reject(error);
+      } else {
+        resolve({ submitted: true });
+      }
     };
+    const inspectReply = () => {
+      if (done || replyBytes === 0) return false;
+      const rejection = parseSocketRejection(Buffer.concat(replyChunks).toString('utf8'), token);
+      if (!rejection) return false;
+      const err = refuse('Claude session rejected delivery: ' + rejection.reason);
+      err.code = rejection.code;
+      finish(err);
+      return true;
+    };
+    socket.on('data', (chunk) => {
+      if (done || replyBytes >= MAX_REPLY_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      const remaining = MAX_REPLY_BYTES - replyBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      if (slice.length > 0) {
+        replyChunks.push(slice);
+        replyBytes += slice.length;
+      }
+      inspectReply();
+    });
     socket.setTimeout(timeoutMs, () => {
       const err = new Error(connected ? 'Claude submission outcome unknown (ETIMEDOUT)' : 'The Claude messaging socket timed out before connecting (ETIMEDOUT).');
       err.code = 'ETIMEDOUT';
@@ -344,10 +416,14 @@ function deliverToSession(record, message, where = {}, { connect = net.connect, 
     socket.once('finish', () => {
       if (done || !submitted) return;
       const grace = Number.isFinite(halfOpenGraceMs) && halfOpenGraceMs >= 0 ? halfOpenGraceMs : DEFAULT_HALF_OPEN_GRACE_MS;
-      graceTimer = setTimeout(() => { graceTimer = null; finish(null); }, grace);
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (!inspectReply()) finish(null);
+      }, grace);
       if (typeof graceTimer.unref === 'function') graceTimer.unref();
     });
-    socket.once('close', () => finish(null));
+    socket.once('end', () => { inspectReply(); });
+    socket.once('close', () => { if (!inspectReply()) finish(null); });
   });
 }
 
@@ -684,6 +760,31 @@ function transcriptOf(record, where = {}) {
   return null;
 }
 
+function sourceIdFromCredentialFile(file) {
+  const doc = readJson(file);
+  if (!doc || typeof doc !== 'object') return null;
+  const raw = typeof doc.sourceId === 'string' ? doc.sourceId.trim() : '';
+  if (!raw) return null;
+  const agentId = raw.startsWith('connection-') ? raw : 'connection-' + raw;
+  return isValidAgentId(agentId) ? agentId : null;
+}
+
+function localSourceAgentId(record, where = {}) {
+  if (record) {
+    const ownDir = configDirForRecord(record, where);
+    if (ownDir) {
+      const own = sourceIdFromCredentialFile(path.join(ownDir, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json'));
+      if (own) return own;
+    }
+  }
+  const found = new Set();
+  for (const file of credentialFiles(where)) {
+    const candidate = sourceIdFromCredentialFile(file);
+    if (candidate) found.add(candidate);
+  }
+  return found.size === 1 ? [...found][0] : null;
+}
+
 // The desktop agents this computer can wake from its live sessions alone: one row per permanent agent, the session that agent is linked to now
 // (an agent named by two live sessions is ambiguous and offered by neither).
 function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, isAlive = alive } = {}) {
@@ -697,6 +798,20 @@ function sessionAgents({ homeDir = os.homedir(), env = process.env, stateRoot, i
     const agentId = resolvedAgentForSession(record.sessionId, answers, localMap, doorbellMap);
     if (!isValidAgentId(agentId)) continue;
     byAgent.set(agentId, [...(byAgent.get(agentId) || []), record]);
+  }
+  // When a previously bound session exited and a single fresh live session exists locally without an explicit binding
+  // (nor bound to another permanent agent), advertise connection-<thisSourceId> on the Doorbell so mail wakes it cleanly.
+  // Fail-closed when 0 or >=2 live sessions exist.
+  if (sessions.length === 1) {
+    const sole = sessions[0];
+    const connAgentId = localSourceAgentId(sole, { homeDir, env });
+    if (connAgentId && !byAgent.has(connAgentId)) {
+      const existingForSole = resolvedAgentForSession(sole.sessionId, answers, localMap, doorbellMap);
+      if (!existingForSole || existingForSole === sole.sessionId) {
+        if (existingForSole === sole.sessionId) byAgent.delete(sole.sessionId);
+        byAgent.set(connAgentId, [sole]);
+      }
+    }
   }
   const rows = [];
   for (const [agentId, records] of byAgent) {
@@ -809,6 +924,16 @@ async function resolveLiveSession(agentId, where = {}, options = {}) {
   matched = matchAll(next);
   if (matched.length === 1) return { record: matched[0], ambiguous: false, sessions };
   if (matched.length > 1) return { record: null, ambiguous: true, sessions };
+  if (sessions.length === 1) {
+    const sole = sessions[0];
+    const connAgentId = localSourceAgentId(sole, { homeDir, env });
+    if (connAgentId && connAgentId === agentId) {
+      const existingForSole = resolvedAgentForSession(sole.sessionId, next, localMap, doorbellMap);
+      if (!existingForSole || existingForSole === sole.sessionId) {
+        return { record: sole, ambiguous: false, sessions };
+      }
+    }
+  }
   return { record: null, ambiguous: false, sessions };
 }
 
