@@ -65,6 +65,9 @@ Section "Install NLC Node"
   ; Launch at login for this user only.
   WriteRegStr HKCU "${RUN_KEY}" "NLC Node" '"$INSTDIR\NLC Node.exe" --background'
 
+  ; Installing is a deliberate start: an earlier Quit (or the Stop above) must not keep the new copy off.
+  Delete "$LOCALAPPDATA\NLC Node\user-stopped.json"
+
   ; Start again by itself if it ever stops: the Host registers its own per-user task (removed again on uninstall).
   nsExec::ExecToStack '"$INSTDIR\NLC Node Host.exe" --install-supervision'
   Pop $0

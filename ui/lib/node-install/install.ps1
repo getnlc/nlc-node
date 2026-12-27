@@ -87,6 +87,8 @@ function Install-NlcNode {
     [IO.File]::WriteAllText((Join-Path $InstallDir 'install.complete'), "nlc-node.install/v1`r`n")
     # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.
     [IO.File]::WriteAllText((Join-Path $StateDir 'installed-build.txt'), "$want`n")
+    # Installing is a deliberate start: an earlier Quit (or the Stop just above) must not keep the new copy off.
+    Remove-Item -LiteralPath (Join-Path $StateDir 'user-stopped.json') -Force -ErrorAction SilentlyContinue
 
     Say '3/5  Setting it to start when you log in...'
     New-ItemProperty -Path $RunKey -Name 'NLC Node' -Value ('"{0}" --background' -f $Launcher) -PropertyType String -Force | Out-Null
@@ -141,7 +143,8 @@ function Install-NlcNode {
     if ($env:NLC_NODE_NO_OPEN -ne '1' -and -not $paired) {
       Start-Process "http://127.0.0.1:$port/"
       Say ''
-      Say 'The NLC Node window is open. Type the code (or paste the link) your assistant gave you, then click Connect.'
+      Say 'The NLC Node window is open. To finish, open NLC Central, go to Installations, and press Allow on your NLC card, where this computer shows wants to connect.'
+      Say 'Only if you were given a code or link, type it in the window and click Connect instead.'
     }
     Say ''
     Say 'NLC Node is installed and running. It starts by itself when you log in.'

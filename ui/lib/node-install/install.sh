@@ -99,6 +99,8 @@ main() {
   printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
   # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.
   printf '%s\n' "$WANT" > "$BASE/installed-build.txt"
+  # Installing is a deliberate start: an earlier Quit (or the Stop just above) must not keep the new copy off.
+  rm -f "$BASE/user-stopped.json"
 
   say "3/5  Setting it to start when you log in..."
   if command -v launchctl >/dev/null 2>&1; then
