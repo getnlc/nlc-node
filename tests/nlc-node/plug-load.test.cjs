@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3: the Node host is a single-executable bundle whose own require loads only built-in modules, so require(plug.file) on a plug in the
+// the Node host is a single-executable bundle whose own require loads only built-in modules, so require(plug.file) on a plug in the
 // install folder fails there without a word (found 30 Nov on the PC: the receiver reported "no Central connection credential" while one existed).
 // A plug is loaded through loadPlug (module.createRequire), which works in the bundle and in plain Node.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');

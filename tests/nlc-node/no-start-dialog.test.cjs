@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3 (30 Nov 11:13 AM SGT, the owner's PC showed "NLC Node could not start. Please try again."): the Node never raises a window when its host is
+// the Node never raises a window when its host is
 // slow to become ready. It records the failure in launch-failure.json in its state folder, and the host reaches ready without waiting for the mail receiver.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createCentralConnector } = require('../../lib/nlc-node/central.cjs');

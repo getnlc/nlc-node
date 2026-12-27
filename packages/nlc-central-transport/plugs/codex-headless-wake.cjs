@@ -1,5 +1,5 @@
 'use strict';
-// NN2-2026-12-04-02: how an enrolled headless Codex worker is woken by NLC Node's Doorbell. The Doorbell runs this file with the wake packet on stdin
+// how an enrolled headless Codex worker is woken by NLC Node's Doorbell. The Doorbell runs this file with the wake packet on stdin
 // ({agentId, message, metadata}). It hands the message to the computer's installed desktop ingress, which launches the worker's own session
 // (launchHeadless: placement checked, one launch at a time, nothing submitted while the worker is busy). It has no requires beyond Node's own, so the plug can
 // write it to disk for a real node program to run. It exits 0 only when the worker accepted the message; any other exit means nothing was submitted.

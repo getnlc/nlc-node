@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3 (the PC): a computer's desktop agents are woken by the Doorbell. Node holds no runtime names: each plug lists the agents it
+// a computer's desktop agents are woken by the Doorbell. Node holds no runtime names: each plug lists the agents it
 // can wake (desktop.agents) and Node registers them, event-driven (when the receiver starts and whenever it asks for its directory), never on a timer.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createCentralConnector } = require('../../lib/nlc-node/central.cjs');

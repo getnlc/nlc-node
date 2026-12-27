@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-24-02: End-to-end regression suite for macOS wake hardening, exit-code/notSubmitted semantics,
+// End-to-end regression suite for macOS wake hardening, exit-code/notSubmitted semantics,
 // attemptedAt non-stranding, /runtime/agentmail/blocked reporting, inode-aware doorbell cache + post-wake nativeBinding heal,
 // SSE agent_binding_updated + capability refresh rotation, and cold-start session-dir fs.watch.
 const test = require('node:test');
@@ -476,13 +476,13 @@ test('central.cjs cold-start sessionWatchDirs watches session directory with zer
   }
 });
 
-test('REPA-2026-12-23-44: end-to-end SSE agent_binding_updated for connection-source_<uuid> registers on Doorbell, advertises in /catchup capabilities, and wakes idle session', async (t) => {
+test('end-to-end SSE agent_binding_updated for connection-source_<uuid> registers on Doorbell, advertises in /catchup capabilities, and wakes idle session', async (t) => {
   const net = require('node:net');
   const crypto = require('node:crypto');
   const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
   const PLUGS = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transport', 'plugs');
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
-  const HOST = 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7';
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
+  const HOST = 'local_88888888-8888-4888-8888-888888888888';
   const TOKEN = 'peer-token-0123456789abcdef';
 
   const dir = tmpDir(t, 'nlc-conn-e2e-');
@@ -606,8 +606,8 @@ test('REPA-2026-12-23-44: end-to-end SSE agent_binding_updated for connection-so
   }
 });
 
-test('REPA-2026-12-23-44: post-submit stall reports /runtime/agentmail/blocked (agent_cannot_start_turn / no_live_session), skips when busy, clears on receipt, canonicalizes recipientId, and retries after transient POST failure', async (t) => {
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+test('post-submit stall reports /runtime/agentmail/blocked (agent_cannot_start_turn / no_live_session), skips when busy, clears on receipt, canonicalizes recipientId, and retries after transient POST failure', async (t) => {
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
   const root = tmpDir(t, 'nlc-stall-blocked-');
   const transcriptFile = path.join(root, S1 + '.jsonl');
   fs.writeFileSync(transcriptFile, '');
@@ -710,7 +710,7 @@ test('REPA-2026-12-23-44: post-submit stall reports /runtime/agentmail/blocked (
   const writeSessionStatus = (status) => {
     fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
       pid: process.pid, sessionId: S1, cwd: dir, startedAt: Date.now(), procStart, version: '2.1.355',
-      peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7', pidDomain,
+      peerProtocol: 1, kind: 'interactive', entrypoint: 'claude-desktop', hostSessionId: 'local_88888888-8888-4888-8888-888888888888', pidDomain,
       messagingSocketPath: socketPath, name: 'Connected Atlas', status,
     }));
   };
@@ -766,8 +766,8 @@ test('REPA-2026-12-23-44: post-submit stall reports /runtime/agentmail/blocked (
   }
 });
 
-test('REPA-2026-12-23-44: busy session re-arms stall check until idle, submit() does not clear stall blocks without receipt, and transient clear failure retries', async (t) => {
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+test('busy session re-arms stall check until idle, submit() does not clear stall blocks without receipt, and transient clear failure retries', async (t) => {
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
   const root = tmpDir(t, 'nlc-stall-rearm-');
   const transcriptFile = path.join(root, S1 + '.jsonl');
   fs.writeFileSync(transcriptFile, '');
@@ -847,9 +847,9 @@ test('REPA-2026-12-23-44: busy session re-arms stall check until idle, submit() 
   }
 });
 
-test('REPA-2026-12-23-44: agentSync.inspectSessionState prefers exact agentId match over stale sessionId and returns null when omitted from non-exhaustive scan', async (t) => {
+test('agentSync.inspectSessionState prefers exact agentId match over stale sessionId and returns null when omitted from non-exhaustive scan', async (t) => {
   const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
   const base = tmpDir(t, 'nlc-inspect-prio-');
   const plugsDir = path.join(base, 'plugs');
   const stateRoot = path.join(base, 'state');

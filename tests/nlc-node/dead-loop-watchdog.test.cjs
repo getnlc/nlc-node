@@ -1,5 +1,5 @@
 'use strict';
-// NN2-2026-12-21-01: TDD suite for the Automatic 15-Minute Telemetry-Driven Dead-Loop Watchdog.
+// TDD suite for the Automatic 15-Minute Telemetry-Driven Dead-Loop Watchdog.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -173,7 +173,7 @@ async function startMockCentral(t) {
 }
 
 // ============================================================================
-// 1. NO BLIND SILENCE TIMERS (the owner's ruling, Dec 2-3 / REPA-2026-12-02-18)
+// 1. NO BLIND SILENCE TIMERS (the owner's ruling, Dec 2-3)
 // ============================================================================
 
 test('1a. Idle Claude session silent for 45 min -> 0 kills, 0 events, 0 getProcesses calls', async (t) => {

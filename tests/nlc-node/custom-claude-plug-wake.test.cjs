@@ -1,6 +1,6 @@
 'use strict';
-// REPA-2026-12-24-40: Regression tests for:
-// (1) Custom Claude-wrapper plugs (e.g. 'atlas-claude') in doorbell.json with live Claude Desktop session
+// Regression tests for:
+// (1) Custom Claude-wrapper plugs (e.g. 'custom-claude') in doorbell.json with live Claude Desktop session
 //     resolved via sessionId or receiptFile (<UUID>.jsonl) -> built-in claude-plug.cjs takes over and wakes
 //     via Claude Desktop Unix/pipe socket (priority:'now') with zero network calls; non-Claude & non-desktop plugs untouched.
 // (2) desktop-agents.cjs:inspectSessionState falls back across installed plugs for custom plug names (matching
@@ -27,13 +27,13 @@ const { createNodeInstallation } = require('../../lib/carrier-receiver-node.cjs'
 const { createProvider } = require('../../lib/carrier-receiver-provider.cjs');
 const { markerFor } = require('../../lib/agent-mail-memo-delivery.cjs');
 
-const CONN_ATLAS = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
-const LIVE_SID = '68ad4225-3052-4d9e-997e-91fefb405a5d';
-const OTHER_SID = '45ae0133-cd99-4203-a197-86fd5aaffda7';
-const HOST_SID = 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7';
+const CONN_CUSTOM = 'connection-source_44444444-4444-4444-8444-444444444444';
+const LIVE_SID = '11111111-1111-4111-8111-111111111111';
+const OTHER_SID = '22222222-2222-4222-8222-222222222222';
+const HOST_SID = 'local_88888888-8888-4888-8888-888888888888';
 const TOKEN = 'peer-token-0123456789abcdef';
 
-function tmpDir(t, prefix = 'repa40-') {
+function tmpDir(t, prefix = 'custom-plug-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
@@ -98,21 +98,21 @@ function startMockClaudeSocket(t, socketPath) {
   }));
 }
 
-test('1. isClaudeFamilyRuntime accepts custom hyphen/underscore Claude plug names (atlas-claude) and rejects non-Claude/malformed names', () => {
+test('1. isClaudeFamilyRuntime accepts custom hyphen/underscore Claude plug names (custom-claude) and rejects non-Claude/malformed names', () => {
   assert.equal(typeof session.isClaudeFamilyRuntime, 'function');
-  for (const ok of ['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link', 'atlas-claude', 'Atlas-Claude', 'my_claude_wrapper', 'claude-custom-1']) {
+  for (const ok of ['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link', 'custom-claude', 'Custom-Claude', 'my_claude_wrapper', 'claude-custom-1']) {
     assert.equal(session.isClaudeFamilyRuntime(ok), true, `should accept ${ok}`);
   }
-  for (const bad of ['codex', 'kimi', 'hermes', 'openclaw', 'chatgpt', 'antigravity', 'notclaude', 'claudeish', 'atlas/claude', '../claude', 'claude secret', '']) {
+  for (const bad of ['codex', 'kimi', 'hermes', 'openclaw', 'chatgpt', 'antigravity', 'notclaude', 'claudeish', 'custom/claude', '../claude', 'claude secret', '']) {
     assert.equal(session.isClaudeFamilyRuntime(bad), false, `should reject ${bad}`);
   }
 });
 
-test('2. custom atlas-claude doorbell entry (receiptFile <UUID>.jsonl only, no agent-records.json) is discovered and taken over by built-in claude-plug.cjs with socket wake and preserved registeredAt', async (t) => {
-  const dir = tmpDir(t, 'repa40-takeover-');
+test('2. custom custom-claude doorbell entry (receiptFile <UUID>.jsonl only, no agent-records.json) is discovered and taken over by built-in claude-plug.cjs with socket wake and preserved registeredAt', async (t) => {
+  const dir = tmpDir(t, 'custom-plug-takeover-');
   const stateRoot = path.join(dir, 'state');
   fs.mkdirSync(stateRoot, { recursive: true });
-  const projectDir = path.join(dir, '.claude', 'projects', 'hytech-atlas');
+  const projectDir = path.join(dir, '.claude', 'projects', 'sample-project');
   fs.mkdirSync(projectDir, { recursive: true });
   const transcriptFile = path.join(projectDir, LIVE_SID + '.jsonl');
   fs.writeFileSync(transcriptFile, JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { stop_reason: 'end_turn', content: [] } }) + '\n');
@@ -121,20 +121,20 @@ test('2. custom atlas-claude doorbell entry (receiptFile <UUID>.jsonl only, no a
   writeLiveClaudeSession(dir, { socketPath, sessionId: LIVE_SID, status: 'idle', transcriptPath: transcriptFile });
   const claude = await startMockClaudeSocket(t, socketPath);
 
-  // Seed doorbell.json with Duncan's Mac shape: custom plug 'atlas-claude', broken no-op wake script, receiptFile -> 68ad4225.jsonl, NO sessionId, NO agent-records.json.
-  const brokenScript = path.join(dir, 'broken-atlas-wake.cjs');
+  // Seed doorbell.json with a user's Mac shape: custom plug 'custom-claude', broken no-op wake script, receiptFile -> 11111111.jsonl, NO sessionId, NO agent-records.json.
+  const brokenScript = path.join(dir, 'broken-custom-wake.cjs');
   fs.writeFileSync(brokenScript, 'process.exit(0);\n');
   const rawDoorbell = createDoorbell({ stateRoot });
   const origRegisteredAt = '2026-12-20T01:02:03.000Z';
   fs.writeFileSync(path.join(stateRoot, 'doorbell.json'), JSON.stringify({
     agents: {
-      [CONN_ATLAS]: {
+      [CONN_CUSTOM]: {
         command: process.execPath,
         args: [brokenScript],
         env: {},
         timeoutMs: 30000,
-        plug: 'atlas-claude',
-        displayName: 'Atlas',
+        plug: 'custom-claude',
+        displayName: 'Assistant',
         receiptFile: transcriptFile,
         mailCapabilities: ['agentmail'],
         registeredAt: origRegisteredAt,
@@ -166,22 +166,22 @@ test('2. custom atlas-claude doorbell entry (receiptFile <UUID>.jsonl only, no a
     },
   }));
 
-  // 2a) sessionAgents discovers CONN_ATLAS -> LIVE_SID from doorbell.json receiptFile with 0 network calls, and never claims codex-agent!
+  // 2a) sessionAgents discovers CONN_CUSTOM -> LIVE_SID from doorbell.json receiptFile with 0 network calls, and never claims codex-agent!
   const agents = session.sessionAgents({ homeDir: dir, env: {}, stateRoot });
-  const atlas = agents.find((a) => a.agentId === CONN_ATLAS);
-  assert.ok(atlas, 'claude-desktop-session must discover CONN_ATLAS from atlas-claude doorbell receiptFile');
-  assert.equal(atlas.sessionId, LIVE_SID);
-  assert.equal(atlas.receiptFile, transcriptFile);
-  assert.equal(atlas.displayName, 'Atlas', 'must preserve displayName from existing doorbell entry when session name is empty');
+  const custom = agents.find((a) => a.agentId === CONN_CUSTOM);
+  assert.ok(custom, 'claude-desktop-session must discover CONN_CUSTOM from custom-claude doorbell receiptFile');
+  assert.equal(custom.sessionId, LIVE_SID);
+  assert.equal(custom.receiptFile, transcriptFile);
+  assert.equal(custom.displayName, 'Assistant', 'must preserve displayName from existing doorbell entry when session name is empty');
   assert.equal(session.doorbellSessionAgents(stateRoot).has(OTHER_SID), false, 'codex plug doorbell entry must never be mapped by claude-desktop-session');
 
-  // 2b) inspectSessions reports agentId = CONN_ATLAS (not raw session UUID) for Watchdog / agent_execution_sessions!
+  // 2b) inspectSessions reports agentId = CONN_CUSTOM (not raw session UUID) for Watchdog / agent_execution_sessions!
   const inspected = session.inspectSessions({ homeDir: dir, env: {}, stateRoot });
   const mainInspected = inspected.find((r) => !r.isSubagent && r.sessionId === LIVE_SID);
   assert.ok(mainInspected);
-  assert.equal(mainInspected.agentId, CONN_ATLAS, 'inspectSessions must resolve CONN_ATLAS so Master agent_execution_sessions carries canonical agentId');
+  assert.equal(mainInspected.agentId, CONN_CUSTOM, 'inspectSessions must resolve CONN_CUSTOM so Master agent_execution_sessions carries canonical agentId');
 
-  // 2c) desktop-agents.cjs:sync() upgrades CONN_ATLAS from 'atlas-claude' to built-in 'claude' plug, preserves registeredAt & untouched custom plug!
+  // 2c) desktop-agents.cjs:sync() upgrades CONN_CUSTOM from 'custom-claude' to built-in 'claude' plug, preserves registeredAt & untouched custom plug!
   const sync = createDesktopAgentSync({
     doorbell: rawDoorbell,
     homeDir: dir,
@@ -193,30 +193,30 @@ test('2. custom atlas-claude doorbell entry (receiptFile <UUID>.jsonl only, no a
   sync.sync();
 
   const listAfter = rawDoorbell.list();
-  const atlasEntry = listAfter.find((e) => e.agentId === CONN_ATLAS);
-  assert.ok(atlasEntry);
-  assert.equal(atlasEntry.plug, 'claude', 'built-in claude plug must take over atlas-claude');
-  assert.equal(atlasEntry.sessionId, LIVE_SID);
-  assert.equal(atlasEntry.receiptFile, transcriptFile);
-  assert.equal(atlasEntry.registeredAt, origRegisteredAt, 'registeredAt must be preserved across takeover');
+  const customEntry = listAfter.find((e) => e.agentId === CONN_CUSTOM);
+  assert.ok(customEntry);
+  assert.equal(customEntry.plug, 'claude', 'built-in claude plug must take over custom-claude');
+  assert.equal(customEntry.sessionId, LIVE_SID);
+  assert.equal(customEntry.receiptFile, transcriptFile);
+  assert.equal(customEntry.registeredAt, origRegisteredAt, 'registeredAt must be preserved across takeover');
   assert.equal(listAfter.find((e) => e.agentId === 'custom-cli-agent')?.plug, 'custom-cli', 'non-desktop custom plug must stay untouched');
   assert.equal(listAfter.find((e) => e.agentId === 'codex-agent')?.plug === 'claude', false, 'claude plug must never take over codex-agent');
 
-  // 2d) Even if an external script re-registers 'atlas-claude', wrapped.ring() runs sync() first, upgrades back to 'claude', and delivers over the live socket!
-  rawDoorbell.register({ agentId: CONN_ATLAS, command: process.execPath, args: [brokenScript], plug: 'atlas-claude', receiptFile: transcriptFile, displayName: 'Atlas' });
-  assert.equal(rawDoorbell.list().find((e) => e.agentId === CONN_ATLAS).plug, 'atlas-claude');
+  // 2d) Even if an external script re-registers 'custom-claude', wrapped.ring() runs sync() first, upgrades back to 'claude', and delivers over the live socket!
+  rawDoorbell.register({ agentId: CONN_CUSTOM, command: process.execPath, args: [brokenScript], plug: 'custom-claude', receiptFile: transcriptFile, displayName: 'Assistant' });
+  assert.equal(rawDoorbell.list().find((e) => e.agentId === CONN_CUSTOM).plug, 'custom-claude');
   const framePromise = claude.next();
-  const rung = await wrapped.ring({ agentId: CONN_ATLAS, message: 'real work mail 41f744bd' });
+  const rung = await wrapped.ring({ agentId: CONN_CUSTOM, message: 'real work mail 11112222' });
   assert.equal(rung.ok, true, `ring must succeed via built-in claude socket: ${rung.error || ''}`);
   const frame = await framePromise;
   assert.equal(frame.session_id, LIVE_SID);
-  assert.equal(frame.message.content, 'real work mail 41f744bd');
+  assert.equal(frame.message.content, 'real work mail 11112222');
   assert.equal(frame.priority, 'now');
 
   // 2e) Explicit agent-records.json (continue_agent) outranks doorbell.json fallback!
   const credsDir = path.join(dir, '.claude', 'nlc-central-v2', 'credentials');
   fs.mkdirSync(credsDir, { recursive: true });
-  const EXPLICIT_AGENT = '11111111-1111-4111-8111-111111111111';
+  const EXPLICIT_AGENT = '33333333-3333-4333-8333-333333333333';
   fs.writeFileSync(path.join(credsDir, 'agent-records.json'), JSON.stringify({
     version: 1,
     agents: { [EXPLICIT_AGENT]: { id: EXPLICIT_AGENT, runtime: 'claude', linkedSessionId: LIVE_SID, updatedAt: new Date(Date.now() + 60_000).toISOString() } },
@@ -226,10 +226,10 @@ test('2. custom atlas-claude doorbell entry (receiptFile <UUID>.jsonl only, no a
 });
 
 test('3. desktop-agents.cjs inspectSessionState falls back across installed plugs for custom plug names (matching receiptFile UUID) preventing false mid-turn stalls', async (t) => {
-  const dir = tmpDir(t, 'repa40-inspect-');
+  const dir = tmpDir(t, 'custom-plug-inspect-');
   const stateRoot = path.join(dir, 'state');
   fs.mkdirSync(stateRoot, { recursive: true });
-  const projectDir = path.join(dir, '.claude', 'projects', 'hytech-atlas');
+  const projectDir = path.join(dir, '.claude', 'projects', 'sample-project');
   fs.mkdirSync(projectDir, { recursive: true });
   const transcriptFile = path.join(projectDir, LIVE_SID + '.jsonl');
   // Open tool_use with no tool_result => session is BUSY mid-turn!
@@ -251,8 +251,8 @@ test('3. desktop-agents.cjs inspectSessionState falls back across installed plug
     stateRoot,
   });
 
-  // Custom plug 'atlas-claude' is NOT in PLUGS, and sessionId is omitted — only receiptFile carries LIVE_SID!
-  const state = await sync.inspectSessionState({ agentId: CONN_ATLAS, sessionId: null, plug: 'atlas-claude', receiptFile: transcriptFile });
+  // Custom plug 'custom-claude' is NOT in PLUGS, and sessionId is omitted — only receiptFile carries LIVE_SID!
+  const state = await sync.inspectSessionState({ agentId: CONN_CUSTOM, sessionId: null, plug: 'custom-claude', receiptFile: transcriptFile });
   assert.deepEqual(state, { alive: true, busy: true, idle: false }, 'custom plug must fall back to installed session inspector via receiptFile UUID');
 
   // Verify mail.cjs evaluateStall uses inspectSessionState with receiptFile and DOES NOT fire false agent_cannot_start_turn while busy!
@@ -262,7 +262,7 @@ test('3. desktop-agents.cjs inspectSessionState falls back across installed plug
     stateRoot,
     credential: {},
     doorbell: {
-      list: () => [{ agentId: CONN_ATLAS, plug: 'atlas-claude', sessionId: null, receiptFile: transcriptFile, registeredAt: '2026-12-01T00:00:00.000Z' }],
+      list: () => [{ agentId: CONN_CUSTOM, plug: 'custom-claude', sessionId: null, receiptFile: transcriptFile, registeredAt: '2026-12-01T00:00:00.000Z' }],
       ring: async () => ({ ok: true, exitCode: 0 }),
     },
     portBus: { subscribe: () => () => {} },
@@ -278,9 +278,9 @@ test('3. desktop-agents.cjs inspectSessionState falls back across installed plug
     },
   });
   try {
-    const row = { recipientId: CONN_ATLAS, filename: 'decision-' + 'a'.repeat(64) + '.json', digest: 'b'.repeat(64), mode: 'agentmail' };
-    const content = { marker: markerFor(CONN_ATLAS, row.filename, row.digest), prompt: 'hi' };
-    await opts.submit({ row, content, binding: { agentId: CONN_ATLAS } });
+    const row = { recipientId: CONN_CUSTOM, filename: 'decision-' + 'a'.repeat(64) + '.json', digest: 'b'.repeat(64), mode: 'agentmail' };
+    const content = { marker: markerFor(CONN_CUSTOM, row.filename, row.digest), prompt: 'hi' };
+    await opts.submit({ row, content, binding: { agentId: CONN_CUSTOM } });
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(blockedCalls.length, 0, 'busy custom-plug session must NOT emit false agent_cannot_start_turn stall');
   } finally {
@@ -289,7 +289,7 @@ test('3. desktop-agents.cjs inspectSessionState falls back across installed plug
 });
 
 test('4. carrier-receiver-node emits optional sessionId in capabilities when distinct from agentId', async (t) => {
-  const dir = tmpDir(t, 'repa40-caps-');
+  const dir = tmpDir(t, 'custom-plug-caps-');
   let sentCatchup = null;
   const cred = {
     runtimeExchangeUrl: 'https://central.example/runtime/event',
@@ -299,7 +299,7 @@ test('4. carrier-receiver-node emits optional sessionId in capabilities when dis
   const fetchImpl = async (url, init) => {
     const u = String(url);
     if (u.endsWith('/roster')) {
-      return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [{ id: CONN_ATLAS, retired: false }, { id: OTHER_SID, retired: false }] }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [{ id: CONN_CUSTOM, retired: false }, { id: OTHER_SID, retired: false }] }) };
     }
     if (u.includes('/session-bindings')) {
       return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, bindings: [] }) };
@@ -315,7 +315,7 @@ test('4. carrier-receiver-node emits optional sessionId in capabilities when dis
     credential: cred,
     fetchImpl,
     directory: () => [
-      { agentId: CONN_ATLAS, sessionId: LIVE_SID, runtime: 'claude', mailCapabilities: ['agentmail', 'memo'], displayName: 'Atlas' },
+      { agentId: CONN_CUSTOM, sessionId: LIVE_SID, runtime: 'claude', mailCapabilities: ['agentmail', 'memo'], displayName: 'Assistant' },
       { agentId: OTHER_SID, sessionId: OTHER_SID, runtime: 'claude', mailCapabilities: ['agentmail'] },
     ],
     submit: async () => ({}),
@@ -325,9 +325,9 @@ test('4. carrier-receiver-node emits optional sessionId in capabilities when dis
   try {
     await inst.provider.catchUp({ cursor: null });
     assert.ok(sentCatchup && Array.isArray(sentCatchup.capabilities));
-    const atlasCap = sentCatchup.capabilities.find((c) => c.id === CONN_ATLAS);
+    const customCap = sentCatchup.capabilities.find((c) => c.id === CONN_CUSTOM);
     const selfCap = sentCatchup.capabilities.find((c) => c.id === OTHER_SID);
-    assert.equal(atlasCap.sessionId, LIVE_SID, 'distinct sessionId must be emitted on capability declaration');
+    assert.equal(customCap.sessionId, LIVE_SID, 'distinct sessionId must be emitted on capability declaration');
     assert.equal(selfCap.sessionId, undefined, 'self-equal sessionId should be omitted');
   } finally {
     await inst.stop();
@@ -335,7 +335,7 @@ test('4. carrier-receiver-node emits optional sessionId in capabilities when dis
 });
 
 test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics and re-report fresh stalls for distinct later mails', async (t) => {
-  const dir = tmpDir(t, 'repa40-diag-');
+  const dir = tmpDir(t, 'custom-plug-diag-');
   const blockedPayloads = [];
   let opts;
   const mail = createNodeMail({
@@ -343,7 +343,7 @@ test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics 
     plugsDirs: [dir],
     credential: {},
     doorbell: {
-      list: () => [{ agentId: CONN_ATLAS, plug: 'atlas-claude', sessionId: LIVE_SID, registeredAt: '2026-12-01T00:00:00.000Z' }],
+      list: () => [{ agentId: CONN_CUSTOM, plug: 'custom-claude', sessionId: LIVE_SID, registeredAt: '2026-12-01T00:00:00.000Z' }],
       ring: async () => ({ ok: true, exitCode: 0 }),
     },
     portBus: { subscribe: () => () => {} },
@@ -359,21 +359,21 @@ test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics 
     },
   });
   try {
-    const row1 = { recipientId: CONN_ATLAS, filename: 'decision-' + '1'.repeat(64) + '.json', digest: '2'.repeat(64), mode: 'agentmail' };
-    const row2 = { recipientId: CONN_ATLAS, filename: 'decision-' + '3'.repeat(64) + '.json', digest: '4'.repeat(64), mode: 'agentmail' };
-    await opts.submit({ row: row1, content: { marker: markerFor(CONN_ATLAS, row1.filename, row1.digest), prompt: 'mail 1' }, binding: { agentId: CONN_ATLAS } });
+    const row1 = { recipientId: CONN_CUSTOM, filename: 'decision-' + '1'.repeat(64) + '.json', digest: '2'.repeat(64), mode: 'agentmail' };
+    const row2 = { recipientId: CONN_CUSTOM, filename: 'decision-' + '3'.repeat(64) + '.json', digest: '4'.repeat(64), mode: 'agentmail' };
+    await opts.submit({ row: row1, content: { marker: markerFor(CONN_CUSTOM, row1.filename, row1.digest), prompt: 'mail 1' }, binding: { agentId: CONN_CUSTOM } });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(blockedPayloads.length, 1);
     assert.equal(blockedPayloads[0].reason, 'agent_cannot_start_turn');
-    assert.equal(blockedPayloads[0].runtime, 'atlas-claude');
+    assert.equal(blockedPayloads[0].runtime, 'custom-claude');
     assert.equal(blockedPayloads[0].wakeMethod, 'stall-check');
     assert.match(String(blockedPayloads[0].detail || ''), /no_receipt/);
     assert.match(blockedPayloads[0].detail, /session=linked receipt=none installed=no/);
     assert.ok(!blockedPayloads[0].detail.includes(LIVE_SID));
 
-    fs.writeFileSync(path.join(dir,'atlas-claude-plug.cjs'), 'module.exports = {};');
+    fs.writeFileSync(path.join(dir,'custom-claude-plug.cjs'), 'module.exports = {};');
     // Distinct later mail stalling MUST emit a fresh /blocked report (not swallowed forever by prev.reason === reason)!
-    await opts.submit({ row: row2, content: { marker: markerFor(CONN_ATLAS, row2.filename, row2.digest), prompt: 'mail 2' }, binding: { agentId: CONN_ATLAS } });
+    await opts.submit({ row: row2, content: { marker: markerFor(CONN_CUSTOM, row2.filename, row2.digest), prompt: 'mail 2' }, binding: { agentId: CONN_CUSTOM } });
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(blockedPayloads.length, 2, 'distinct later mail stall must emit a fresh /blocked report');
     assert.match(blockedPayloads[1].detail, /installed=yes/);
@@ -397,17 +397,17 @@ test('5. mail.cjs & provider.blocked send sanitized non-secret wake diagnostics 
   });
   try {
     await provider.blocked({
-      recipientId: CONN_ATLAS,
+      recipientId: CONN_CUSTOM,
       reason: 'no_live_session',
       clear: false,
       runtime: 'claude',
       wakeMethod: 'doorbell-ring',
-      detail: 'socket ENOENT for /Users/duncan/secret Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijk.lmnopqrstuv',
+      detail: 'socket ENOENT for /Users/customer/secret Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijk.lmnopqrstuv',
     });
     assert.equal(postedBody.runtime, 'claude');
     assert.equal(postedBody.wakeMethod, 'doorbell-ring');
     assert.ok(typeof postedBody.detail === 'string' && postedBody.detail.includes('ENOENT'));
-    assert.doesNotMatch(postedBody.detail, /duncan|eyJhbGci/);
+    assert.doesNotMatch(postedBody.detail, /customer|eyJhbGci/);
   } finally {
     provider.close?.();
   }
@@ -420,18 +420,18 @@ test('installed custom wrapper sharing the live transcript cannot eclipse the id
   fs.writeFileSync(transcript, JSON.stringify({type:'assistant', message:{stop_reason:'end_turn',content:[]}}) + '\n');
   writeLiveClaudeSession(dir, {socketPath, status:'idle', transcriptPath:transcript});
   const socket = await startMockClaudeSocket(t, socketPath);
-  const wrapper = {agentId:CONN_ATLAS, command:process.execPath, args:['-e','process.exit(0)'], receiptFile:transcript, plug:'atlas-claude'};
-  fs.writeFileSync(path.join(custom,'atlas-claude-plug.cjs'), 'module.exports={desktop:{agents:()=>[' + JSON.stringify(wrapper) + ']}}');
+  const wrapper = {agentId:CONN_CUSTOM, command:process.execPath, args:['-e','process.exit(0)'], receiptFile:transcript, plug:'custom-claude'};
+  fs.writeFileSync(path.join(custom,'custom-claude-plug.cjs'), 'module.exports={desktop:{agents:()=>[' + JSON.stringify(wrapper) + ']}}');
   const doorbell = createDoorbell({stateRoot});
   doorbell.register(wrapper);
   const sync = createDesktopAgentSync({doorbell, stateRoot, homeDir:dir, env:{NLC_WAKE_NODE:process.execPath, HOME:dir, USERPROFILE:dir}, plugsDirs:[custom, PLUGS]});
   const wrapped = sync.wrap(doorbell);
-  const rung = await wrapped.ring({agentId:CONN_ATLAS,message:'idle wake probe'});
+  const rung = await wrapped.ring({agentId:CONN_CUSTOM,message:'idle wake probe'});
   assert.equal(rung.ok, true);
   assert.equal(socket.received.length, 1, 'a zero exit from a no-op wrapper is not a wake');
   assert.equal(socket.received[0].session_id, LIVE_SID);
   assert.equal(socket.received[0].priority, 'now');
-  assert.equal(doorbell.list().find(e=>e.agentId===CONN_ATLAS).plug, 'claude');
+  assert.equal(doorbell.list().find(e=>e.agentId===CONN_CUSTOM).plug, 'claude');
   assert.deepEqual(await sync.inspectSessionState(wrapper), {alive:true,busy:false,idle:true});
   assert.equal(await sync.inspectSessionState({...wrapper, agentId:'another-agent'}), null);
   assert.equal(await sync.inspectSessionState({...wrapper, receiptFile:path.join(dir, OTHER_SID + '.jsonl')}), null);
@@ -439,7 +439,7 @@ test('installed custom wrapper sharing the live transcript cannot eclipse the id
     env:{NLC_WAKE_NODE:process.execPath, HOME:dir, USERPROFILE:dir},plugsDirs:[PLUGS, custom]});
   doorbell.register(wrapper);
   reversed.sync();
-  assert.equal(doorbell.list().find(e=>e.agentId===CONN_ATLAS).plug, 'claude');
+  assert.equal(doorbell.list().find(e=>e.agentId===CONN_CUSTOM).plug, 'claude');
   const noBinding = {...wrapper, receiptFile:path.join(dir,'not-a-session.jsonl')};
   doorbell.register(noBinding);
   assert.equal(session.doorbellSessionAgents(stateRoot).has(LIVE_SID), false);

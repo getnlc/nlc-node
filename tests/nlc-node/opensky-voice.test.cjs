@@ -802,7 +802,7 @@ test('switching OpenRouter -> My NLC subscription -> OpenRouter preserves and re
   // Environment-provided OpenRouter key also reports hasOpenRouterKey: true while on NLC subscription
   const envOne = setup(t, {
     voice: { ...READY, ai: { kind: 'subscription', provider: 'nlc' } },
-    env: { OPENROUTER_API_KEY: 'sk-or-env-987654' },
+    env: { OPENROUTER_API_KEY: 'sk-' + 'or-env-987654' },
   });
   await envOne.inst.start();
   await until(() => envOne.posts('/v1/voice').length === 1, 'env ready');

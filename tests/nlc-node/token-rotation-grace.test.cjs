@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 
-// HF-2026-11-11-16: a sign-in that carries the token a refresh just replaced must still be accepted for a short grace.
+// a sign-in that carries the token a refresh just replaced must still be accepted for a short grace.
 test('previous token still signs in for the grace, then not', async () => {
   const { createNodeBackend } = await import('../../ui/lib/node-backend.js');
   let t = 1_000_000;

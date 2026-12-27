@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-06-18 / NN2-2026-12-06-01: how an Antigravity worker is found and woken by NLC Node's Doorbell. A worker is one Antigravity conversation; this
+// how an Antigravity worker is found and woken by NLC Node's Doorbell. A worker is one Antigravity conversation; this
 // computer's registration for it (gateway-runtime/antigravity-agent-bindings/<conversation id>.json) says it is switched on. The Doorbell runs this file with
 // the wake packet on stdin ({agentId, message, metadata}). It hands the message to the Antigravity app's own send-message, through the registration reader
 // that sits beside this computer's local mail files (local-agentmail/antigravity.cjs: it finds the running app, wakes an idle conversation and queues into a
@@ -281,7 +281,7 @@ function findReceipt({ file, marker } = {}) {
 function _getReceiptOpenCount() { return receiptOpenCount; }
 function _clearReceiptCache() { receiptCache.clear(); }
 
-// ---- NN2-2026-12-21-01: Stat-gated Antigravity telemetry inspection for the Dead-Loop Watchdog ----
+// ---- Stat-gated Antigravity telemetry inspection for the Dead-Loop Watchdog ----
 const INSPECT_RECENT_DB_MS = 24 * 3600 * 1000;
 const INSPECT_TAIL_BYTES = 256 * 1024;
 const INSPECT_CACHE_MAX = 256;

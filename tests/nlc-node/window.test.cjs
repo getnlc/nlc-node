@@ -251,7 +251,7 @@ test('U01: every colour in the window is a token from tokens.css, the colours of
   }
 });
 
-test('I04: the window address carries the private key only after the #, and a second launch finds the running one', () => {
+test('I04: the window address carries the private key only after the # and a second launch finds the running one', () => {
   const url = buildWindowUrl({ port: 4455, token: TOKEN });
   assert.equal(url, `http://127.0.0.1:4455/window#k=${TOKEN}`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-window-'));
@@ -370,7 +370,7 @@ test('Y4: "Too many tries" is said as such, an unknown address asks for the link
   } finally { await t.server.close(); }
 });
 
-// HF-2026-11-10-05: the window never asks a person for a code they do not have.
+// the window never asks a person for a code they do not have.
 for (const state of ['unpaired', 'asking', 'disconnected', 'denied', 'expired']) {
   test(`no code is demanded in the ${state} state: the window says where to press Allow`, async () => {
     const t = await boot({ state });

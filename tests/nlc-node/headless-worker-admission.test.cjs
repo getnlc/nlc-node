@@ -1,9 +1,9 @@
 'use strict';
-// MC2-2026-11-18-19 on the Node: the one receiver admits a recipient by its place on this computer's Doorbell (a session and a runtime), never by a pipe or a plugin.
+// on the Node: the one receiver admits a recipient by its place on this computer's Doorbell (a session and a runtime), never by a pipe or a plugin.
 // An enrolled headless worker that is on the Doorbell is therefore admitted, and one that is not is refused. This test builds the Node's own installation, no injected admission.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createNodeInstallation } = require('../../lib/carrier-receiver-node.cjs');
-const ID = '01a18743-1a6f-7153-a4fd-c5848835ae5b';
+const ID = '00000000-0000-7000-8000-000000000003';
 const provider = { admit: () => true, admitNotification: () => true, stream: async function* () { await new Promise(() => {}); }, catchUp: async () => ({ events: [], cursor: 'c', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }), content: async () => ({}), received: async () => {} };
 function node(t, directory) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-headless-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));

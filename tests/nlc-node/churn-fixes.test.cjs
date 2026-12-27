@@ -1,5 +1,5 @@
 'use strict';
-// NN2-2026-12-20-01: TDD regression suite for the 3 verified forensic root causes of NLC Node 24/7 churn:
+// TDD regression suite for the 3 verified forensic root causes of NLC Node 24/7 churn:
 // 1. SQLite WAL -shm self-trigger loop, stat-gated incremental findReceipt, incremental .jsonl byte-offset reader,
 //    coalesced per-file watcher + debounce + TTL, and safe doorbell.json pruning.
 // 2. delivery.json compaction on startup/checkpoint, immortal uncertain >24h expiration, missing receiptFile expiry,
@@ -24,7 +24,7 @@ const { markerFor } = require('../../lib/agent-mail-memo-delivery.cjs');
 const agyWake = require('../../packages/nlc-central-transport/plugs/antigravity-desktop-wake.cjs');
 
 const AGENT = '11111111-1111-4111-8111-111111111111';
-const SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
+const SESSION = '33333333-3333-4333-8333-333333333333';
 const hex = (n) => n.toString(16).padStart(64, '0');
 const makeRow = (n, { recipientId = AGENT, expiresAt = null } = {}) => ({
   version: 1,

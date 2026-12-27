@@ -5,7 +5,7 @@
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
-const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '37cf5882-c448-4a5f-bb27-ca10b74bec19';
+const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '33333333-3333-4333-8333-333333333333';
 const MARKER = 'NLC-AGENTMAIL-INCOMING-' + 'e'.repeat(64);
 function fixture(t, { receiptFile } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-receipt-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));

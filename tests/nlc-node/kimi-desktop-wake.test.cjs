@@ -1,5 +1,5 @@
 'use strict';
-// NN2-2026-12-05-01 (REPA-2026-12-05-41 plan v15, gates G1 and G3): the kimi plug lists this computer's switched-on Kimi registrations
+// the kimi plug lists this computer's switched-on Kimi registrations
 // (desktop.agents) with mailCapabilities: ['agentmail'], so Node puts them on its Doorbell and declares agentmail (without memo, since
 // Kimi has no natural hook in Node) to Central. Waking one hands the message to the Kimi app through the local registration reader (kimi.cjs).
 const test = require('node:test');

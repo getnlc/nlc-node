@@ -122,7 +122,7 @@ function attachCodexHooks({
 }
 
 // The Codex app carries its own command line tool; the installer needs it to write Codex's settings the supported way. A clean
-// computer has the app but no `codex` on its PATH, so the tool is found inside the app (REPA-2026-11-22-21). Returns '' when none.
+// computer has the app but no `codex` on its PATH, so the tool is found inside the app. Returns '' when none.
 function findCodexExecutable({ homeDir = os.homedir(), platform = process.platform, env = process.env, exists = fs.existsSync, list = fs.readdirSync, stat = fs.statSync } = {}) {
   if (env.NLC_CODEX_EXECUTABLE) return env.NLC_CODEX_EXECUTABLE;
   const ok = (candidate) => { try { return exists(candidate); } catch { return false; } };
@@ -154,7 +154,7 @@ function findCodexExecutable({ homeDir = os.homedir(), platform = process.platfo
 }
 
 
-// NN2-2026-12-04-02: the enrolled durable headless workers on this computer, one row each, with the command that wakes them (a real node program running
+// the enrolled durable headless workers on this computer, one row each, with the command that wakes them (a real node program running
 // codex-headless-wake.cjs, written beside Node's own state). Whether a worker is enrolled is the one shared rule (lib/agentmail-worker-selection.cjs; a build stages
 // that same file beside the plugs). With no node program, no worker is offered.
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -381,7 +381,7 @@ const driver = createRuntimeDriver({
   completeWake: codexCompleteWake,
 });
 
-// BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
+// how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
   driver,
   places({ homeDir, platform, env }) {

@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 (Carrier): the public NLC Node repository must carry the shared receiver the Node's letterbox runs, and pass its own checks.
+// the public NLC Node repository must carry the shared receiver the Node's letterbox runs, and pass its own checks.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), { spawnSync } = require('node:child_process');
 test('the public repository builds, and holds the receiver the Node letterbox needs', (t) => {

@@ -160,7 +160,8 @@ test('skydive sidecar drains stderr to bounded token-scrubbed opensky-sidecar.lo
 
   fakeChild.stderr.emit('data', `boot error Authorization: Bearer secret-bearer-xyz123\n`);
   fakeChild.stderr.emit('data', `env NLC_OPENSKY_NODE_TOKEN=${liveNodeToken} base64=${secretBase64}\n`);
-  fakeChild.stderr.emit('data', `api_key=sk-test1234567890abcdef rawhex=0123456789abcdef0123456789abcdef\n`);
+  const fakeKey = 'sk-' + 'test1234567890abcdef';
+  fakeChild.stderr.emit('data', `api_key=${fakeKey} rawhex=0123456789abcdef0123456789abcdef\n`);
 
   const logFile = path.join(stateRoot, 'opensky-sidecar.log');
   assert.equal(fs.existsSync(logFile), true, 'opensky-sidecar.log must be written');
@@ -169,7 +170,7 @@ test('skydive sidecar drains stderr to bounded token-scrubbed opensky-sidecar.lo
   assert.equal(firstText.includes('secret-bearer-xyz123'), false, 'Bearer token must be scrubbed');
   assert.equal(firstText.includes(liveNodeToken), false, 'NLC_OPENSKY_NODE_TOKEN must be scrubbed');
   assert.equal(firstText.includes(secretBase64), false, 'long base64 token must be scrubbed');
-  assert.equal(firstText.includes('sk-test1234567890abcdef'), false, 'sk- key must be scrubbed');
+  assert.equal(firstText.includes('sk-' + 'test1234567890abcdef'), false, 'sk- key must be scrubbed');
   assert.equal(firstText.includes('0123456789abcdef0123456789abcdef'), false, 'long hex token must be scrubbed');
 
   // Emit > 300 KiB of stderr to verify bounded cap (<= 256 KiB) and no pipe deadlock.

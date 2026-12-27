@@ -3,7 +3,7 @@
 // External Antigravity runtime plug for NLC Node's six fixed ports:
 // maps Antigravity's native hook events <-> Node's five hook ports and lists the Antigravity workers the Doorbell can wake (desktop.agents).
 // It declares no desktop place, config root or installer: Node never connects Central to an Antigravity app by itself, it only offers the workers
-// this computer has switched on, so Central holds a mail capability for them (REPA-2026-12-06-18, NN2-2026-12-06-01).
+// this computer has switched on, so Central holds a mail capability for them.
 
 const fs = require('node:fs');
 const os = require('node:os');

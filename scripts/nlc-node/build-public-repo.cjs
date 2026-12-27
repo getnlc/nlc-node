@@ -27,7 +27,7 @@ const FORBIDDEN = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, 'holds a private key'],
   [/\bghp_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[bp]-[A-Za-z0-9-]{10,}/, 'holds a token'],
   [/(?:password|secret|api[_-]?key)\s*[:=]\s*['"][A-Za-z0-9+/_-]{12,}['"]/i, 'holds a credential'],
-  [/[A-Za-z0-9._%+-]+@(?!example\.|users\.noreply\.github\.com)[A-Za-z0-9-]+\.[A-Za-z]{2,}/, 'holds an email address'],
+  [/[A-Za-z0-9._%+-]+@(?!(?:(?:[A-Za-z0-9-]+\.)*example(?:\.(?:com|org|net|test))?|users\.noreply\.github\.com)(?:[^A-Za-z0-9.-]|$))[A-Za-z0-9-]+\.[A-Za-z]{2,}/, 'holds an email address'],
 ];
 
 // Private words, kept as fingerprints: this script is public, so it may not carry them itself.
@@ -37,15 +37,55 @@ const HIDDEN = new Map([
   ['75403b94d4b8e0e1', 'names a person or customer'],
   ['4c617e204d9c1bf3', 'names a person or customer'],
   ['e09ec88b83874ec0', 'names an NLC server or customer address'],
+  ['a48fdf8507eb98e7', 'names a person or customer'],
+  ['234b374d0cbc125d', 'names a person or customer'],
+  ['cbdc48550e32db1c', 'names a person or customer'],
+  ['13dcd24c63fe712a', 'names a person or customer'],
 ]);
+const HIDDEN_TOKENS = new Map([
+  ['2f4131c6b680a650', 'names an internal machine or host'],
+  ['7d42da276951a039', 'names a person or customer'],
+  ['381cc245c51fcac4', 'names a person or customer'],
+  ['1ae14ae7a5047d1a', 'names a customer or internal project'],
+  ['1c90277669734e96', 'names a customer or internal plugin'],
+]);
+const TICKET_RE = /\b(?:REPA|BUIL|HF|MC2|NN2|SW2)-\d{4}-\d{2}-\d{2}-\d+\b/i;
+const UUID_RE = /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])/gi;
+const SYNTHETIC_UUID_RE = /^(?:00000000-0000-[47]000-8000-0000000000[0-9a-f]{2}|([0-9a-f])\1{7}-(?:\1{4}|([a-f])\2{3})-4\1{3}-[89ab]\1{3}-\1{12}|([a-f])\3{3}([0-9])\4{3}-\4{4}-4\4{3}-[89ab]\4{3}-\4{12}|([a-f])([0-9])\6{6}-\6{4}-4\6{3}-[89ab]\6{3}-\6{12})$/i;
 const seenWords = new Map();
+const seenTokens = new Map();
 function hiddenWords(text) {
   const found = new Set();
-  for (const word of new Set(text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[a-z]{3,}/g) || [])) {
+  const s = String(text || '');
+  for (const word of new Set(s.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[a-z]{3,}/g) || [])) {
     if (!seenWords.has(word)) seenWords.set(word, HIDDEN.get(crypto.createHash('sha256').update(word).digest('hex').slice(0, 16)) || '');
     if (seenWords.get(word)) found.add(seenWords.get(word));
   }
+  for (const token of new Set(s.toLowerCase().match(/[a-z0-9]+(?:-[a-z0-9]+)+/g) || [])) {
+    if (!seenTokens.has(token)) seenTokens.set(token, HIDDEN_TOKENS.get(crypto.createHash('sha256').update(token).digest('hex').slice(0, 16)) || '');
+    if (seenTokens.get(token)) found.add(seenTokens.get(token));
+  }
   return found;
+}
+function isSyntheticUuid(uuid) {
+  return SYNTHETIC_UUID_RE.test(String(uuid || ''));
+}
+function auditPublicFile(repoPath, text) {
+  const problems = new Set();
+  const rel = String(repoPath || '');
+  const body = String(text || '');
+  for (const [pattern, why] of FORBIDDEN) if (pattern.test(body)) problems.add(why);
+  for (const why of hiddenWords(rel)) problems.add(`filename ${why}`);
+  for (const why of hiddenWords(body)) problems.add(why);
+  if (TICKET_RE.test(rel)) problems.add('filename references an internal ticket ID');
+  if (TICKET_RE.test(body)) problems.add('references an internal ticket ID');
+  const uuids = body.match(UUID_RE) || [];
+  for (const uuid of uuids) {
+    if (!isSyntheticUuid(uuid)) {
+      problems.add(`contains non-synthetic UUID (${uuid.slice(0, 8)}...)`);
+    }
+  }
+  return [...problems];
 }
 
 function walk(dir) {
@@ -79,8 +119,7 @@ function check(files) {
   for (const [repoPath, abs] of files) {
     if (!TEXT.test(repoPath)) { problems.push(`${repoPath}: not a text source file`); continue; }
     const text = fs.readFileSync(abs, 'utf8');
-    for (const [pattern, why] of FORBIDDEN) if (pattern.test(text)) problems.push(`${repoPath}: ${why}`);
-    for (const why of hiddenWords(text)) problems.push(`${repoPath}: ${why}`);
+    for (const why of auditPublicFile(repoPath, text)) problems.push(`${repoPath}: ${why}`);
     if (/\.(?:cjs|js|mjs)$/.test(repoPath)) {
       for (const m of text.matchAll(/require\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g)) {
         const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(repoPath), m[1]));
@@ -260,4 +299,4 @@ if (require.main === module) {
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
 }
 
-module.exports = { buildPublicRepo, collect, check, hiddenWords, readChecksums };
+module.exports = { buildPublicRepo, collect, check, hiddenWords, auditPublicFile, isSyntheticUuid, FORBIDDEN, HIDDEN, HIDDEN_TOKENS, TICKET_RE, readChecksums };

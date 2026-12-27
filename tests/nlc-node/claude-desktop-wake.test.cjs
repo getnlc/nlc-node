@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3 (the PC): the Claude desktop plug lists the computer's Claude desktop agents and gives the Doorbell the command that wakes one:
+// the Claude desktop plug lists the computer's Claude desktop agents and gives the Doorbell the command that wakes one:
 // the desktop host's own submit (claude-desktop-agentmail deliver) on the session the agent is linked to now.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const wakeModule = require('../../packages/nlc-central-transport/plugs/claude-desktop-wake.cjs');
@@ -75,10 +75,10 @@ test('wake recovers on the same attempt when legacy binding points to a dead ses
   const dir = home(t), hooks = path.join(dir, 'hooks'), state = path.join(dir, 'state');
   fs.mkdirSync(hooks, { recursive: true });
   fs.mkdirSync(state, { recursive: true });
-  const DEAD = '81d6f0b2-c3b2-4147-b0e7-c1a947c9f54e';
+  const DEAD = 'bbbb5555-5555-4555-8555-555555555555';
   const LIVE = '22222222-2222-4222-8222-222222222222';
-  const AGENT = '18c85f3a-17d9-473f-a61f-ad3cfdb65aaf';
-  const HOST = 'local_985f2b6b-a08b-4b3a-b117-03e73845f83a';
+  const AGENT = 'cccc6666-6666-4666-8666-666666666666';
+  const HOST = 'local_dddd7777-7777-4777-8777-777777777777';
   const TOKEN = 'peer-token-0123456789abcdef';
   const socketPath = process.platform === 'win32'
     ? '\\\\.\\pipe\\LOCAL\\cc-msg-' + crypto.randomBytes(8).toString('hex')
@@ -155,12 +155,12 @@ test('wake recovers on the same attempt when legacy binding points to a dead ses
   assert.equal(serverConnections, 0, 'unknown submission outcome must never fall through to a second send');
 });
 
-test('REPA-2026-12-23-44: legacy connection-source_<uuid>.json binding is listed by listAgents, synced by syncLegacyBinding, and mailAuthentication fallback wakes via own.deliverToSession', async t => {
+test('legacy connection-source_<uuid>.json binding is listed by listAgents, synced by syncLegacyBinding, and mailAuthentication fallback wakes via own.deliverToSession', async t => {
   const net = require('node:net'), crypto = require('node:crypto');
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
-  const DEAD = '81d6f0b2-c3b2-4147-b0e7-c1a947c9f54e';
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
+  const DEAD = 'bbbb5555-5555-4555-8555-555555555555';
   const LIVE = '22222222-2222-4222-8222-222222222222';
-  const HOST = 'local_985f2b6b-a08b-4b3a-b117-03e73845f83a';
+  const HOST = 'local_dddd7777-7777-4777-8777-777777777777';
   const TOKEN = 'peer-token-0123456789abcdef';
 
   const dir = home(t), hooks = path.join(dir, 'hooks'), state = path.join(dir, 'state');

@@ -1,5 +1,5 @@
 'use strict';
-// HF-2026-11-11-16: the token rotates every few minutes. A sign-in refused with an older token than the saved one must
+// the token rotates every few minutes. A sign-in refused with an older token than the saved one must
 // reload the newest saved token and retry without wiping the pairing; only a refused newest token ends the pairing,
 // and then the Node asks its NLC again by itself so the owner's Allow is the only step.
 const test = require('node:test');
@@ -69,7 +69,7 @@ test('refused with the newest token: the pairing is kept and the Node asks its N
   await c.start();
   await until(() => nlc.seen.requests >= 1, 'a link request after the refusal');
   assert.equal(c.status(), 'disconnected', 'the window keeps saying Disconnected while it asks in the background');
-  assert.equal(store.calls.clears, 0, 'a refused newest token alone no longer wipes the pairing (HF-2026-11-21-19)');
+  assert.equal(store.calls.clears, 0, 'a refused newest token alone no longer wipes the pairing');
   nlc.seen.allow = true; // the owner presses Allow
   await until(() => c.status() === 'connected', 'connected after Allow');
   assert.equal(store.peek().token, 'T_allowed');

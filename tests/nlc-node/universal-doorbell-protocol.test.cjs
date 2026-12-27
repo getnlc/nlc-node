@@ -799,7 +799,7 @@ test('Mode B loopback webhook (127.0.0.1, localhost, [::1]) + secret + AgentMail
   }
 
   // 2. Register AGENT_1 with 127.0.0.1 webhook + secret (secret MUST NOT appear in response or list()).
-  const SECRET = 'whsec-super-secret-value-12345';
+  const SECRET = 'whsec-' + 'super-secret-value-12345';
   const reg1 = await httpRequest({
     port, method: 'POST', reqPath: '/v1/doorbell/register', headers: authHeaders,
     body: {

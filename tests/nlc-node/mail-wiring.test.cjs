@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3 (contracts/carrier-one-guaranteed-path-from-central-to-every-agent.md): NLC Node runs the one receiver. The connector starts
+// NLC Node runs the one receiver. The connector starts
 // it (createNodeMail) as soon as the Central connection exists (its installation credential is on this computer), is event-driven (no timer), and
 // stops it when the connector stops. Before the connection exists it starts nothing.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
@@ -38,7 +38,7 @@ test('before the connection exists nothing starts, and the first agent event aft
   assert.equal(f.started.length, 1);
 });
 
-// BUIL-2026-11-29-10 P3: a receiver that fails to start says so. Its state is in the Node's health and in <state>/mail-status.json (the failure's own message).
+// a receiver that fails to start says so. Its state is in the Node's health and in <state>/mail-status.json (the failure's own message).
 test('the receiver reports running, waiting for a connection, or failed with its own message, in health and in mail-status.json', async t => {
   const none = fixture(t, { credential: false }); const waiting = none.connector.descriptor.create(); await waiting.start();
   assert.equal(waiting.health().mail.state, 'waiting_for_connection');

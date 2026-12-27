@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-13-32: PC NLC Node carrier-receiver must not starve fresh delivery receipts behind old uncertain rows.
+// PC NLC Node carrier-receiver must not starve fresh delivery receipts behind old uncertain rows.
 // 1. recover() (called every 60s by QUIET_STREAM_CATCHUP and by mail.cjs on receipt sign) and ingest() must not reset reconcileAfter back to row 1.
 // 2. Newly signed receipts (from watchRecord / portBus) and already-signed receipts in signed.json at startup must be prioritized and settled promptly ahead of old uncertain backlog.
 // 3. Reconciling a row that settles must not engage exponential unsettledHold backoff.

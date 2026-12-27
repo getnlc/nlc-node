@@ -1,11 +1,11 @@
 'use strict';
-// NN2-2026-12-17-02: antigravity-plug toNodeEvent forwards transcript_path across lifecycle events
+// antigravity-plug toNodeEvent forwards transcript_path across lifecycle events
 // and stop_hook_active + last_assistant_message on Stop so Node hooks receive Antigravity's Stop state.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const plug = require('../../packages/nlc-central-transport/plugs/antigravity-plug.cjs');
 
-const CONV_ID = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+const CONV_ID = '11111111-1111-4111-8111-111111111111';
 
 test('Stop with native Antigravity payload maps transcript_path and stop_hook_active: true', () => {
   const res = plug.toNodeEvent('Stop', {

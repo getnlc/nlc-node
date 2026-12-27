@@ -1,6 +1,6 @@
 'use strict';
 
-// HF-2026-11-14-07: leftover records from before a restart must never stop NLC Node from starting at sign-in.
+// leftover records from before a restart must never stop NLC Node from starting at sign-in.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

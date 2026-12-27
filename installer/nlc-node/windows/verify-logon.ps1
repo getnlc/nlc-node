@@ -1,7 +1,7 @@
 param([Parameter(Mandatory = $true)][string]$InstallerPath)
 $ErrorActionPreference = "Stop"
 
-# HF-2026-11-14-07: after a restart NLC Node must start at sign-in even when records from before the restart are left behind: a ready record and an instance lock holding the id of another live program, and an old Quit marker.
+# after a restart NLC Node must start at sign-in even when records from before the restart are left behind: a ready record and an instance lock holding the id of another live program, and an old Quit marker.
 # Fired the two ways Windows starts it at sign-in: the launch-at-login entry and the scheduled task.
 function Wait-Until([scriptblock]$Test, [int]$Seconds, [string]$What) {
   $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)

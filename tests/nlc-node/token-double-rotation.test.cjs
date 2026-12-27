@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-11-23-09: two renewals inside one grace (an answer that never reached the computer, asked again) must not strand
+// two renewals inside one grace (an answer that never reached the computer, asked again) must not strand
 // a computer that still holds the first token: every token handed out in the last grace stays good.
 const test = require('node:test');
 const assert = require('node:assert/strict');

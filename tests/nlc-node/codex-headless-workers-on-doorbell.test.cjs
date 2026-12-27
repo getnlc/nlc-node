@@ -1,5 +1,5 @@
 'use strict';
-// NN2-2026-12-04-02 (BUIL-2026-11-29-10 B4): after Carrier B4 removes the PC admission, an enrolled durable headless Codex worker (placement cli, source exec,
+// after Carrier B4 removes the PC admission, an enrolled durable headless Codex worker (placement cli, source exec,
 // a valid worker selection) gets mail only if it is on the Node's Doorbell. The codex plug lists such workers, each with its own wake command, using the
 // one shared rule (lib/agentmail-worker-selection.cjs). Built the way the Node builds it: the real plugs folder, no injected admission.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');

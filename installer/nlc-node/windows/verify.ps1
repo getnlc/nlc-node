@@ -206,7 +206,7 @@ if ((Get-Content -Raw -Path $ready | ConvertFrom-Json).pid -ne $hostPidBefore) {
 if (@(Get-Process -Name "NLC Node" -ErrorAction SilentlyContinue).Count -ne 1) { throw "NLC Node has more than one tray after a second launch." }
 if (@(Get-Process -Name "NLC Node Host" -ErrorAction SilentlyContinue).Count -ne 1) { throw "NLC Node has more than one host after a second launch." }
 
-# HF-2026-11-09-14: the installer registered the restart supervisor, and its task really starts the Host again.
+# the installer registered the restart supervisor, and its task really starts the Host again.
 $supervisorXml = (& schtasks.exe /Query /TN "NLC Node" /XML | Out-String)
 if ($LASTEXITCODE -ne 0 -or $supervisorXml -notmatch 'PT5M' -or $supervisorXml -notmatch '--supervised') { throw "NLC Node restart supervision was not registered by the installer." }
 $killedHostPid = (Get-Content -Raw -Path $ready | ConvertFrom-Json).pid

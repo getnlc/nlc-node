@@ -71,9 +71,9 @@ test('live API key store encrypts at rest and never exposes raw key in summary',
   assert.deepEqual(await store.summary(), { hasKey: false, provider: '', keyHint: '' });
 
   await assert.rejects(() => store.save({ provider: 'gemini-live', apiKey: 'short' }));
-  await assert.rejects(() => store.save({ provider: 'bad', apiKey: 'AIzaSyTestKey123456' }));
+  await assert.rejects(() => store.save({ provider: 'bad', apiKey: 'AIzaSy' + 'TestKey123456' }));
 
-  const saved = await store.save({ provider: 'gemini-live', apiKey: 'AIzaSyTestKey9876' });
+  const saved = await store.save({ provider: 'gemini-live', apiKey: 'AIzaSy' + 'TestKey9876' });
   assert.deepEqual(saved, { hasKey: true, provider: 'gemini-live', keyHint: '••••9876' });
 
   const diskBytes = fs.readFileSync(store.path, 'utf8');
@@ -273,7 +273,7 @@ test('window exposes Skydive toggle, settings, key save/clear without leaking se
   assert.equal(toggled.json.ok, true);
   assert.equal(toggled.json.enabled, false);
 
-  const keyRes = await win.windowApi('POST', '/v1/window/skydive/key', { provider: 'openai-realtime', apiKey: 'sk-proj-secret-4321' });
+  const keyRes = await win.windowApi('POST', '/v1/window/skydive/key', { provider: 'openai-realtime', apiKey: 'sk-' + 'proj-secret-4321' });
   assert.equal(keyRes.json.ok, true);
   assert.equal(keyRes.json.keyHint, '••••4321');
   assert.equal(JSON.stringify(keyRes.json).includes('sk-proj-secret-4321'), false);

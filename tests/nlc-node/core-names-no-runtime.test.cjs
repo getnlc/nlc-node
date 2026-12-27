@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10, contract "Node runtime-agnostic" (27 Nov): NLC Node core names no runtime; runtime code lives only in plugs.
+// contract "Node runtime-agnostic" (27 Nov): NLC Node core names no runtime; runtime code lives only in plugs.
 // Pass: a source scan of Node core finds no runtime name (the plugs under packages/nlc-central-transport/plugs own them).
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
 const CORE = path.join(__dirname, '..', '..', 'lib', 'nlc-node');

@@ -1,6 +1,6 @@
 'use strict';
 
-// External Kimi runtime plug for NLC Node's Doorbell (NN2-2026-12-05-01 / REPA-2026-12-05-41 plan v15, gates G1 and G3).
+// External Kimi runtime plug for NLC Node's Doorbell.
 // Lists the Kimi conversations this computer has switched on (desktop.agents) with mailCapabilities: ['agentmail'] (no memo,
 // because Kimi has no natural hook in Node). Declares no desktop place, config root, installer, or attach hook: Node never
 // connects Central to a Kimi app by itself.

@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3: every Node build carries the runtime plugs. The published builds were made with NLC_NODE_WITHOUT_CENTRAL_TRANSPORT=1 and so had no
+// every Node build carries the runtime plugs. The published builds were made with NLC_NODE_WITHOUT_CENTRAL_TRANSPORT=1 and so had no
 // plugs folder at all: the installed Node found no plug, no Central connection, and never started its receiver. The plugs travel in the public source, so
 // they are staged beside the host (Windows) or in Resources (macOS) whether or not the private Central package is staged.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');

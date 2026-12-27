@@ -23,7 +23,7 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
 }
 
 // A Mac app opened from the Dock has a short PATH, so the usual places a Node program lives are looked in too; failing those, the Node host itself
-// runs the wake script (--run-wake-script), so a computer with no Node of its own still wakes its agents (REPA-2026-12-17-77).
+// runs the wake script (--run-wake-script), so a computer with no Node of its own still wakes its agents.
 function findWakeRunner({ env = process.env, platform = process.platform, programDir = path.dirname(process.execPath) } = {}) {
   const named = findNodeProgram({ env, platform });
   if (named) return { file: named, prefix: [] };
@@ -312,7 +312,7 @@ const driver = createRuntimeDriver({
   completeWake: claudeCompleteWake,
 });
 
-// BUIL-2026-11-29-10 P3b-4: how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
+// how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
   driver,
   // Imported registrations are lookup hints only. A sibling plug may not replace this runtime.
@@ -329,7 +329,7 @@ const desktop = Object.freeze({
   },
   configRoot({ homeDir, env }) { return env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'); },
   installerArgs(where) { return []; },
-  // BUIL-2026-11-29-10 P3: the Claude desktop agents this computer can wake, each with the command the Doorbell runs to wake it: a real node program
+  // the Claude desktop agents this computer can wake, each with the command the Doorbell runs to wake it: a real node program
   // running claude-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no agent is offered.
   agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
   applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./claude-desktop-session.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },

@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3: how a Claude desktop agent is woken by NLC Node's Doorbell. The Doorbell runs this file with the wake packet on stdin
+// how a Claude desktop agent is woken by NLC Node's Doorbell. The Doorbell runs this file with the wake packet on stdin
 // ({agentId, message, metadata}). It hands the message to the session the agent is linked to now, through the desktop host adapter that is installed
 // beside the computer's Claude desktop hooks (claude-agent-link and claude-desktop-agentmail). It has no requires beyond Node's own, so the plug can
 // write it to disk for a real node program to run. It exits 0 only when the host accepted the message; any other exit means nothing was submitted.
@@ -24,7 +24,7 @@ function hooksDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_DESKTOP_HOOKS_DIR || path.join(homeDir, '.codex', 'hooks');
 }
 
-// REPA-2026-12-17-77: what a computer with only NLC Node uses. Loaded beside this file, written next to it by the plug.
+// what a computer with only NLC Node uses. Loaded beside this file, written next to it by the plug.
 function sessionModule() { try { return require('./claude-desktop-session.cjs'); } catch { return null; } }
 
 // The enabled Claude desktop agents on this computer, one row per agent: those the older desktop hooks bound (when they are installed), and every

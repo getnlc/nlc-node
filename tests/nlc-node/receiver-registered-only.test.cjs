@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 P3 (Lead 30 Nov 2026 2:12 PM SGT): NLC Node's receiver only handles agents that are on its Doorbell. A computer with a long mail
+// NLC Node's receiver only handles agents that are on its Doorbell. A computer with a long mail
 // history must not replay it, and a refusal of an agent that is not on the Doorbell must not rewrite the state file (standards/no-sweep-or-scan.md).
 // Seen on the owner's PC: the receiver staged the installation's whole history, refused every recipient on every retry, and rewrote a 10-13 MB state
 // file continuously (0.5 to 0.75 core, never ready).

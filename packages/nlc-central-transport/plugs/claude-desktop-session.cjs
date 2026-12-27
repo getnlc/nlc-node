@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-17-77: the Claude desktop wake that needs nothing installed beside NLC Node. A computer that has only NLC Node (a Mac, a Linux
+// the Claude desktop wake that needs nothing installed beside NLC Node. A computer that has only NLC Node (a Mac, a Linux
 // desktop, or a Windows PC without the older Desktop Gateway) wakes a Claude desktop agent with this file alone. It uses Node's own modules only,
 // because the Doorbell writes it to disk beside the wake script for a real node program to run.
 //
@@ -1361,7 +1361,7 @@ async function wakeAgent({ agentId, message }, where = {}, options = {}) {
   return deliverToSession(resolved.record, message, where, options);
 }
 
-// ---- NN2-2026-12-21-01: Bounded telemetry inspection for the Dead-Loop Watchdog ----
+// ---- Bounded telemetry inspection for the Dead-Loop Watchdog ----
 const INSPECT_TAIL_BYTES = 256 * 1024;
 const SUBAGENT_RECENT_MS = 6 * 3600 * 1000;
 const CLAUDE_MUTATING_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'write_to_file', 'replace_file_content', 'multi_replace_file_content']);

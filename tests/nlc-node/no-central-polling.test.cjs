@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-24-02: Permanent CI guard against Central polling and /runtime/mcp memory_open loops.
+// Permanent CI guard against Central polling and /runtime/mcp memory_open loops.
 // Ensures binding resolution is strictly event-driven (local agent-records.json + SSE agent_binding_updated + one-shot read-only hydration).
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -19,7 +19,7 @@ const { createNodeMail } = require(path.join(ROOT, 'lib', 'nlc-node', 'mail.cjs'
 
 const AGENT = '11111111-1111-4111-8111-111111111111';
 const SESSION = '33333333-3333-4333-8333-333333333333';
-const HOST = 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7';
+const HOST = 'local_88888888-8888-4888-8888-888888888888';
 const TOKEN = 'peer-token-0123456789abcdef';
 
 function tmpDir(t, prefix) {

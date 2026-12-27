@@ -1,5 +1,5 @@
 'use strict';
-// NN2-2026-12-05-01 (REPA-2026-12-05-41 plan v15, gates G1 and G3): how a Kimi conversation is found and woken by NLC Node's Doorbell.
+// how a Kimi conversation is found and woken by NLC Node's Doorbell.
 // A worker is one Kimi conversation; this computer's registration for it (gateway-runtime/kimi-agent-bindings/<conversation id>.json)
 // says it is switched on. The Doorbell runs this file with the wake packet on stdin ({agentId, message, metadata}). It hands the message
 // to the Kimi app's own local runner control through the registration reader that sits beside this computer's local mail files

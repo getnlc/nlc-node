@@ -1,5 +1,5 @@
 'use strict';
-// HF-2026-11-10-05: the installers' last lines never send a person to a code they do not have.
+// the installers' last lines never send a person to a code they do not have.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

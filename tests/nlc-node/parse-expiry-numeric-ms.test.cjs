@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-11-27-14: ui/lib/node-backend.js returns expiresAt as numeric Unix ms (7 days out).
+// ui/lib/node-backend.js returns expiresAt as numeric Unix ms (7 days out).
 // createTokenStore.save() stringifies it ("1796295972000"). Date.parse() returned NaN on digit strings,
 // causing scheduleRefresh() to fall back to REFRESH_RETRY_MS (5 minutes = 288 rotations/day).
 const test = require('node:test');

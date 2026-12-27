@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-17-77 & REPA-2026-12-24-02: a computer with only NLC Node (a Mac, a Linux desktop, a Windows PC without the older Desktop Gateway)
+// a computer with only NLC Node (a Mac, a Linux desktop, a Windows PC without the older Desktop Gateway)
 // wakes a Claude desktop agent from the live session records Claude writes (<claude>/sessions/<pid>.json and its .key), delivering over the socket
 // the record names. Binding resolution is event-driven (local agent-records.json, SSE agent_binding_updated, and read-only session-bindings hydration).
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path'), net = require('node:net'), crypto = require('node:crypto'), cp = require('node:child_process');
@@ -8,7 +8,7 @@ const PLUGS = path.join(__dirname, '..', '..', 'packages', 'nlc-central-transpor
 const session = require(path.join(PLUGS, 'claude-desktop-session.cjs'));
 const wakeModule = require(path.join(PLUGS, 'claude-desktop-wake.cjs'));
 const plug = require(path.join(PLUGS, 'claude-plug.cjs'));
-const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '33333333-3333-4333-8333-333333333333', HOST = 'local_7bde83f3-9420-4bde-9adf-8c8b12c10ae7';
+const AGENT = '11111111-1111-4111-8111-111111111111', SESSION = '33333333-3333-4333-8333-333333333333', HOST = 'local_88888888-8888-4888-8888-888888888888';
 const SESSION2 = '44444444-4444-4444-8444-444444444444';
 const TOKEN = 'peer-token-0123456789abcdef';
 
@@ -405,8 +405,8 @@ test('wakeAgent performs at most 1 read-only session-bindings lookup on a stale 
   assert.equal(doorbell.agents[AGENT].sessionId, SESSION, 'doorbell.json healed to live session');
 });
 
-test('REPA-2026-12-23-44: non-UUID connection-source_<uuid> agentId resolves across agent-records, SSE, session-bindings, roster, doorbell sync, and wakes idle session with priority now', async (t) => {
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+test('non-UUID connection-source_<uuid> agentId resolves across agent-records, SSE, session-bindings, roster, doorbell sync, and wakes idle session with priority now', async (t) => {
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
   const dir = workspace(t);
   const socketPath = socketPathIn(dir);
   liveSession(dir, { socketPath, sessionId: SESSION, status: 'idle' });
@@ -484,7 +484,7 @@ test('REPA-2026-12-23-44: non-UUID connection-source_<uuid> agentId resolves acr
   assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'doorbell.json'), 'utf8')).agents[CONN_AGENT].sessionId, SESSION);
 });
 
-test('REPA-2026-12-23-44: still rejects non-UUID sessionId and invalid/path-traversal agentIds', (t) => {
+test('still rejects non-UUID sessionId and invalid/path-traversal agentIds', (t) => {
   const dir = workspace(t);
   const socketPath = socketPathIn(dir);
   liveSession(dir, { socketPath, sessionId: SESSION });
@@ -493,7 +493,7 @@ test('REPA-2026-12-23-44: still rejects non-UUID sessionId and invalid/path-trav
   const badAgents = ['../bad', 'a/b', 'a\\b', 'foo..bar', '', '.hidden', '-dash', 'has space', 'trailing.', 'CON', 'con', 'prn', 'aux', 'nul', 'NUL.txt', 'com1', 'COM9.json', 'lpt1'];
   const updates = [
     ...badAgents.map((agentId) => ({ sessionId: SESSION, agentId })),
-    { sessionId: 'not-a-uuid-session', agentId: 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0' },
+    { sessionId: 'not-a-uuid-session', agentId: 'connection-source_aaaa4444-4444-4444-8444-444444444444' },
   ];
   const res = session.applyBindingUpdates(state, updates, { homeDir: dir, env: {} });
   assert.equal(res.changed, false);
@@ -508,7 +508,7 @@ test('REPA-2026-12-23-44: still rejects non-UUID sessionId and invalid/path-trav
     agents: {
       '../bad': { id: '../bad', runtime: 'claude', linkedSessionId: SESSION },
       'a/b': { id: 'a/b', runtime: 'claude', linkedSessionId: SESSION },
-      'connection-source_42896fdf-48ce-4087-befd-b398a37934d0': { id: 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0', runtime: 'claude', linkedSessionId: 'not-a-uuid' },
+      'connection-source_aaaa4444-4444-4444-8444-444444444444': { id: 'connection-source_aaaa4444-4444-4444-8444-444444444444', runtime: 'claude', linkedSessionId: 'not-a-uuid' },
     },
   }));
   assert.equal(session.localSessionAgents({ homeDir: dir, env: {} }).size, 0);
@@ -516,11 +516,11 @@ test('REPA-2026-12-23-44: still rejects non-UUID sessionId and invalid/path-trav
   for (const bad of badAgents) {
     assert.equal(session.syncDoorbellEntry(state, bad, record, { homeDir: dir, env: {} }), false);
   }
-  assert.equal(session.syncDoorbellEntry(state, 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0', { ...record, sessionId: 'not-a-uuid' }, { homeDir: dir, env: {} }), false);
+  assert.equal(session.syncDoorbellEntry(state, 'connection-source_aaaa4444-4444-4444-8444-444444444444', { ...record, sessionId: 'not-a-uuid' }, { homeDir: dir, env: {} }), false);
 });
 
-test('REPA-2026-12-24-50: localSessionAgents and normalizeBindingUpdates accept Claude-family runtimes for connection-source_* while still rejecting non-Claude runtimes', async (t) => {
-  const CONN_AGENT = 'connection-source_42896fdf-48ce-4087-befd-b398a37934d0';
+test('localSessionAgents and normalizeBindingUpdates accept Claude-family runtimes for connection-source_* while still rejecting non-Claude runtimes', async (t) => {
+  const CONN_AGENT = 'connection-source_aaaa4444-4444-4444-8444-444444444444';
   const claudeFamily = ['claude', 'claude-desktop', 'claude_desktop', 'claude-code', 'claude-code-nlc-link', 'Claude-Code-NLC-Link'];
   const nonClaude = ['codex', 'kimi', 'hermes', 'openclaw', 'chatgpt'];
 

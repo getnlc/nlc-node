@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10: a caller that sends the Node a wrong event gets a plain refusal, and nothing is run.
+// a caller that sends the Node a wrong event gets a plain refusal, and nothing is run.
 // The Node names no runtime, so the refusal names the five hook ports a plug may use.
 const assert = require('node:assert/strict');
 const test = require('node:test');

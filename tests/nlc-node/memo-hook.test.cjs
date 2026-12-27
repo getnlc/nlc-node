@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-11-29-10 / NN2-2026-12-04-01: NLC Node serves POST /v1/memo/natural-hook on its loopback from the
+// NLC Node serves POST /v1/memo/natural-hook on its loopback from the
 // Carrier's one Memo code (lib/carrier-memo-facade.cjs + the one shared receiver), with constant-time
 // localPrincipalDigest and Doorbell agent+runtime identity checks before the receiver runs.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path'), http = require('node:http');

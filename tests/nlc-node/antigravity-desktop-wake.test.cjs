@@ -1,5 +1,5 @@
 'use strict';
-// REPA-2026-12-06-18 / NN2-2026-12-06-01 (the PC): the antigravity plug lists the computer's registered Antigravity workers (desktop.agents), so the Node
+// the antigravity plug lists the computer's registered Antigravity workers (desktop.agents), so the Node
 // puts them on its Doorbell and declares agentmail and memo for them; with no listing Central holds no mail capability for a worker and refuses mail to it.
 // Only registrations that are switched on are listed. Waking one is the Antigravity app's own send-message, through the local registration reader.
 const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), os = require('node:os'), path = require('node:path');
@@ -114,8 +114,8 @@ test('listAgents includes continue_agent-bound Antigravity agents from agent-rec
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
-  const P2 = '019fc74d-dc7f-7292-9107-ac85db9e355f', S2 = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const P1 = '00000000-0000-7000-8000-000000000001', S1 = '11111111-aaaa-4111-8111-111111111111';
+  const P2 = '00000000-0000-7000-8000-000000000002', S2 = '22222222-bbbb-4222-8222-222222222222';
   const P3 = '11111111-1111-4111-8111-111111111111', S3 = '22222222-2222-4222-8222-222222222222';
   const P4 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', S4 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const db1 = path.join(convDir, S1 + '.db');
@@ -147,7 +147,7 @@ test('wake resolves a continue_agent-bound permanent agentId to its linked Antig
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const P1 = '00000000-0000-7000-8000-000000000001', S1 = '11111111-aaaa-4111-8111-111111111111';
   fs.writeFileSync(path.join(convDir, S1 + '.db'), '');
   agentRecords(dir, {
     [P1]: { id: P1, name: 'Tess', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-11T13:19:15.815Z' },
@@ -172,7 +172,7 @@ test('Node mail routes mail addressed to a continue_agent-bound Antigravity agen
   const logFile = path.join(dir, 'deliveries.json');
   fs.mkdirSync(convDir, { recursive: true });
   fs.mkdirSync(readerDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824', S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
+  const P1 = '00000000-0000-7000-8000-000000000001', S1 = '11111111-aaaa-4111-8111-111111111111';
   const dbPath = path.join(convDir, S1 + '.db');
   const db = new DatabaseSync(dbPath);
   let mail;
@@ -222,9 +222,9 @@ test('previousSessionIds window with newer .db or non-empty -wal beats older lin
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
-  const S_PREV = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
-  const S_LINKED = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const P1 = '00000000-0000-7000-8000-000000000001';
+  const S_PREV = '11111111-aaaa-4111-8111-111111111111';
+  const S_LINKED = '22222222-bbbb-4222-8222-222222222222';
   const prevDb = path.join(convDir, S_PREV + '.db');
   const linkedDb = path.join(convDir, S_LINKED + '.db');
   fs.writeFileSync(prevDb, 'prev');
@@ -266,7 +266,7 @@ test('newer agent-records.json window beats older static binding in both listAge
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const P1 = '00000000-0000-7000-8000-000000000001';
   const S_STATIC = '11111111-1111-4111-8111-111111111111';
   const S_ACTIVE = '22222222-2222-4222-8222-222222222222';
   const staticDb = path.join(convDir, S_STATIC + '.db');
@@ -300,9 +300,9 @@ test('0-byte -wal with newer mtime does not beat an actually active conversation
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
-  const S_IDLE = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
-  const S_ACTIVE = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const P1 = '00000000-0000-7000-8000-000000000001';
+  const S_IDLE = '11111111-aaaa-4111-8111-111111111111';
+  const S_ACTIVE = '22222222-bbbb-4222-8222-222222222222';
   const idleDb = path.join(convDir, S_IDLE + '.db');
   const activeDb = path.join(convDir, S_ACTIVE + '.db');
   fs.writeFileSync(idleDb, 'idle');
@@ -350,7 +350,7 @@ test('multiple binding files for the same agentId pick the most recently active 
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
+  const P1 = '00000000-0000-7000-8000-000000000001';
   const S1 = '11111111-1111-4111-8111-111111111111';
   const S2 = '99999999-9999-4999-8999-999999999999';
   const db1 = path.join(convDir, S1 + '.db');
@@ -381,7 +381,7 @@ test('enabled: false still blocks listing and refuses wake even when agent-recor
   const dir = home(t);
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
-  const P2 = '019fc74d-dc7f-7292-9107-ac85db9e355f';
+  const P2 = '00000000-0000-7000-8000-000000000002';
   const S1 = '11111111-1111-4111-8111-111111111111';
   const S2 = '99999999-9999-4999-8999-999999999999';
   const S3 = '33333333-3333-4333-8333-333333333333';
@@ -421,9 +421,9 @@ test('NodeMail live-switches from S1 to S2 and back to S1 without restarting Nod
   const logFile = path.join(dir, 'deliveries.jsonl');
   fs.mkdirSync(convDir, { recursive: true });
   fs.mkdirSync(readerDir, { recursive: true });
-  const P1 = '01a10aa5-e644-7d40-8c4e-9d1fb1dd7824';
-  const S1 = '370a1d51-3a9f-47b6-8600-c4ec9920a645';
-  const S2 = '0cd09a42-65bb-4f6e-9041-648072840097';
+  const P1 = '00000000-0000-7000-8000-000000000001';
+  const S1 = '11111111-aaaa-4111-8111-111111111111';
+  const S2 = '22222222-bbbb-4222-8222-222222222222';
   const dbPath1 = path.join(convDir, S1 + '.db');
   const dbPath2 = path.join(convDir, S2 + '.db');
   const db1 = new DatabaseSync(dbPath1);
