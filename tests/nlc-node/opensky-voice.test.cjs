@@ -934,10 +934,11 @@ test('Settings AI switcher saves key:openrouter immediately when key exists, kee
       createElement: () => ({ content: { querySelector: () => null }, getContext: () => ({ measureText: () => ({}) }) }),
     };
 
+    let webviewListener = null;
     const windowObj = {
       addEventListener: () => {},
       dispatchEvent: () => {},
-      chrome: null,
+      chrome: { webview: { addEventListener: (_, fn) => { webviewListener = fn; }, postMessage: (msg) => { if (msg === 'key' && webviewListener) webviewListener({ data: 'key:test-key' }); } } },
       webkit: null,
     };
 

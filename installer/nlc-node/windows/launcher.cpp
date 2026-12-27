@@ -74,12 +74,17 @@ static bool processStartedBeforeRecord(DWORD processId) {
   return CompareFileTime(&created, &info.ftLastWriteTime) <= 0;
 }
 
-static bool existingReadyRecordIsLive(const std::string& record) {
+// Whether the Node that wrote the record is still running, whatever it said about its health.
+static bool recordedNodeIsRunning(const std::string& record) {
   const std::string marker = "\"pid\":";
   const size_t position = record.find(marker);
-  if (record.find("\"state\":\"ready\"") == std::string::npos || position == std::string::npos) return false;
+  if (position == std::string::npos) return false;
   const DWORD processId = static_cast<DWORD>(strtoul(record.c_str() + position + marker.length(), nullptr, 10));
   return processId > 0 && processIsAlive(processId) && processStartedBeforeRecord(processId);
+}
+
+static bool existingReadyRecordIsLive(const std::string& record) {
+  return record.find("\"state\":\"ready\"") != std::string::npos && recordedNodeIsRunning(record);
 }
 
 static bool diagnosticsReportValid(const std::string& report) {
@@ -205,6 +210,7 @@ static const wchar_t* TRAY_MUTEX = L"Local\\NLCNodeTray";
 static const UINT WM_TRAY = WM_APP + 1;
 static const UINT WM_SHOW_NODE_WINDOW = WM_APP + 2;
 static const UINT TIMER_REFRESH = 1;
+static const int EXIT_TRAY_SILENT = 3; // the Node reads this and opens the browser instead
 static const UINT MENU_OPEN = 1;
 static const UINT MENU_QUIT = 2;
 
@@ -213,6 +219,8 @@ enum class Indicator { Connected, Paused, Offline };
 static std::wstring windowUrl() {
   const std::wstring stateDirectory = localStateDirectory();
   if (stateDirectory.empty()) return L"";
+  // A port left behind by a Node that is gone may belong to another program by now.
+  if (!recordedNodeIsRunning(readReadyRecord())) return L"";
   const std::string record = readTextFile(stateDirectory + L"\\endpoint.json");
   const std::string marker = "\"port\":";
   const size_t position = record.find(marker);
@@ -222,12 +230,13 @@ static std::wstring windowUrl() {
   return L"http://127.0.0.1:" + std::to_wstring(port) + WINDOW_PATH;
 }
 
-static void writeTextFile(const std::wstring& filePath, const std::string& text) {
+static bool writeTextFile(const std::wstring& filePath, const std::string& text) {
   HANDLE file = CreateFileW(filePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return;
+  if (file == INVALID_HANDLE_VALUE) return false;
   DWORD written = 0;
-  WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+  const bool complete = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
   CloseHandle(file);
+  return complete;
 }
 
 // ---- The Node window: the tray app's own native window holding the host's loopback page (a WebView2 control) ----
@@ -259,7 +268,7 @@ static ULONGLONG flyoutHiddenAt = 0;
 static ULONGLONG flyoutShownAt = 0;
 static HWINEVENTHOOK foregroundHook = nullptr;
 
-static void writeTextFile(const std::wstring& filePath, const std::string& text);
+static bool writeTextFile(const std::wstring& filePath, const std::string& text);
 
 static std::string toUtf8(const std::wstring& text) {
   const int length = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -268,9 +277,16 @@ static std::string toUtf8(const std::wstring& text) {
   return utf8;
 }
 
-static void recordWindowState(const wchar_t* fileName, const std::string& text) {
+static bool recordWindowState(const wchar_t* fileName, const std::string& text) {
   const std::wstring stateDirectory = localStateDirectory();
-  if (!stateDirectory.empty()) writeTextFile(stateDirectory + L"\\" + fileName, text);
+  return !stateDirectory.empty() && writeTextFile(stateDirectory + L"\\" + fileName, text);
+}
+
+// Tells the Node that this launcher hands over the key, so it is not taken for an older one and restarted. The Node waits 15 seconds for
+// this, so one that could not be written is written again with the next tick of the clock.
+static void reportLauncher() {
+  static bool reported = false;
+  if (!reported) reported = recordWindowState(L"launcher.json", "{\"window\":2,\"pid\":" + std::to_string(GetCurrentProcessId()) + "}");
 }
 
 static bool systemUsesDarkApps() {
@@ -307,6 +323,18 @@ static void applyNodeWindowTheme() {
   InvalidateRect(nodeWindow, nullptr, TRUE);
 }
 
+// The window's key, from the Node's private token file (its line break is left out). It goes to the page as a message, in memory only:
+// an address would be kept in the web view's history on disk.
+static std::wstring windowKey() {
+  const std::wstring stateDirectory = localStateDirectory();
+  if (stateDirectory.empty()) return L"";
+  std::wstring key;
+  for (const char c : readTextFile(stateDirectory + L"\\token")) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') key.push_back(static_cast<wchar_t>(c));
+  }
+  return key;
+}
+
 static void fitWebViewToWindow() {
   if (!webController || nodeWindow == nullptr) return;
   RECT bounds;
@@ -319,23 +347,33 @@ static void openOutsideTheNode(const std::wstring& address) {
   if (address.rfind(L"https://", 0) == 0) ShellExecuteW(nullptr, L"open", address.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+static bool runHost(const wchar_t* instruction);
+
 static bool addressIsTheNode(const std::wstring& address) {
   return address.rfind(L"http://127.0.0.1:", 0) == 0 || address == L"about:blank";
 }
+
+static ULONGLONG browserTriedAt = 0;
 
 static void explainMissingRuntime(HRESULT result) {
   if (runtimeMessageShown) return;
   runtimeMessageShown = true;
   recordWindowState(L"window-error.txt", "webview2-unavailable hr=" + std::to_string(static_cast<long>(result)));
-  const int choice = MessageBoxW(nodeWindow, L"NLC Node shows its window with Microsoft WebView2, which this computer does not have yet.\n\nInstall it once (it is free and takes under a minute), then click the NLC Node icon again.\n\nOpen the Microsoft download page now?", L"NLC Node", MB_YESNO | MB_ICONINFORMATION);
+  // Without WebView2 the window opens in the browser instead. Windows does not say whether a browser really appeared, so a second click
+  // within two minutes counts as "I see nothing" and offers the download. No tries the browser again.
+  if (nodeWindow != nullptr) ShowWindow(nodeWindow, SW_HIDE);
+  const bool clickedAgain = browserTriedAt != 0 && GetTickCount64() - browserTriedAt < 120000;
+  if (!clickedAgain && runHost(L"--open-window")) { browserTriedAt = GetTickCount64(); runtimeMessageShown = false; return; }
+  const int choice = MessageBoxW(nullptr, L"NLC Node opens in your browser, because this computer does not have Microsoft WebView2 yet.\n\nIf you do not see it there, install WebView2 once (it is free and takes under a minute), then click the NLC Node icon again.\n\nOpen the Microsoft download page now?", L"NLC Node", MB_YESNO | MB_ICONINFORMATION);
   if (choice == IDYES) ShellExecuteW(nullptr, L"open", WEBVIEW2_RUNTIME_PAGE, nullptr, nullptr, SW_SHOWNORMAL);
+  else if (clickedAgain && runHost(L"--open-window")) browserTriedAt = GetTickCount64();
   runtimeMessageShown = false;
 }
 
 static void navigateWebViewIfNeeded() {
   if (!webView || webViewTarget.empty()) return;
   const size_t originEnd = webViewTarget.find(L'/', 8);
-  const std::wstring origin = webViewTarget.substr(0, originEnd == std::wstring::npos ? webViewTarget.size() : originEnd);
+  const std::wstring origin = webViewTarget.substr(0, originEnd == std::wstring::npos ? webViewTarget.size() : originEnd) + L"/";
   LPWSTR current = nullptr;
   bool onTarget = false;
   if (SUCCEEDED(webView->get_Source(&current)) && current != nullptr) {
@@ -379,19 +417,91 @@ static void keepToTheNode(ICoreWebView2* view) {
     }).Get(), &token);
 }
 
+static void reopenPage(ICoreWebView2* sender);
+
+// Answers the page's request for the key, and only the page of the Node that is running now. The key is read before the port: the
+// Node removes its old port before it makes a new key, so a new key can never go to an old port.
+static void giveKeyToPage(ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) {
+  const std::wstring key = windowKey();
+  const std::wstring url = windowUrl();
+  LPWSTR source = nullptr;
+  if (key.empty() || url.empty() || sender == nullptr || FAILED(args->get_Source(&source)) || source == nullptr) return;
+  const bool ownPage = std::wstring(source).rfind(url, 0) == 0;
+  CoTaskMemFree(source);
+  if (ownPage) sender->PostWebMessageAsString((L"key:" + key).c_str());
+  else reopenPage(sender); // the page of an earlier Node: load it from the one that is running
+}
+
+// The page's Node stopped. Once a Node is running again the page is loaded from it; until then the page keeps asking.
+static void reopenPage(ICoreWebView2* sender) {
+  const std::wstring url = windowUrl();
+  if (url.empty() || sender == nullptr) return;
+  webViewTarget = url;
+  const std::wstring target = (settingsView && sender == settingsView.Get()) ? (url + SETTINGS_PAGE) : url;
+  sender->Navigate(target.c_str());
+}
+
+// Runs this copy's own Node program with one instruction and says whether it reported success.
+static bool runHost(const wchar_t* instruction) {
+  const std::wstring hostPath = executableDirectory() + L"\\NLC Node Host.exe";
+  std::wstring command = L"\"" + hostPath + L"\" " + instruction;
+  std::vector<wchar_t> commandLine(command.begin(), command.end());
+  commandLine.push_back(L'\0');
+  STARTUPINFOW startupInfo = { sizeof(STARTUPINFOW) };
+  PROCESS_INFORMATION processInfo = {};
+  if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startupInfo, &processInfo)) return false;
+  CloseHandle(processInfo.hThread);
+  DWORD exitCode = 1;
+  if (WaitForSingleObject(processInfo.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(processInfo.hProcess, &exitCode);
+  CloseHandle(processInfo.hProcess);
+  return exitCode == 0;
+}
+
+// The window's browser unpacks its own updates in the temporary folder and moves them into its data folder. A moved file keeps the
+// permissions of where it was made, so whoever may write to Temp could change it. The browser is therefore started with a temporary
+// folder inside the private folder: it takes this process's environment when it starts, and every other program gets the usual one.
+static const wchar_t* const TEMP_NAMES[2] = { L"TMP", L"TEMP" };
+static std::wstring usualTemp[2];
+static bool tempIsOwn = false;
+
+static void useOwnTemp(const std::wstring& stateDirectory) {
+  if (tempIsOwn || stateDirectory.empty()) return;
+  const std::wstring folder = stateDirectory + L"\\webview2-temp";
+  CreateDirectoryW(stateDirectory.c_str(), nullptr);
+  if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    recordWindowState(L"window-error.txt", "the window's own temporary folder could not be made");
+    return;
+  }
+  for (int i = 0; i < 2; ++i) {
+    std::vector<wchar_t> value(32768);
+    const DWORD length = GetEnvironmentVariableW(TEMP_NAMES[i], value.data(), static_cast<DWORD>(value.size()));
+    usualTemp[i].assign(value.data(), length < value.size() ? length : 0);
+    SetEnvironmentVariableW(TEMP_NAMES[i], folder.c_str());
+  }
+  tempIsOwn = true;
+}
+
+static void restoreTemp() {
+  if (!tempIsOwn) return;
+  for (int i = 0; i < 2; ++i) SetEnvironmentVariableW(TEMP_NAMES[i], usualTemp[i].empty() ? nullptr : usualTemp[i].c_str());
+  tempIsOwn = false;
+}
+
 static void startWebView() {
   if (webViewStarting || webView || nodeWindow == nullptr) return;
   const std::wstring stateDirectory = localStateDirectory();
   const std::wstring dataFolder = stateDirectory.empty() ? L"" : stateDirectory + L"\\webview2";
   webViewStarting = true;
+  useOwnTemp(stateDirectory);
   const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(nullptr, dataFolder.empty() ? nullptr : dataFolder.c_str(), nullptr,
     Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
       [](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
-        if (FAILED(result) || environment == nullptr) { webViewStarting = false; explainMissingRuntime(result); return S_OK; }
+        if (FAILED(result) || environment == nullptr) { restoreTemp(); webViewStarting = false; explainMissingRuntime(result); return S_OK; }
         webEnvironment = environment;
         environment->CreateCoreWebView2Controller(nodeWindow,
           Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
             [](HRESULT controllerResult, ICoreWebView2Controller* controller) -> HRESULT {
+              restoreTemp();
               webViewStarting = false;
               if (FAILED(controllerResult) || controller == nullptr) { explainMissingRuntime(controllerResult); return S_OK; }
               webController = controller;
@@ -416,6 +526,8 @@ static void startWebView() {
                         ShowWindow(nodeWindow, SW_HIDE);
                       }
                     }
+                    if (wcscmp(message, L"key") == 0) giveKeyToPage(webView.Get(), args);
+                    if (wcscmp(message, L"reopen") == 0) reopenPage(webView.Get());
                     CoTaskMemFree(message);
                   }
                   return S_OK;
@@ -446,7 +558,11 @@ static void startWebView() {
             }).Get());
         return S_OK;
       }).Get());
-  if (FAILED(started)) { webViewStarting = false; explainMissingRuntime(started); }
+  if (FAILED(started)) {
+    restoreTemp();
+    webViewStarting = false;
+    explainMissingRuntime(started);
+  }
 }
 
 static LRESULT CALLBACK nodeWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -617,10 +733,12 @@ static void openSettingsWindow() {
         settingsController->put_IsVisible(TRUE);
         EventRegistrationToken token;
         settingsView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-          [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+          [](ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
             LPWSTR message = nullptr;
             if (SUCCEEDED(args->TryGetWebMessageAsString(&message)) && message != nullptr) {
               if (wcscmp(message, L"dismiss") == 0 && settingsWindow != nullptr) PostMessageW(settingsWindow, WM_CLOSE_SETTINGS, 0, 0);
+              if (wcscmp(message, L"key") == 0) giveKeyToPage(sender, args);
+              if (wcscmp(message, L"reopen") == 0) reopenPage(sender);
               CoTaskMemFree(message);
             }
             return S_OK;
@@ -787,18 +905,7 @@ static void showIndicator(HWND window, bool force) {
   }
 }
 
-static void stopHost() {
-  const std::wstring hostPath = executableDirectory() + L"\\NLC Node Host.exe";
-  std::wstring command = L"\"" + hostPath + L"\" --stop";
-  std::vector<wchar_t> commandLine(command.begin(), command.end());
-  commandLine.push_back(L'\0');
-  STARTUPINFOW startupInfo = { sizeof(STARTUPINFOW) };
-  PROCESS_INFORMATION processInfo = {};
-  if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startupInfo, &processInfo)) return;
-  CloseHandle(processInfo.hThread);
-  WaitForSingleObject(processInfo.hProcess, 15000);
-  CloseHandle(processInfo.hProcess);
-}
+static void stopHost() { runHost(L"--stop"); }
 
 static LRESULT CALLBACK trayProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   if (message == taskbarCreatedMessage && taskbarCreatedMessage != 0) {
@@ -808,6 +915,7 @@ static LRESULT CALLBACK trayProc(HWND window, UINT message, WPARAM wParam, LPARA
   }
   switch (message) {
     case WM_TIMER:
+      reportLauncher();
       showIndicator(window, false);
       return 0;
     case WM_SHOW_NODE_WINDOW:
@@ -857,6 +965,7 @@ static int runTray(HINSTANCE instance, bool showWindowFirst) {
   if (window == nullptr) return 1;
   logoIcon = makeLogo();
   taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+  reportLauncher();
   trayIcon = {};
   trayIcon.cbSize = sizeof(trayIcon);
   trayIcon.hWnd = window;
@@ -890,12 +999,19 @@ static bool startHostAndWait() {
   if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startupInfo, &processInfo)) return false;
   CloseHandle(processInfo.hThread);
   const DWORD hostProcessId = processInfo.dwProcessId;
-  CloseHandle(processInfo.hProcess);
-  for (int attempt = 0; attempt < 250; attempt++) {
-    if (readyRecordMatches(readReadyRecord(), hostProcessId, launchIdUtf8)) return true;
+  // The first start makes the state folder private, which can take most of a minute on a busy computer. A Node that ends is noticed at
+  // once; if it ended because another one is starting already, that one is waited for.
+  bool ready = false;
+  for (int attempt = 0; attempt < 600; attempt++) {
+    const bool ended = WaitForSingleObject(processInfo.hProcess, 0) == WAIT_OBJECT_0;
+    const std::string record = readReadyRecord();
+    ready = readyRecordMatches(record, hostProcessId, launchIdUtf8) || (ended && existingReadyRecordIsLive(record));
+    if (ready) break;
+    if (ended && !recordedNodeIsRunning(record)) break;
     Sleep(100);
   }
-  return false;
+  CloseHandle(processInfo.hProcess);
+  return ready;
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -934,13 +1050,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (trayAlreadyRunning) {
     // The running tray app owns the window; ask it to show it (and let it come to the front).
     if (!backgroundRun) {
+      // One that just started may not have its window yet. One that hangs is not asked to show anything: it might do so much later.
       HWND tray = FindWindowW(TRAY_CLASS, nullptr);
-      if (tray != nullptr) {
-        DWORD trayProcessId = 0;
-        GetWindowThreadProcessId(tray, &trayProcessId);
-        if (trayProcessId != 0) AllowSetForegroundWindow(trayProcessId);
-        PostMessageW(tray, WM_SHOW_NODE_WINDOW, 0, 0);
-      }
+      for (int i = 0; tray == nullptr && i < 30; i += 1) { Sleep(100); tray = FindWindowW(TRAY_CLASS, nullptr); }
+      DWORD_PTR answer = 0;
+      if (tray == nullptr || !SendMessageTimeoutW(tray, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 5000, &answer)) return EXIT_TRAY_SILENT;
+      DWORD trayProcessId = 0;
+      GetWindowThreadProcessId(tray, &trayProcessId);
+      if (trayProcessId != 0) AllowSetForegroundWindow(trayProcessId);
+      PostMessageW(tray, WM_SHOW_NODE_WINDOW, 0, 0);
     }
     return 0;
   }

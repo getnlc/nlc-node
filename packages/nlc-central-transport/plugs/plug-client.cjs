@@ -15,8 +15,9 @@ function defaultNodeStateRoot(platform = process.platform, env = process.env, ho
 }
 
 function readEndpointAndToken(stateRoot = defaultNodeStateRoot()) {
-  const endpoint = JSON.parse(fs.readFileSync(path.join(stateRoot, 'endpoint.json'), 'utf8'));
+  // The key before the port: the Node makes a new key at every start, after removing its old port.
   const token = fs.readFileSync(path.join(stateRoot, 'token'), 'utf8').trim();
+  const endpoint = JSON.parse(fs.readFileSync(path.join(stateRoot, 'endpoint.json'), 'utf8'));
   if (!Number.isInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65535 || !token) {
     throw new Error('NLC Node endpoint or token is invalid.');
   }

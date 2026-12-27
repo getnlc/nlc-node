@@ -107,8 +107,7 @@ async function main() {
     say(`Node app running (platform ${process.platform}); window on 127.0.0.1:${app.localEndpoint().port}`);
     const port = app.localEndpoint().port;
     const indicator = () => JSON.parse(fs.readFileSync(path.join(stateRoot, 'indicator.json'), 'utf8')).state;
-    const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
-    const key = /<meta name="nlc-key" content="([^"]+)"/.exec(html)[1];
+    const key = fs.readFileSync(path.join(stateRoot, 'token'), 'utf8').trim();
     const windowCall = async (method, route, body) => {
       const res = await fetch(`http://127.0.0.1:${port}${route}`, { method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
       return { status: res.status, text: await res.text() };

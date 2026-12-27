@@ -207,16 +207,24 @@ async function startTry({ stateRoot, opensky, speech = '', protector = null, spa
     child.kill();
   }
 
-  // The key for the page lives in memory only.
+  // The key for the page lives in memory only; the window trades a single-use code for it.
   const token = crypto.randomBytes(32).toString('base64url');
-  const tryWindowPage = (url) => {
-    const pathname = String(url).split('?')[0].split('#')[0];
-    const page = windowPage(url);
-    if (!page || pathname !== '/') return page;
-    return { type: page.type, body: page.body.replace('</head>', `<meta name="nlc-key" content="${token}">\n</head>`) };
+  const handoffCode = crypto.randomBytes(32).toString('base64url');
+  let handoffUsed = false;
+  const tryWindowOpener = {
+    open: async () => ({ ok: false }),
+    openInBrowser: async () => false,
+    redeem: (asked) => {
+      if (handoffUsed || typeof asked !== 'string') return '';
+      const a = Buffer.from(asked, 'utf8');
+      const b = Buffer.from(handoffCode, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return '';
+      handoffUsed = true;
+      return token;
+    },
   };
   const server = await startLoopbackServer({
-    onPagePresent, token, windowPage: tryWindowPage, windowApi, getIdentity: () => ({}), getModules: () => [], getReadiness: () => ({ state: 'ready' }),
+    onPagePresent, token, windowPage, windowApi, windowOpener: tryWindowOpener, getIdentity: () => ({}), getModules: () => [], getReadiness: () => ({ state: 'ready' }),
   });
   // Only what this try started and still holds is ever ended: OpenSky by its own way out first, and by its handle if it does not go.
   const end = () => (ending ||= (async () => {
@@ -241,7 +249,7 @@ async function startTry({ stateRoot, opensky, speech = '', protector = null, spa
   })());
   holder.on('exit', () => end());
   await inst.start();
-  const closed = Promise.resolve(showWindow(`http://127.0.0.1:${server.port}/`)).then(() => end());
+  const closed = Promise.resolve(showWindow(`http://127.0.0.1:${server.port}/#c=${handoffCode}`)).then(() => end());
   return { inst, port: server.port, mark: mark.file, end, closed };
 }
 

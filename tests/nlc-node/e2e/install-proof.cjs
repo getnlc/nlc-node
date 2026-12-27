@@ -272,7 +272,7 @@ async function main() {
     const key2 = fs.readFileSync(path.join(stateRoot, 'token'), 'utf8').trim();
     const pageRes = await fetch(`http://127.0.0.1:${ep2.port}/`);
     const html = await pageRes.text();
-    check('I20', 'the Node window page opens on the loopback address and carries its local key', pageRes.status === 200 && /name="nlc-key"/.test(html), `HTTP ${pageRes.status}, ${html.length} bytes, starts: ${html.slice(0, 120).replace(/\s+/g, ' ')}`);
+    check('I20', 'the Node window page opens on the loopback address and does not carry its local key', pageRes.status === 200 && !html.includes(key2), `HTTP ${pageRes.status}, ${html.length} bytes, starts: ${html.slice(0, 120).replace(/\s+/g, ' ')}`);
     const code = (await vps.dashboard('POST', '/api/node/pair/code')).json.code;
     const res = await fetch(`http://127.0.0.1:${ep2.port}/v1/window/pair`, { method: 'POST', headers: { authorization: `Bearer ${key2}`, 'content-type': 'application/json' }, body: JSON.stringify({ code }) });
     const paired = await res.json();

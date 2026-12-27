@@ -21,7 +21,6 @@ const {
   readInstalledMarker,
 } = require('../../lib/nlc-node/skydive-install.cjs');
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
-const { ensurePrivateToken } = require('../../lib/nlc-node/local-state.cjs');
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -648,7 +647,7 @@ test('app Check for update falls back across configured servers.json origins whe
   await app.start();
   try {
     const ep = app.localEndpoint();
-    const token = ensurePrivateToken(stateRoot);
+    const token = fs.readFileSync(path.join(stateRoot, 'token'), 'utf8').trim();
     const res = await fetch(`http://${ep.host}:${ep.port}/v1/window/skydive/update`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -710,7 +709,7 @@ test('localhost /v1/skydive/eval-call (and /v1/skydive/local-call alias) enforce
   await app.start();
   try {
     const ep = app.localEndpoint();
-    const token = ensurePrivateToken(stateRoot);
+    const token = fs.readFileSync(path.join(stateRoot, 'token'), 'utf8').trim();
     const evalUrl = `http://${ep.host}:${ep.port}/v1/skydive/eval-call`;
     const localUrl = `http://${ep.host}:${ep.port}/v1/skydive/local-call`;
 

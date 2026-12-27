@@ -9,7 +9,6 @@ const { PassThrough } = require('node:stream');
 const { spawn } = require('node:child_process');
 
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
-const { ensurePrivateToken } = require('../../lib/nlc-node/local-state.cjs');
 const { writeLocalEndpoint } = require('../../lib/nlc-node/local-endpoint.cjs');
 const { skydiveDescriptor, ALLOWED_ACTIONS } = require('../../lib/nlc-node/modules/skydive.cjs');
 const { OPENSKY_TOOLS, runOpenskyMcp } = require('../../lib/nlc-node/opensky-mcp.cjs');
@@ -228,7 +227,6 @@ test('option-a: MCP tools/call returns background UIA result + post-action scree
     );
     const ep = app.localEndpoint();
     writeLocalEndpoint(stateRoot, { port: ep.port });
-    ensurePrivateToken(stateRoot);
 
     const res = await harness.request(1, 'tools/call', {
       name: 'skydive_act',

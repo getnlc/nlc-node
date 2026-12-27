@@ -62,7 +62,9 @@ main() {
   fi
 
   say "Installing NLC Node for this Mac (no password needed)..."
-  TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
+  # Not in the temporary folder: a move keeps the permissions a file was made with there. This is unpacked where it will stay.
+  mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
+  TMP="$(mktemp -d "$APP_DIR/.new.XXXXXX")" || fail "could not make a folder to unpack in."
   trap 'rm -rf "$TMP"' EXIT
 
   say "1/5  Downloading NLC Node..."
@@ -81,6 +83,40 @@ main() {
   [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1
   if command -v launchctl >/dev/null 2>&1; then
     launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1
+  fi
+  # A launcher that was opened by hand is not stopped by that, and would keep showing the old window. This is the Node's own script for it
+  # (STOP_MAC in window-open.cjs). Asking the system may hang, so it gets 20 seconds; the shell ends only the one it started itself.
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -l JavaScript -e 'ObjC.import("AppKit");
+function run(args) {
+  var shell = Application.currentApplication(), order = ["none", "ended", "unsure", "left"], said = 0;
+  shell.includeStandardAdditions = true;
+  function note(word) { said = Math.max(said, order.indexOf(word)); }
+  function gone(app, times) {
+    for (var n = 0; n < times && !app.terminated; n++) $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.1));
+    return app.terminated;
+  }
+  var me = shell.doShellScript("/usr/bin/id -u").trim(), all = $.NSWorkspace.sharedWorkspace.runningApplications;
+  for (var i = 0; i < all.count; i++) {
+    var app = all.objectAtIndex(i), url = app.executableURL;
+    if (url.isNil()) { if (ObjC.unwrap(app.bundleIdentifier) === "com.nlc.node") note("unsure"); continue; }
+    if (ObjC.unwrap(url.path) !== args[0]) continue;
+    try {
+      var owner = shell.doShellScript("/bin/ps -o uid= -p " + app.processIdentifier).trim();
+      if (gone(app, 1)) continue;
+      if (owner !== me) continue;
+      app.terminate;
+      if (!gone(app, 30)) { app.forceTerminate; gone(app, 30); }
+      note(app.terminated ? "ended" : "left");
+    } catch (error) { note("unsure"); }
+  }
+  return order[said];
+}' "$LAUNCHER" >/dev/null 2>&1 &
+    ASKING=$!
+    WAITED=0
+    while [ "$WAITED" -lt 20 ] && kill -0 "$ASKING" 2>/dev/null; do sleep 1; WAITED=$((WAITED + 1)); done
+    kill "$ASKING" 2>/dev/null
+    wait "$ASKING" 2>/dev/null
   fi
   mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
   chmod 700 "$BASE" 2>/dev/null
@@ -145,13 +181,13 @@ PLISTEOF
   fi
   if [ -n "$LINK" ] && [ ! -f "$BASE/node-token.bin" ] && [ -f "$BASE/token" ]; then
     say "     Connecting this Mac to your assistant..."
-    ANSWER="$(curl -fsS -X POST -H "Authorization: Bearer $(cat "$BASE/token")" -H 'Content-Type: application/json' -d "{\"code\":\"$LINK\"}" "http://127.0.0.1:$PORT/v1/window/pair" 2>/dev/null)"
+    ANSWER="$(printf 'Authorization: Bearer %s\n' "$(cat "$BASE/token")" | curl -fsS -X POST -H @- -H 'Content-Type: application/json' -d "{\"code\":\"$LINK\"}" "http://127.0.0.1:$PORT/v1/window/pair" 2>/dev/null)"
     case "$ANSWER" in *'"ok":true'*) PAIRED_NOW=1; say "     Connected." ;; *) say "     The link did not work (it may have expired). Press Allow in NLC Central under Installations, on your NLC card, or enter a fresh code in the NLC Node window." ;; esac
   fi
 
   say "5/5  Done."
-  if [ "${NLC_NODE_NO_OPEN:-}" != "1" ] && [ "$PAIRED_NOW" = "0" ] && command -v open >/dev/null 2>&1; then
-    open "http://127.0.0.1:$PORT/" >/dev/null 2>&1
+  if [ "${NLC_NODE_NO_OPEN:-}" != "1" ] && [ "$PAIRED_NOW" = "0" ]; then
+    "$LAUNCHER" >/dev/null 2>&1 &
     say ""
     say "The NLC Node window is open. To finish, open NLC Central, go to Installations, and press Allow on your NLC card, where this computer shows wants to connect."
     say "Only if you were given a code or link, type it in the window and click Connect instead."
@@ -200,7 +236,9 @@ linux_main() {
   command -v curl >/dev/null 2>&1 || fail "curl is needed and was not found. Install curl and run the same line again."
   command -v tar >/dev/null 2>&1 || fail "tar is needed and was not found. Install tar and run the same line again."
   say "Installing NLC Node for this Linux computer (no password needed)..."
-  TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
+  # Not in the temporary folder: a move keeps the permissions a file was made with there. This is unpacked where it will stay.
+  mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
+  TMP="$(mktemp -d "$APP_DIR/.new.XXXXXX")" || fail "could not make a folder to unpack in."
   trap 'rm -rf "$TMP"' EXIT
 
   say "1/5  Downloading NLC Node..."
@@ -257,7 +295,7 @@ linux_main() {
   case "$LINK" in *[!A-Za-z0-9:/._-]*) LINK="" ;; esac
   if [ -n "$LINK" ] && [ ! -f "$BASE/node-credential.bin" ] && [ -f "$BASE/token" ]; then
     say "     Connecting this computer to your assistant..."
-    ANSWER="$(curl -fsS -X POST -H "Authorization: Bearer $(cat "$BASE/token")" -H 'Content-Type: application/json' -d "{\"code\":\"$LINK\"}" "http://127.0.0.1:$PORT/v1/window/pair" 2>/dev/null)"
+    ANSWER="$(printf 'Authorization: Bearer %s\n' "$(cat "$BASE/token")" | curl -fsS -X POST -H @- -H 'Content-Type: application/json' -d "{\"code\":\"$LINK\"}" "http://127.0.0.1:$PORT/v1/window/pair" 2>/dev/null)"
     case "$ANSWER" in *'"ok":true'*) PAIRED_NOW=1; say "     Connected." ;; *) say "     The link did not work (it may have expired). Press Allow in NLC Central under Installations, on your NLC card, or ask your assistant for a fresh link." ;; esac
   fi
 
@@ -268,6 +306,7 @@ linux_main() {
   fi
   say ""
   say "NLC Node is installed and running. It starts by itself when this computer starts."
+  say "To open its window, run:  \"$HOST_BIN\" --open-window"
   say "To remove it later, run the same line again with  | sh -s -- --uninstall"
 }
 

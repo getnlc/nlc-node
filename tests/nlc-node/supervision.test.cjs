@@ -135,3 +135,32 @@ test('every Windows task interval is one minute or longer (Task Scheduler reject
   assert.ok(intervals.length >= 2);
   for (const [, amount, unit] of intervals) assert.ok(unit === 'M' && Number(amount) >= 1, `interval PT${amount}${unit} is below the one-minute minimum`);
 });
+
+test('macOS upgrades replace the loaded supervisor and removal leaves no job behind', async () => {
+  const service = 'gui/501/com.nlc.node.supervisor';
+  let loaded = false;
+  const calls = [];
+  const adapter = createMacosPlatformAdapter({
+    homeDirectory: '/Users/fixture',
+    uid: 501,
+    fsImpl: { mkdirSync() {}, writeFileSync() {}, rmSync() {} },
+    execFileSyncImpl(command, args) {
+      calls.push(args);
+      if (args[0] === 'bootout') {
+        if (args.length !== 2 || args[1] !== service || !loaded) throw new Error('service not found');
+        loaded = false;
+      } else if (args[0] === 'bootstrap') {
+        if (loaded) throw new Error('supervisor already registered');
+        loaded = true;
+      }
+      return Buffer.alloc(0);
+    },
+  });
+  const install = () => adapter.supervision.install({ executablePath: '/Applications/NLC Node.app/Contents/MacOS/NLC Node Host' });
+  await install();
+  await install();
+  assert.equal(loaded, true);
+  await adapter.supervision.remove();
+  assert.equal(loaded, false);
+  assert.deepEqual(calls.filter(([action]) => action === 'bootout'), Array(3).fill(['bootout', service]));
+});

@@ -1244,10 +1244,12 @@ test('app.js Settings waveform gates quiet-room FFT hum flat and expands speakin
     },
     window: null,
   };
+  let webviewListener = null;
   sandbox.window = {
     addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn); },
     removeEventListener() {},
     dispatchEvent: (ev) => { for (const fn of (winListeners[ev.type] || [])) fn(ev); },
+    chrome: { webview: { addEventListener: (_, fn) => { webviewListener = fn; }, postMessage: (msg) => { if (msg === 'key' && webviewListener) webviewListener({ data: 'key:test-key' }); } } },
   };
   vm.runInNewContext(appSrc, sandbox);
 

@@ -52,7 +52,15 @@ async function begin(t, { stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'os-
   const base = address.replace(/\/$/, '').split('/#')[0];
   const ask = (method, url, body, key) => fetch(base + url, { method, headers: { origin: base, 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
   const here = () => new Promise((resolve) => { const request = http.request(`${base}/window/here`, { method: 'POST', headers: { origin: base } }, (response) => { response.on('error', () => {}); response.resume(); resolve(request); }); request.on('error', () => {}); request.end(); });
-  const redeem = async () => { const html = await (await ask('GET', '/')).text(); return (html.match(/<meta name="nlc-key" content="([^"]+)"/) || [])[1] || ''; };
+  const redeem = async () => {
+    const html = await (await ask('GET', '/')).text();
+    assert.equal(/nlc-key/.test(html), false, 'page must never embed nlc-key');
+    const code = (address.match(/#c=([^&]+)/) || [])[1] || '';
+    if (!code) return '';
+    const res = await ask('POST', '/window/key', { code });
+    const data = await res.json();
+    return data.key || '';
+  };
   return { running, mark, starts, seen, stateRoot, address, ask, redeem, here, close: () => close() };
 }
 

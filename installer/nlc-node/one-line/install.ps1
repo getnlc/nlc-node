@@ -47,8 +47,10 @@ function Install-NlcNode {
   }
 
   Say 'Installing NLC Node for this computer (no administrator rights needed)...'
-  $Work = Join-Path ([IO.Path]::GetTempPath()) ('nlc-node-' + [Guid]::NewGuid().ToString('N'))
-  New-Item -ItemType Directory -Path $Work | Out-Null
+  # Not in Temp: what is moved from there keeps Temp's permissions, so whoever may write to Temp could change the installed programs.
+  # Beside the program folder, the download and what is unpacked from it have the permissions the installed files are to have.
+  $Work = Join-Path (Split-Path -Parent $InstallDir) ('.nlc-node-' + [Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $Work -Force | Out-Null
   try {
     Say '1/5  Downloading NLC Node...'
     $zip = Join-Path $Work 'payload.zip'
@@ -107,10 +109,10 @@ function Install-NlcNode {
 
     Say '4/5  Starting NLC Node...'
     Start-Process -FilePath $Launcher -ArgumentList '--background' -WindowStyle Hidden
-    $ready = Wait-NodeReady $StateDir 25
+    $ready = Wait-NodeReady $StateDir 60
     if (-not $ready) {
       Start-Process -FilePath $HostExe -ArgumentList @('--launch-id', "install-$PID") -WindowStyle Hidden
-      $ready = Wait-NodeReady $StateDir 25
+      $ready = Wait-NodeReady $StateDir 60
     }
     if (-not $ready) { Fail 'NLC Node did not start. Please run the same line again; if it still fails, tell your assistant.' }
     # Ensure the tray app is resident even if cold-start took longer than its initial wait or the host fallback started it.
@@ -141,7 +143,7 @@ function Install-NlcNode {
     }
     Say '5/5  Done.'
     if ($env:NLC_NODE_NO_OPEN -ne '1' -and -not $paired) {
-      Start-Process "http://127.0.0.1:$port/"
+      Start-Process -FilePath $Launcher
       Say ''
       Say 'The NLC Node window is open. To finish, open NLC Central, go to Installations, and press Allow on your NLC card, where this computer shows wants to connect.'
       Say 'Only if you were given a code or link, type it in the window and click Connect instead.'

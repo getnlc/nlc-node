@@ -39,10 +39,19 @@ func hostIsLive() -> Bool {
 }
 
 func windowURL() -> URL? {
-    guard let data = try? Data(contentsOf: stateRoot.appendingPathComponent("endpoint.json")),
+    // A port left behind by a Node that is gone may belong to another program by now.
+    guard let record = readyRecord(), processIsAlive(record.pid),
+          let data = try? Data(contentsOf: stateRoot.appendingPathComponent("endpoint.json")),
           let endpoint = try? JSONDecoder().decode(EndpointRecord.self, from: data),
           endpoint.port > 0, endpoint.port <= 65535 else { return nil }
     return URL(string: "http://127.0.0.1:\(endpoint.port)\(windowPath)")
+}
+
+// The window's key, from the Node's private token file. It goes to the page as a message, in memory only, never in an address.
+func windowKey() -> String? {
+    guard let text = try? String(contentsOf: stateRoot.appendingPathComponent("token"), encoding: .utf8) else { return nil }
+    let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return key.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil ? key : nil
 }
 
 // In verification runs it only records the address it would open, so a build machine opens no window.
@@ -69,6 +78,7 @@ final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, 
 
     func makeView(width: CGFloat, height: CGFloat) -> WKWebView {
         let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController.add(self, name: "node")
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: height), configuration: configuration)
         view.navigationDelegate = self
@@ -130,14 +140,18 @@ final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, 
             popover.behavior = .transient
             webView = view
         }
-        if webView?.url == nil { webView?.load(URLRequest(url: url)) }
+        // A Node that was started again has a new port: the window follows it.
+        if webView?.url?.port != url.port { webView?.load(URLRequest(url: url)) }
         guard let button = anchor else { return }
         NSApplication.shared.activate(ignoringOtherApps: true)
-        if popover.isShown { popover.performClose(nil) } else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+        // Asked for again, it stays open.
+        if !popover.isShown { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
         // Verification runs read this to see that the window really opened under the menu-bar icon.
         try? "shown=\(popover.isShown)".write(to: stateRoot.appendingPathComponent("window-shown.txt"), atomically: true, encoding: .utf8)
     }
 
+    // The page asks for its key, or says that its Node stopped. Only the page of the Node that is running now gets the key. The key is read
+    // before the port: the Node removes its old port before it makes a new key, so a new key can never go to an old port.
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let text = message.body as? String else { return }
         let asking = message.webView
@@ -149,6 +163,19 @@ final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, 
                 asking?.evaluateJavaScript("window.nlcNode && window.nlcNode('opensky')", completionHandler: nil)
                 popover.performClose(nil)
             }
+        }
+        if text == "key" {
+            let origin = message.frameInfo.securityOrigin
+            guard let key = windowKey(), let url = windowURL() else { return }
+            let target = inSettings ? settingsURL(url) : url
+            // The page of an earlier Node is loaded again from the one that is running. The answer goes to the frame that asked, so it
+            // cannot reach a page that was loaded in the meantime.
+            guard origin.protocol == "http", origin.host == "127.0.0.1", origin.port == url.port else { asking?.load(URLRequest(url: target)); return }
+            asking?.evaluateJavaScript("window.nlcNode && window.nlcNode('key:\(key)')", in: message.frameInfo, in: .page, completionHandler: nil)
+        }
+        if text == "reopen", let url = windowURL() {
+            let target = inSettings ? settingsURL(url) : url
+            asking?.load(URLRequest(url: target))
         }
     }
 
@@ -232,9 +259,16 @@ func startHostAndWait() -> Bool {
     process.executableURL = host
     process.arguments = ["--launch-id", launchId]
     do { try process.run() } catch { return false }
-    for _ in 0..<100 {
-        if let record = readyRecord(), record.state == "ready", record.pid == process.processIdentifier, record.launchId == launchId {
+    // As on Windows: up to a minute, a Node that ends is noticed at once, and another one that is starting already is waited for.
+    for _ in 0..<600 {
+        let ended = !process.isRunning
+        let record = readyRecord()
+        if let record = record, record.state == "ready", record.pid == process.processIdentifier, record.launchId == launchId {
             return true
+        }
+        if ended {
+            if hostIsLive() { return true }
+            guard let record = record, processIsAlive(record.pid) else { return false }
         }
         Thread.sleep(forTimeInterval: 0.1)
     }
@@ -340,6 +374,16 @@ if verificationRun {
 
 let menuBar = MenuBarController()
 menuBar.start()
+// Tells the Node that this launcher hands over the key, so it is not taken for an older one and restarted. The Node waits 15 seconds for
+// this, so one that could not be written is written again two seconds later.
+func reportLauncher() {
+    do {
+        try "{\"window\":2,\"pid\":\(ProcessInfo.processInfo.processIdentifier)}".write(to: stateRoot.appendingPathComponent("launcher.json"), atomically: true, encoding: .utf8)
+    } catch {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { reportLauncher() }
+    }
+}
+reportLauncher()
 DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.nlc.node.show"), object: nil, queue: .main) { _ in openWindow(recordOnly: false) }
 if !backgroundRun { DispatchQueue.main.async { openWindow(recordOnly: false) } }
 application.run()

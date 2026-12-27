@@ -551,7 +551,6 @@ test('connection detects wall-clock sleep jump on keepalive timer, resets backof
 
 test('createNodeApp wires all 21 new tools, long timeouts, jobsProvider, and clipboardState end-to-end', async () => {
   const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
-  const { ensurePrivateToken } = require('../../lib/nlc-node/local-state.cjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-app-e2e-'));
   const app = createNodeApp({
     stateRoot: tmpDir,
@@ -581,7 +580,7 @@ test('createNodeApp wires all 21 new tools, long timeouts, jobsProvider, and cli
     const ep = app.localEndpoint();
     assert.ok(ep && ep.port, 'local endpoint started');
     const base = `http://${ep.host || '127.0.0.1'}:${ep.port}`;
-    const token = ensurePrivateToken(tmpDir);
+    const token = fs.readFileSync(path.join(tmpDir, 'token'), 'utf8').trim();
     const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
 
     const st1 = await (await fetch(`${base}/v1/window/state`, { headers })).json();
