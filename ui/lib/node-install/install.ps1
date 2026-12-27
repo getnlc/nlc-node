@@ -24,8 +24,10 @@ function Install-NlcNode {
   $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
   function Stop-Node {
+    param([switch]$ForUpdate)
     if (Test-Path -LiteralPath $HostExe) {
-      try { Start-Process -FilePath $HostExe -ArgumentList '--stop' -WindowStyle Hidden -Wait | Out-Null } catch { }
+      $stopArgs = if ($ForUpdate) { @('--stop', '--for-update') } else { @('--stop') }
+      try { Start-Process -FilePath $HostExe -ArgumentList $stopArgs -WindowStyle Hidden -Wait | Out-Null } catch { }
     }
     Get-Process -Name 'NLC Node', 'NLC Node Host' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Launcher -or $_.Path -eq $HostExe } | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { } }
   }
@@ -78,13 +80,26 @@ function Install-NlcNode {
     $unpacked = Join-Path $Work 'unpacked'
     Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
     if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'NLC Node Host.exe'))) { Fail 'the download did not hold NLC Node.' }
-    Stop-Node
+    Stop-Node -ForUpdate
     Start-Sleep -Milliseconds 500
     if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Get-ChildItem -LiteralPath $unpacked -Force | ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $InstallDir -Force }
     Get-ChildItem -LiteralPath $InstallDir -Recurse -File | ForEach-Object { try { Unblock-File -LiteralPath $_.FullName } catch { } }
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+    foreach ($toolName in @('ffmpeg', 'whisper')) {
+      $srcTool = Join-Path $InstallDir $toolName
+      if (Test-Path -LiteralPath $srcTool) {
+        $toolsRoot = Join-Path $StateDir 'tools'
+        New-Item -ItemType Directory -Path $toolsRoot -Force | Out-Null
+        $dstTool = Join-Path $toolsRoot $toolName
+        $tmpTool = Join-Path $toolsRoot ($toolName + '.new')
+        if (Test-Path -LiteralPath $tmpTool) { Remove-Item -LiteralPath $tmpTool -Recurse -Force -ErrorAction SilentlyContinue }
+        Copy-Item -LiteralPath $srcTool -Destination $tmpTool -Recurse -Force
+        if (Test-Path -LiteralPath $dstTool) { Remove-Item -LiteralPath $dstTool -Recurse -Force -ErrorAction SilentlyContinue }
+        Move-Item -LiteralPath $tmpTool -Destination $dstTool -Force
+      }
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $StateDir 'origin.txt'))) { [IO.File]::WriteAllText((Join-Path $StateDir 'origin.txt'), "$Origin`n") }
     [IO.File]::WriteAllText((Join-Path $InstallDir 'install.complete'), "nlc-node.install/v1`r`n")
     # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.

@@ -62,25 +62,46 @@ main() {
   fi
 
   say "Installing NLC Node for this Mac (no password needed)..."
-  # Not in the temporary folder: a move keeps the permissions a file was made with there. This is unpacked where it will stay.
-  mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
-  TMP="$(mktemp -d "$APP_DIR/.new.XXXXXX")" || fail "could not make a folder to unpack in."
-  trap 'rm -rf "$TMP"' EXIT
+  DL_TMP=""
+  TMP=""
+  trap '[ -n "$DL_TMP" ] && rm -rf "$DL_TMP"; [ -n "$TMP" ] && rm -rf "$TMP"' EXIT
 
-  say "1/5  Downloading NLC Node..."
-  curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
-  curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
-  WANT="$(awk '{print $1; exit}' "$TMP/payload.sha256")"
-  if command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$TMP/payload.tar.gz" | awk '{print $1}')"; else GOT="$(sha256sum "$TMP/payload.tar.gz" | awk '{print $1}')"; fi
-  [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || fail "the download is damaged (its check did not match). Nothing was installed. Please try again."
-  # A self-update names the build the server announced; anything else is refused.
-  [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
+  if [ -n "${NLC_NODE_PREUNPACKED_DIR:-}" ] && [ -d "$NLC_NODE_PREUNPACKED_DIR/NLC Node.app" ] && [ -n "${NLC_NODE_PREUNPACKED_SHA:-}" ]; then
+    WANT="$NLC_NODE_PREUNPACKED_SHA"
+    [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
+    UNPACKED_APP="$NLC_NODE_PREUNPACKED_DIR/NLC Node.app"
+  else
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
+    say "1/5  Downloading NLC Node..."
+    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$DL_TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
+    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$DL_TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
+    WANT="$(awk '{print $1; exit}' "$DL_TMP/payload.sha256")"
+    if command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$DL_TMP/payload.tar.gz" | awk '{print $1}')"; else GOT="$(sha256sum "$DL_TMP/payload.tar.gz" | awk '{print $1}')"; fi
+    [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || fail "the download is damaged (its check did not match). Nothing was installed. Please try again."
+    # A self-update names the build the server announced; anything else is refused.
+    [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
 
-  say "2/5  Putting it in place..."
-  mkdir -p "$TMP/unpacked" && tar -xzf "$TMP/payload.tar.gz" -C "$TMP/unpacked" || fail "the download could not be unpacked."
-  [ -d "$TMP/unpacked/NLC Node.app" ] || fail "the download did not hold NLC Node."
-  # An older copy stops first, so this is also how NLC Node is updated.
-  [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1
+    say "2/5  Putting it in place..."
+    # Not in the temporary folder: a move keeps the permissions a file was made with there. This is unpacked where it will stay.
+    mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
+    TMP="$(mktemp -d "$APP_DIR/.new.XXXXXX")" || fail "could not make a folder to unpack in."
+    mkdir -p "$TMP/unpacked" && tar -xzf "$DL_TMP/payload.tar.gz" -C "$TMP/unpacked" || fail "the download could not be unpacked."
+    [ -d "$TMP/unpacked/NLC Node.app" ] || fail "the download did not hold NLC Node."
+    UNPACKED_APP="$TMP/unpacked/NLC Node.app"
+    # Hand off to the installer bundled inside the release payload so self-updates never depend on a stale server copy.
+    PAYLOAD_INSTALLER="$UNPACKED_APP/Contents/Resources/node-install/install.sh"
+    if [ "${NLC_NODE_HANDOFF:-0}" != "1" ] && [ -f "$PAYLOAD_INSTALLER" ]; then
+      _tok_o='__NL''C_ORIGIN__'
+      _tok_l='__NL''C_LINK__'
+      _esc_o="$(printf '%s' "$ORIGIN" | sed 's/[&|\\]/\\&/g')"
+      _esc_l="$(printf '%s' "$LINK_DEFAULT" | sed 's/[&|\\]/\\&/g')"
+      sed -e "s|$_tok_o|$_esc_o|g" -e "s|$_tok_l|$_esc_l|g" "$PAYLOAD_INSTALLER" > "$TMP/handoff-install.sh"
+      NLC_NODE_HANDOFF=1 NLC_NODE_PREUNPACKED_DIR="$TMP/unpacked" NLC_NODE_PREUNPACKED_SHA="$WANT" /bin/sh "$TMP/handoff-install.sh" "$@"
+      return $?
+    fi
+  fi
+  # An older copy stops first, so this is also how NLC Node is updated. --for-update avoids writing user-stopped.json.
+  [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop --for-update >/dev/null 2>&1
   if command -v launchctl >/dev/null 2>&1; then
     launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1
   fi
@@ -121,7 +142,16 @@ function run(args) {
   mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
   chmod 700 "$BASE" 2>/dev/null
   rm -rf "$APP"
-  mv "$TMP/unpacked/NLC Node.app" "$APP" || fail "could not place NLC Node."
+  mv "$UNPACKED_APP" "$APP" || fail "could not place NLC Node."
+  # Persist static media tools into $BASE/tools so future core-only updates keep them intact.
+  if [ -d "$APP/Contents/MacOS/ffmpeg" ] || [ -d "$APP/Contents/MacOS/whisper" ]; then
+    mkdir -p "$BASE/tools"
+    for _t in ffmpeg whisper; do
+      if [ -d "$APP/Contents/MacOS/$_t" ]; then
+        rm -rf "$BASE/tools/$_t.new" && cp -R "$APP/Contents/MacOS/$_t" "$BASE/tools/$_t.new" && rm -rf "$BASE/tools/$_t" && mv "$BASE/tools/$_t.new" "$BASE/tools/$_t"
+      fi
+    done
+  fi
   chmod +x "$HOST_BIN" "$LAUNCHER" 2>/dev/null
   # Files fetched with curl carry no download flag; remove one anyway if something added it.
   command -v xattr >/dev/null 2>&1 && xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1
@@ -236,31 +266,51 @@ linux_main() {
   command -v curl >/dev/null 2>&1 || fail "curl is needed and was not found. Install curl and run the same line again."
   command -v tar >/dev/null 2>&1 || fail "tar is needed and was not found. Install tar and run the same line again."
   say "Installing NLC Node for this Linux computer (no password needed)..."
-  # Not in the temporary folder: a move keeps the permissions a file was made with there. This is unpacked where it will stay.
-  mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
-  TMP="$(mktemp -d "$APP_DIR/.new.XXXXXX")" || fail "could not make a folder to unpack in."
-  trap 'rm -rf "$TMP"' EXIT
+  DL_TMP=""
+  TMP=""
+  trap '[ -n "$DL_TMP" ] && rm -rf "$DL_TMP"; [ -n "$TMP" ] && rm -rf "$TMP"' EXIT
 
-  say "1/5  Downloading NLC Node..."
-  curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
-  curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
-  WANT="$(awk '{print $1; exit}' "$TMP/payload.sha256")"
-  if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$TMP/payload.tar.gz" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$TMP/payload.tar.gz" | awk '{print $1}')"
-  else fail "sha256sum is needed to check the download and was not found."; fi
-  [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || fail "the download is damaged (its check did not match). Nothing was installed. Please try again."
-  # A self-update names the build the server announced; anything else is refused.
-  [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
+  if [ -n "${NLC_NODE_PREUNPACKED_DIR:-}" ] && [ -f "$NLC_NODE_PREUNPACKED_DIR/NLC Node/NLC Node Host" ] && [ -n "${NLC_NODE_PREUNPACKED_SHA:-}" ]; then
+    WANT="$NLC_NODE_PREUNPACKED_SHA"
+    [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
+    UNPACKED_LINUX="$NLC_NODE_PREUNPACKED_DIR/NLC Node"
+  else
+    DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
+    say "1/5  Downloading NLC Node..."
+    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$DL_TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
+    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$DL_TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
+    WANT="$(awk '{print $1; exit}' "$DL_TMP/payload.sha256")"
+    if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$DL_TMP/payload.tar.gz" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$DL_TMP/payload.tar.gz" | awk '{print $1}')"
+    else fail "sha256sum is needed to check the download and was not found."; fi
+    [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || fail "the download is damaged (its check did not match). Nothing was installed. Please try again."
+    # A self-update names the build the server announced; anything else is refused.
+    [ -z "${NLC_NODE_EXPECT_SHA:-}" ] || [ "$NLC_NODE_EXPECT_SHA" = "$WANT" ] || fail "the published build is not the one that was announced. Nothing was installed."
 
-  say "2/5  Putting it in place..."
-  mkdir -p "$TMP/unpacked" && tar -xzf "$TMP/payload.tar.gz" -C "$TMP/unpacked" || fail "the download could not be unpacked."
-  [ -f "$TMP/unpacked/NLC Node/NLC Node Host" ] || fail "the download did not hold NLC Node."
-  # An older copy stops first, so this is also how NLC Node is updated.
-  [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1
+    say "2/5  Putting it in place..."
+    # Not in the temporary folder: a move keeps the permissions a file was made with there. This is unpacked where it will stay.
+    mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
+    TMP="$(mktemp -d "$APP_DIR/.new.XXXXXX")" || fail "could not make a folder to unpack in."
+    mkdir -p "$TMP/unpacked" && tar -xzf "$DL_TMP/payload.tar.gz" -C "$TMP/unpacked" || fail "the download could not be unpacked."
+    [ -f "$TMP/unpacked/NLC Node/NLC Node Host" ] || fail "the download did not hold NLC Node."
+    UNPACKED_LINUX="$TMP/unpacked/NLC Node"
+    PAYLOAD_INSTALLER="$UNPACKED_LINUX/node-install/install.sh"
+    if [ "${NLC_NODE_HANDOFF:-0}" != "1" ] && [ -f "$PAYLOAD_INSTALLER" ]; then
+      _tok_o='__NL''C_ORIGIN__'
+      _tok_l='__NL''C_LINK__'
+      _esc_o="$(printf '%s' "$ORIGIN" | sed 's/[&|\\]/\\&/g')"
+      _esc_l="$(printf '%s' "$LINK_DEFAULT" | sed 's/[&|\\]/\\&/g')"
+      sed -e "s|$_tok_o|$_esc_o|g" -e "s|$_tok_l|$_esc_l|g" "$PAYLOAD_INSTALLER" > "$TMP/handoff-install.sh"
+      NLC_NODE_HANDOFF=1 NLC_NODE_PREUNPACKED_DIR="$TMP/unpacked" NLC_NODE_PREUNPACKED_SHA="$WANT" /bin/sh "$TMP/handoff-install.sh" "$@"
+      return $?
+    fi
+  fi
+  # An older copy stops first, so this is also how NLC Node is updated. --for-update avoids writing user-stopped.json.
+  [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop --for-update >/dev/null 2>&1
   mkdir -p "$APP_DIR" || fail "could not make the NLC Node folder."
   chmod 700 "$BASE" 2>/dev/null
   rm -rf "$APP"
-  mv "$TMP/unpacked/NLC Node" "$APP" || fail "could not place NLC Node."
+  mv "$UNPACKED_LINUX" "$APP" || fail "could not place NLC Node."
   chmod +x "$HOST_BIN" "$APP/central-runtime/node" 2>/dev/null
   printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
   # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.

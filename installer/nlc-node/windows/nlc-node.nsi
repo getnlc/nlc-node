@@ -22,7 +22,7 @@ Section "Install NLC Node"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "/oname=NLC Node Update Helper.exe" "${HOST}"
-  nsExec::ExecToStack '"$PLUGINSDIR\NLC Node Update Helper.exe" --stop'
+  nsExec::ExecToStack '"$PLUGINSDIR\NLC Node Update Helper.exe" --stop --for-update'
   Pop $0
   Pop $1
   StrCmp $0 "0" update_ready
