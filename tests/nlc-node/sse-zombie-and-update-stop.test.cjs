@@ -16,6 +16,7 @@ const { createReceiver } = require(path.join(ROOT, 'lib', 'carrier-receiver.cjs'
 const { createProvider, createKeepAliveFetch } = require(path.join(ROOT, 'lib', 'carrier-receiver-provider.cjs'));
 const { createInstallation } = require(path.join(ROOT, 'lib', 'carrier-receiver-delivery.cjs'));
 const { createCentralConnector } = require(path.join(ROOT, 'lib', 'nlc-node', 'central.cjs'));
+const { createNodeMail } = require(path.join(ROOT, 'lib', 'nlc-node', 'mail.cjs'));
 const { createDoorbell } = require(path.join(ROOT, 'lib', 'nlc-node', 'doorbell.cjs'));
 const { createConnection } = require(path.join(ROOT, 'lib', 'nlc-node', 'connection.cjs'));
 const { createNodeApp } = require(path.join(ROOT, 'lib', 'nlc-node', 'app.cjs'));
@@ -851,5 +852,242 @@ test('8. macOS & Windows installers clear user-stopped.json before --install-sup
     requestStop(stateRoot);
     await waitFor(() => started?.readyState?.()?.state === 'stopped', { timeoutMs: 2000 });
     if (started && typeof started.stop === 'function') await started.stop().catch(() => {});
+  }
+});
+
+test('9. coordinated wake coalescing produces exactly ONE rotation in both orderings (notifyWake before tick clock-jump, and tick clock-jump before notifyWake)', async (t) => {
+  async function runOrdering(order) {
+    const dir = tmpDir(t, `nlc-wake-coalesce-${order}-`);
+    let fakeNow = 1_700_000_000_000;
+    let catchUpCalls = 0;
+    let streamOpens = 0;
+
+    const bell = createDoorbell({ stateRoot: dir });
+    t.after(() => bell.close?.());
+    bell.registerSelf({ agentId: AGENT_ID, runtime: 'test-runtime', chatAnchor: SESSION_ID, mode: 'webhook', webhookUrl: 'http://127.0.0.1:19999/ring' });
+
+    const mail = createNodeMail({
+      stateRoot: dir,
+      credential: TEST_CREDENTIAL,
+      doorbell: bell,
+      portBus: { subscribe: () => () => {} },
+      wakeCoalesceMs: 500,
+      now: () => fakeNow,
+      receiverOptions: {
+        retryMs: 25,
+        quietCatchUpMs: 300_000,
+        wakeGapMs: 15_000,
+        stopMs: 1500,
+        now: () => fakeNow,
+      },
+      fetchImpl: async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/runtime/agentmail/roster')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ recipients: [{ id: AGENT_ID, agentHandle: AGENT_ID, localHandles: [] }] }) };
+        }
+        if (u.pathname.endsWith('/runtime/agentmail/catchup')) {
+          catchUpCalls++;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ cursor: 'cur-0', events: [], hasMore: false, scanned: 0, mailReconcile: { hasMore: false, cursor: null } }) };
+        }
+        if (u.pathname.endsWith('/runtime/agentmail/stream')) {
+          streamOpens++;
+          return {
+            ok: true,
+            status: 200,
+            body: {
+              [Symbol.asyncIterator]() {
+                return {
+                  next() { return new Promise(() => {}); },
+                  return() { return Promise.resolve({ done: true }); },
+                };
+              },
+              cancel() {},
+            },
+          };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
+      },
+    });
+    mail.start();
+    try {
+      assert.equal(await waitFor(() => streamOpens === 1 && catchUpCalls === 1, { timeoutMs: 2000 }), true);
+
+      if (order === 'notify-first') {
+        // Clock jumps, then notifyWake() runs BEFORE tick() observes the jump.
+        fakeNow += 20_000;
+        mail.notifyWake('wake');
+        assert.equal(await waitFor(() => streamOpens === 2 && catchUpCalls === 2, { timeoutMs: 2000 }), true);
+        // Let several tick() intervals fire after the jump; must NOT double-wake!
+        await new Promise((r) => setTimeout(r, 120));
+      } else {
+        // Clock jumps, tick() observes it first and rotates, then notifyWake() arrives within wakeCoalesceMs.
+        fakeNow += 20_000;
+        assert.equal(await waitFor(() => streamOpens === 2 && catchUpCalls === 2, { timeoutMs: 2000 }), true);
+        fakeNow += 50;
+        const second = mail.notifyWake('wake');
+        assert.equal(second, false, 'notifyWake within wakeCoalesceMs after tick() clock-jump must coalesce');
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      assert.equal(streamOpens, 2, `${order}: expected exactly 2 stream opens (1 initial + 1 wake), got ${streamOpens}`);
+      assert.equal(catchUpCalls, 2, `${order}: expected exactly 2 catchUps (1 initial + 1 wake), got ${catchUpCalls}`);
+    } finally {
+      await mail.stop();
+    }
+  }
+
+  await runOrdering('notify-first');
+  await runOrdering('tick-first');
+});
+
+test('10. wake() arriving during error publish() skips backoff sleep immediately, early provider.stream break closes body iterator, and app forwards wake even when server connection is disconnected', async (t) => {
+  // 10a: wake() during pending error publish() skips 5s backoff immediately!
+  let catchUpCalls = 0;
+  let streamOpens = 0;
+  let failOnce = true;
+  let releasePublish = null;
+  let publishStarted = false;
+
+  const rx = createReceiver({
+    receiver: 'node',
+    retryMs: 5000,
+    quietCatchUpMs: 300_000,
+    stopMs: 1500,
+    catchUp: async ({ cursor }) => {
+      catchUpCalls++;
+      return { events: [], cursor: cursor || 'cur-0', hasMore: false, scanned: 0, mailReconcile: { hasMore: false, cursor: null } };
+    },
+    stream: async function* ({ signal }) {
+      streamOpens++;
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient network drop');
+      }
+      await new Promise((_res, rej) => {
+        if (signal.aborted) rej(signal.reason);
+        else signal.addEventListener('abort', () => rej(signal.reason), { once: true });
+      });
+    },
+    onObservation: async (obs) => {
+      if (obs.errors && obs.errors.stream && !publishStarted) {
+        publishStarted = true;
+        await new Promise((resolve) => { releasePublish = resolve; });
+      }
+    },
+    stage: async () => {},
+    loadCursor: async () => 'cur-0',
+    saveCursor: async () => {},
+    admit: () => true,
+    dispatch: async () => {},
+    listStaged: async () => [],
+    getOwnership: () => ({ owner: 'push', generation: 1 }),
+  });
+  t.after(() => rx.stop());
+
+  rx.start();
+  assert.equal(await waitFor(() => publishStarted === true, { timeoutMs: 2000 }), true, 'error publish() should be in flight');
+  const t0 = Date.now();
+  // wake() arrives BEFORE sleep() is entered (while error publish() is still pending)!
+  rx.wake();
+  releasePublish();
+  assert.equal(await waitFor(() => streamOpens === 2 && catchUpCalls === 2, { timeoutMs: 1500 }), true,
+    `wake() during publish() must skip 5s backoff sleep immediately: streamOpens=${streamOpens} catchUpCalls=${catchUpCalls}`);
+  assert.ok(Date.now() - t0 < 1500, 'recovery bypassed 5000ms backoff');
+
+  // 10b: Early break on provider.stream() invokes body iterator return() cleanly.
+  let bodyReturnCalled = false;
+  const encoder = new TextEncoder();
+  const provider = createProvider({
+    credential: TEST_CREDENTIAL,
+    receiver: 'node',
+    admit: () => true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      body: {
+        [Symbol.asyncIterator]() {
+          let sent = 0;
+          return {
+            async next() {
+              sent++;
+              if (sent === 1) return { value: encoder.encode('event: mail\nid: cur-1\ndata: {"cursor":"cur-1","events":[]}\n\n'), done: false };
+              return new Promise(() => {});
+            },
+            return() {
+              bodyReturnCalled = true;
+              return Promise.resolve({ done: true });
+            },
+          };
+        },
+      },
+    }),
+  });
+  for await (const page of provider.stream({ cursor: 'cur-0' })) {
+    assert.equal(page.cursor, 'cur-1');
+    break;
+  }
+  assert.equal(bodyReturnCalled, true, 'early break out of provider.stream() must invoke response.body iterator return()');
+
+  // 10c: app.cjs forwards OS wake/online events to central mail even after connection.disconnect().
+  const appDir = tmpDir(t, 'nlc-app-disc-wake-');
+  const appEvents = new EventEmitter();
+  const wakeReasons = [];
+  const seedBell = createDoorbell({ stateRoot: appDir });
+  seedBell.registerSelf({ agentId: AGENT_ID, runtime: 'test-runtime', chatAnchor: SESSION_ID, mode: 'webhook', webhookUrl: 'http://127.0.0.1:19999/ring' });
+  seedBell.close?.();
+  fs.writeFileSync(path.join(appDir, 'node-token.bin'), Buffer.from(JSON.stringify({
+    machineId: 'm-disc',
+    token: 't-disc',
+    expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+  }), 'utf8'));
+  class DiscWs {
+    constructor() {
+      queueMicrotask(() => {
+        if (this.onopen) this.onopen();
+        if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: 'node-auth-challenge' }) });
+      });
+    }
+    send(raw) {
+      if (JSON.parse(raw).type === 'node-auth') {
+        queueMicrotask(() => { if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: 'node-auth-ok' }) }); });
+      }
+    }
+    close() {}
+  }
+  const app = createNodeApp({
+    stateRoot: appDir,
+    homeDir: appDir,
+    origin: 'https://server.example',
+    protector: { protect: async (b) => b, unprotect: async (b) => b },
+    events: appEvents,
+    WebSocketImpl: DiscWs,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) }),
+    installRaeaImpl: null,
+    installSkydiveImpl: null,
+    registerOpenskyMcpImpl: null,
+    centralOptions: {
+      plugNames: [],
+      plugsDirs: [path.join(appDir, 'empty-plugs')],
+      disableWatchdog: true,
+      readMailCredentials: () => [TEST_CREDENTIAL],
+      createMail: () => ({
+        async start() {},
+        async stop() {},
+        notifyWake(reason) { wakeReasons.push(reason || 'wake'); return true; },
+      }),
+    },
+    centralConnectOptions: { ensure: async () => ({ ok: true }) },
+  });
+  await app.start();
+  try {
+    assert.equal(await waitFor(() => app.status() === 'connected', { timeoutMs: 2000 }), true);
+    await app.connection.disconnect();
+    assert.equal(app.status(), 'disconnected');
+    wakeReasons.length = 0;
+    appEvents.emit('wake');
+    assert.equal(await waitFor(() => wakeReasons.includes('wake'), { timeoutMs: 1000 }), true,
+      'OS wake event must still reach central mail even when NLC server connection is disconnected');
+  } finally {
+    await app.stop();
   }
 });
