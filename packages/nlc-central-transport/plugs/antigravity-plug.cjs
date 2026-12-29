@@ -85,25 +85,58 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
   return null;
 }
 
-// The Antigravity workers this computer can wake, each with the command the Doorbell runs to wake it: a real node program running antigravity-desktop-wake.cjs
-// (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no worker is offered.
-function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+// A Mac app opened from the Dock has a short PATH, so the usual places a Node program lives are looked in too; failing those, the Node host itself
+// runs the wake script (--run-wake-script), so a computer with no Node of its own still wakes its agents.
+function findWakeRunner({ env = process.env, platform = process.platform, programDir = path.dirname(process.execPath) } = {}) {
+  const named = findNodeProgram({ env, platform });
+  if (named) return { file: named, prefix: [] };
+  if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return null;
+  const name = platform === 'win32' ? 'node.exe' : 'node';
+  const usual = typeof env.NLC_WAKE_NODE_PLACES === 'string'
+    ? env.NLC_WAKE_NODE_PLACES.split(path.delimiter).filter(Boolean).map((folder) => path.join(folder, name))
+    : (platform === 'win32' ? [] : ['/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node']);
+  const places = [path.join(programDir, 'central-runtime', name), ...usual];
+  for (const file of places) { try { if (fs.statSync(file).isFile()) return { file, prefix: [] }; } catch { /* not here */ } }
+  const host = typeof env.NLC_NODE_HOST === 'string' && env.NLC_NODE_HOST ? env.NLC_NODE_HOST : path.join(programDir, platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host');
+  try { if (path.isAbsolute(host) && fs.statSync(host).isFile()) return { file: host, prefix: ['--run-wake-script'] }; } catch { /* not the Node app */ }
+  return null;
+}
+
+// The Antigravity workers this computer can wake, each with the command the Doorbell runs to wake it: a real node program (or NLC Node Host --run-wake-script)
+// running antigravity-desktop-wake.cjs (written beside Node's own state with its helper modules, so it exists as a file wherever Node runs).
+function desktopAgents({ homeDir = os.homedir(), env = process.env, platform = process.platform, stateRoot } = {}) {
   const wake = require('./antigravity-desktop-wake.cjs');
-  const node = findNodeProgram({ env });
-  if (!node || !stateRoot) return [];
-  const agents = wake.listAgents({ homeDir, env });
+  const runner = findWakeRunner({ env, platform });
+  if (!runner || !stateRoot) return [];
+  const agents = wake.listAgents({ homeDir, env, stateRoot });
   if (!agents.length) return [];
   const script = path.join(stateRoot, 'doorbell', 'antigravity-desktop-wake.cjs');
   try {
-    const source = fs.readFileSync(path.join(__dirname, 'antigravity-desktop-wake.cjs'), 'utf8');
-    let current = null; try { current = fs.readFileSync(script, 'utf8'); } catch { /* first time */ }
-    if (current !== source) { fs.mkdirSync(path.dirname(script), { recursive: true }); fs.writeFileSync(script + '.tmp', source, { mode: 0o600 }); fs.renameSync(script + '.tmp', script); }
+    for (const file of ['antigravity-desktop-wake.cjs', 'session-bindings.cjs', 'profile-discovery.cjs']) {
+      const source = fs.readFileSync(path.join(__dirname, file), 'utf8');
+      const target = path.join(path.dirname(script), file);
+      let current = null; try { current = fs.readFileSync(target, 'utf8'); } catch { /* first time */ }
+      if (current !== source) { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target + '.tmp', source, { mode: 0o600 }); fs.renameSync(target + '.tmp', target); }
+    }
   } catch { return []; }
-  const wakeEnv = {};
-  for (const name of ['NLC_ANTIGRAVITY_READER_DIR', 'NLC_ANTIGRAVITY_BINDINGS_DIR', 'NLC_ANTIGRAVITY_CONVERSATIONS_DIR', 'NLC_ANTIGRAVITY_AGENT_RECORDS_FILE']) {
+  const wakeEnv = { NLC_NODE_STATE_ROOT: stateRoot };
+  for (const name of [
+    'NLC_ANTIGRAVITY_READER_DIR',
+    'NLC_ANTIGRAVITY_BINDINGS_DIR',
+    'NLC_ANTIGRAVITY_CONVERSATIONS_DIR',
+    'NLC_ANTIGRAVITY_AGENT_RECORDS_FILE',
+    'NLC_ANTIGRAVITY_DAEMON_DIR',
+    'NLC_ANTIGRAVITY_LS_BIN',
+    'NLC_CENTRAL_CREDENTIAL_DIR',
+    'GEMINI_CONFIG_DIR',
+    'HOME',
+    'USERPROFILE',
+    'LOCALAPPDATA',
+    'ProgramFiles',
+  ]) {
     if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
   }
-  return agents.map((agent) => ({ ...agent, command: node, args: [script], env: wakeEnv, timeoutMs: 30000 }));
+  return agents.map((agent) => ({ ...agent, command: runner.file, args: [...runner.prefix, script], env: wakeEnv, timeoutMs: 30000 }));
 }
 
 function registerOpenskyMcp({ executablePath, stateRoot = '', homeDir = os.homedir() } = {}) {
@@ -156,12 +189,17 @@ const driver = createRuntimeDriver({
     const found = require('./antigravity-desktop-wake.cjs').findReceipt(ctx);
     return found && Number.isFinite(Date.parse(found.at)) ? { verified: true, at: found.at } : null;
   },
+  claimsWake(name) { return require('./antigravity-desktop-wake.cjs').isAntigravityFamilyRuntime(name); },
   completeWake: antigravityCompleteWake,
 });
 
 const desktop = Object.freeze({
   driver,
-  agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  agents({ homeDir, env, platform, stateRoot }) { return desktopAgents({ homeDir, env, platform, stateRoot }); },
+  claimsWake(name) { return require('./antigravity-desktop-wake.cjs').isAntigravityFamilyRuntime(name); },
+  applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./antigravity-desktop-wake.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },
+  unboundSessionIds({ homeDir, env, stateRoot }) { return require('./antigravity-desktop-wake.cjs').unboundSessionIds({ homeDir, env, stateRoot }); },
+  sessionWatchDirs({ homeDir, env }) { return require('./antigravity-desktop-wake.cjs').sessionWatchDirs({ homeDir, env }); },
   completeWake: antigravityCompleteWake,
   findReceipt(args) { return require('./antigravity-desktop-wake.cjs').findReceipt(args); },
   inspectSessions(args) { return require('./antigravity-desktop-wake.cjs').inspectSessions(args); },
@@ -173,7 +211,7 @@ const desktop = Object.freeze({
   registerOpenskyMcp,
   unregisterOpenskyMcp,
   protectedProcesses: Object.freeze({
-    names: ['antigravity', 'antigravity.exe', 'language_server', 'language_server.exe'],
+    names: ['antigravity', 'antigravity.exe', 'language_server', 'language_server.exe', 'language_server_macos_arm', 'language_server_macos_x64', 'language_server_linux_x64', 'language_server_linux_arm'],
     cmdPatterns: [/operator-pc-antigravity/i, /--ant-search-server/i, /local-agentmail/i],
   }),
 });

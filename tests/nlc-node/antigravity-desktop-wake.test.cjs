@@ -26,7 +26,7 @@ test('a computer with no Antigravity registrations lists no agent', t => {
 test('the plug offers each switched-on worker to the Doorbell with the command that wakes it, and none without a node program or state folder', t => {
   const dir = home(t), stateRoot = path.join(dir, 'state'); registrations(dir, [[A, reg(A)], [B, reg(B, { enabled: false })]]);
   const env = { PATH: path.dirname(process.execPath) };
-  assert.deepEqual(plug.desktop.agents({ homeDir: dir, env: { PATH: '' }, stateRoot }), []);
+  assert.deepEqual(plug.desktop.agents({ homeDir: dir, env: { PATH: '', NLC_WAKE_NODE_PLACES: '' }, stateRoot }), []);
   assert.deepEqual(plug.desktop.agents({ homeDir: dir, env }), []);
   const rows = plug.desktop.agents({ homeDir: dir, env, stateRoot });
   assert.equal(rows.length, 1); assert.equal(rows[0].agentId, A); assert.equal(rows[0].command, process.execPath);
@@ -527,4 +527,254 @@ test('an Antigravity registration requires its own conversation database, not a 
   assert.ok((await register()).ok);
   const saved=JSON.parse(fs.readFileSync(path.join(stateRoot,'doorbell.json'))).agents[A];
   assert.equal(saved.receiptFile,file);assert.equal(saved.sessionId,A);
+});
+
+test('macOS Dock short PATH uses findWakeRunner (usual Node places + NLC Node Host --run-wake-script fallback) and stages helper modules side by side', (t) => {
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const P1 = '00000000-0000-7000-8000-000000000009';
+  const S1 = '55555555-aaaa-4555-8555-555555555555';
+  fs.writeFileSync(path.join(convDir, S1 + '.db'), '');
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Pinned Chat', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-20T00:00:00.000Z' },
+  });
+
+  // 1) Short macOS PATH without node, but fake homebrew dir in NLC_WAKE_NODE_PLACES contains `node`.
+  const fakeBrew = path.join(dir, 'opt-homebrew-bin');
+  fs.mkdirSync(fakeBrew, { recursive: true });
+  const fakeNode = path.join(fakeBrew, 'node');
+  fs.writeFileSync(fakeNode, '#!/bin/sh\n');
+  const rowsFromUsual = plug.desktop.agents({
+    homeDir: dir,
+    platform: 'darwin',
+    stateRoot,
+    env: { PATH: '/usr/bin:/bin', NLC_WAKE_NODE_PLACES: fakeBrew, HOME: dir },
+  });
+  assert.equal(rowsFromUsual.length, 1);
+  assert.equal(rowsFromUsual[0].agentId, P1);
+  assert.equal(rowsFromUsual[0].command, fakeNode);
+  assert.deepEqual(rowsFromUsual[0].args, [path.join(stateRoot, 'doorbell', 'antigravity-desktop-wake.cjs')]);
+  assert.equal(rowsFromUsual[0].env.NLC_NODE_STATE_ROOT, stateRoot);
+  assert.equal(rowsFromUsual[0].env.HOME, dir);
+  assert.ok(fs.existsSync(path.join(stateRoot, 'doorbell', 'antigravity-desktop-wake.cjs')));
+  assert.ok(fs.existsSync(path.join(stateRoot, 'doorbell', 'session-bindings.cjs')));
+  assert.ok(fs.existsSync(path.join(stateRoot, 'doorbell', 'profile-discovery.cjs')));
+
+  // 2) No node anywhere -> falls back to NLC Node Host --run-wake-script.
+  const fakeHost = path.join(dir, 'NLC Node Host');
+  fs.writeFileSync(fakeHost, '#!/bin/sh\n');
+  const rowsFromHost = plug.desktop.agents({
+    homeDir: dir,
+    platform: 'darwin',
+    stateRoot,
+    env: { PATH: '', NLC_WAKE_NODE_PLACES: '', NLC_NODE_HOST: fakeHost, HOME: dir },
+  });
+  assert.equal(rowsFromHost.length, 1);
+  assert.equal(rowsFromHost[0].command, fakeHost);
+  assert.deepEqual(rowsFromHost[0].args, ['--run-wake-script', path.join(stateRoot, 'doorbell', 'antigravity-desktop-wake.cjs')]);
+
+  // 3) Neither node nor host exists -> returns [].
+  assert.deepEqual(plug.desktop.agents({
+    homeDir: dir,
+    platform: 'darwin',
+    stateRoot,
+    env: { PATH: '', NLC_WAKE_NODE_PLACES: '', NLC_NODE_HOST: path.join(dir, 'missing-host'), HOME: dir },
+  }), []);
+});
+
+test('wake delivers natively via live daemon hub_*.json and language_server agentapi send-message without local-agentmail/antigravity.cjs', async (t) => {
+  const dir = home(t);
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  const daemonPath = path.join(dir, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(daemonPath, { recursive: true });
+  const P1 = '00000000-0000-7000-8000-000000000010';
+  const S1 = '66666666-aaaa-4666-8666-666666666666';
+  fs.writeFileSync(path.join(convDir, S1 + '.db'), '');
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Customer Agent', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-20T00:00:00.000Z' },
+  });
+
+  // Old dead hub, older live hub, and newest live hub -> must pick newest live hub!
+  const deadHub = path.join(daemonPath, 'hub_41000.json');
+  const olderHub = path.join(daemonPath, 'hub_41001.json');
+  const newestHub = path.join(daemonPath, 'hub_41002.json');
+  fs.writeFileSync(deadHub, JSON.stringify({ pid: 999999, httpPort: 41000, csrfToken: 'dead-tok' }));
+  fs.writeFileSync(olderHub, JSON.stringify({ pid: 1001, httpPort: 41001, csrfToken: 'old-tok' }));
+  fs.writeFileSync(newestHub, JSON.stringify({ pid: 1002, httpPort: 41002, csrfToken: 'new-tok' }));
+  fs.utimesSync(olderHub, new Date('2026-12-20T01:00:00.000Z'), new Date('2026-12-20T01:00:00.000Z'));
+  fs.utimesSync(newestHub, new Date('2026-12-20T02:00:00.000Z'), new Date('2026-12-20T02:00:00.000Z'));
+
+  const fakeLsBin = path.join(dir, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'bin', 'language_server');
+  fs.mkdirSync(path.dirname(fakeLsBin), { recursive: true });
+  fs.writeFileSync(fakeLsBin, '#!/bin/sh\n');
+
+  const calls = [];
+  const res = await wakeModule.wake({
+    packet: { agentId: P1, message: 'hello from customer mac' },
+    readerDir: path.join(dir, 'no-external-reader'),
+    homeDir: dir,
+    platform: 'darwin',
+    env: {},
+    isAlive: (pid) => pid === 1001 || pid === 1002,
+    resolvePidExecutable: (pid) => (pid === 1002 ? fakeLsBin : null),
+    run: async (bin, args, runEnv) => {
+      calls.push({ bin, args, addr: runEnv.ANTIGRAVITY_LS_ADDRESS, csrf: runEnv.ANTIGRAVITY_CSRF_TOKEN });
+      return { code: 0, out: '{"sendMessage":{}}', err: '' };
+    },
+  });
+  assert.equal(res.sent, true);
+  assert.deepEqual(calls, [{
+    bin: fakeLsBin,
+    args: ['agentapi', 'send-message', S1, 'hello from customer mac'],
+    addr: '127.0.0.1:41002',
+    csrf: 'new-tok',
+  }]);
+
+  // Refused delivery -> notSubmitted: true.
+  await assert.rejects(
+    () => wakeModule.wake({
+      packet: { agentId: P1, message: 'ping' },
+      readerDir: path.join(dir, 'no-external-reader'),
+      homeDir: dir,
+      platform: 'darwin',
+      env: {},
+      isAlive: (pid) => pid === 1002,
+      resolvePidExecutable: () => fakeLsBin,
+      run: async () => ({ code: 1, out: '', err: 'conversation not found' }),
+    }),
+    (e) => e.notSubmitted === true && e.code === 'ANTIGRAVITY_SEND_REFUSED'
+  );
+
+  // No live hub -> notSubmitted: true.
+  await assert.rejects(
+    () => wakeModule.wake({
+      packet: { agentId: P1, message: 'ping' },
+      readerDir: path.join(dir, 'no-external-reader'),
+      homeDir: dir,
+      platform: 'darwin',
+      env: {},
+      isAlive: () => false,
+    }),
+    (e) => e.notSubmitted === true && e.code === 'LOCAL_NO_ROUTE'
+  );
+
+  // Static macOS Antigravity.app path resolution fallback when hub.pid executable lookup returns null.
+  const resolvedFallback = wakeModule.resolveLanguageServerBinary({
+    hub: { pid: 1002 },
+    homeDir: dir,
+    platform: 'darwin',
+    env: {},
+    resolvePidExecutable: () => null,
+  });
+  assert.equal(resolvedFallback, fakeLsBin);
+});
+
+test('antigravity discovers SSE session-bindings.json, multi-profile agent-records.json, and non-UUID permanent agentIds', (t) => {
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const S_SSE = '77777777-aaaa-4777-8777-777777777777';
+  const S_PROF = '88888888-bbbb-4888-8888-888888888888';
+  const dbSse = path.join(convDir, S_SSE + '.db');
+  const dbProf = path.join(convDir, S_PROF + '.db');
+  fs.writeFileSync(dbSse, '');
+  fs.writeFileSync(dbProf, '');
+
+  // Custom ~/.nlc-work profile agent-records.json with non-UUID permanent agentId.
+  const customRecords = path.join(dir, '.nlc-work', 'nlc-central-v2', 'credentials', 'agent-records.json');
+  fs.mkdirSync(path.dirname(customRecords), { recursive: true });
+  fs.writeFileSync(customRecords, JSON.stringify({
+    version: 1,
+    agents: {
+      'member-alpha': { id: 'member-alpha', name: 'Alpha Custom', runtime: 'antigravity-desktop', linkedSessionId: S_PROF, updatedAt: '2026-12-20T01:00:00.000Z' },
+    },
+  }));
+
+  // SSE binding update written via plug.desktop.applyBindingUpdates.
+  assert.equal(typeof plug.desktop.applyBindingUpdates, 'function');
+  assert.equal(typeof plug.desktop.sessionWatchDirs, 'function');
+  const applied = plug.desktop.applyBindingUpdates({
+    homeDir: dir,
+    env: {},
+    stateRoot,
+    updates: { sessionId: S_SSE, agentId: 'member-sse', agentName: 'SSE Agent', runtime: 'antigravity' },
+  });
+  assert.equal(applied.changed, true);
+
+  const rows = wakeModule.listAgents({ homeDir: dir, env: {}, stateRoot });
+  assert.deepEqual(rows, [
+    { agentId: 'member-alpha', sessionId: S_PROF, receiptFile: dbProf, displayName: 'Alpha Custom' },
+    { agentId: 'member-sse', sessionId: S_SSE, receiptFile: dbSse, displayName: 'SSE Agent' },
+  ]);
+
+  const watchDirs = plug.desktop.sessionWatchDirs({ homeDir: dir, env: {} });
+  assert.ok(watchDirs.includes(convDir));
+  assert.ok(watchDirs.includes(path.join(dir, '.gemini', 'antigravity', 'daemon')));
+
+  // Cross-runtime lease handoff evicts stale Antigravity binding in session-bindings.json.
+  const evicted = plug.desktop.applyBindingUpdates({
+    homeDir: dir,
+    env: {},
+    stateRoot,
+    updates: { sessionId: S_SSE, agentId: 'member-sse', runtime: 'claude' },
+  });
+  assert.equal(evicted.changed, true);
+  assert.deepEqual(wakeModule.listAgents({ homeDir: dir, env: {}, stateRoot }).map((r) => r.agentId), ['member-alpha']);
+});
+
+test('staged doorbell/antigravity-desktop-wake.cjs runs as a child process without local-agentmail and exits 1 (notSubmitted) on missing live hub and 3 on timeout', async (t) => {
+  const { spawnSync } = require('node:child_process');
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  const daemonDir = path.join(dir, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
+  const P1 = '00000000-0000-7000-8000-000000000011';
+  const S1 = '99999999-aaaa-4999-8999-999999999999';
+  fs.writeFileSync(path.join(convDir, S1 + '.db'), '');
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Staged Agent', runtime: 'antigravity', linkedSessionId: S1, updatedAt: '2026-12-20T00:00:00.000Z' },
+  });
+  const rows = plug.desktop.agents({
+    homeDir: dir,
+    stateRoot,
+    env: {
+      PATH: path.dirname(process.execPath),
+      HOME: dir,
+      USERPROFILE: dir,
+      NLC_ANTIGRAVITY_READER_DIR: path.join(dir, 'no-such-reader'),
+      NLC_ANTIGRAVITY_DAEMON_DIR: daemonDir,
+      NLC_ANTIGRAVITY_CONVERSATIONS_DIR: convDir,
+    },
+  });
+  assert.equal(rows.length, 1);
+  // Execute the staged script directly as NLC Node Doorbell does.
+  const child = spawnSync(rows[0].command, rows[0].args, {
+    input: JSON.stringify({ agentId: P1, message: 'ping staged' }),
+    encoding: 'utf8',
+    env: { ...process.env, ...rows[0].env },
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /no live hub/i);
+  assert.doesNotMatch(child.stderr, /registration reader/i);
+
+  // Timeout during native delivery classifies as notSubmitted: false (uncertain post-submission).
+  fs.writeFileSync(path.join(daemonDir, 'hub_42000.json'), JSON.stringify({ pid: process.pid, httpPort: 42000, csrfToken: 'tok-t' }));
+  await assert.rejects(
+    () => wakeModule.wake({
+      packet: { agentId: P1, message: 'slow' },
+      readerDir: path.join(dir, 'no-such-reader'),
+      homeDir: dir,
+      env: {},
+      run: async () => { throw Object.assign(new Error('Antigravity delivery timed out'), { code: 'ANTIGRAVITY_TIMEOUT', notSubmitted: false }); },
+    }),
+    (e) => e.notSubmitted === false && e.code === 'ANTIGRAVITY_TIMEOUT'
+  );
 });

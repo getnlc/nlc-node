@@ -8,12 +8,32 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const cp = require('node:child_process');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const ANTIGRAVITY_FAMILY_RUNTIMES = new Set(['antigravity', 'antigravity-desktop', 'antigravity_desktop', 'antigravity-cli']);
+const SAFE_CUSTOM_ANTIGRAVITY_RUNTIME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const ANTIGRAVITY_SEGMENT_RE = /(?:^|[-_])antigravity(?:$|[-_])/;
 const INCOMING_STEP = 101;
+const MAX_ARG = 24000;
 const RECEIPT_SCAN_LIMIT = 50;
 const RECEIPT_CACHE_MAX_FILES = 256;
 const receiptCache = new Map(); // file -> { dbMtimeMs, dbSize, dbIno, walMtimeMs, walSize, lastScannedIdx, recentPayloads: [{ idx, buf }], activityMs }
 let receiptOpenCount = 0;
+
+function profileDiscoveryModule() { try { return require('./profile-discovery.cjs'); } catch { return null; } }
+function sessionBindingsModule() { try { return require('./session-bindings.cjs'); } catch { return null; } }
+function isValidAgentId(value) {
+  return typeof value === 'string' && AGENT_ID.test(value) && !value.includes('..') && !value.endsWith('.') && !WINDOWS_RESERVED_NAME.test(value);
+}
+function isAntigravityFamilyRuntime(value) {
+  if (typeof value !== 'string') return false;
+  const norm = value.trim().toLowerCase();
+  if (!norm) return false;
+  if (ANTIGRAVITY_FAMILY_RUNTIMES.has(norm)) return true;
+  return SAFE_CUSTOM_ANTIGRAVITY_RUNTIME.test(norm) && ANTIGRAVITY_SEGMENT_RE.test(norm);
+}
 
 function bindingsDir({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_ANTIGRAVITY_BINDINGS_DIR || path.join(homeDir, '.codex', 'gateway-runtime', 'antigravity-agent-bindings');
@@ -45,32 +65,40 @@ function conversationActivityMs(dbPath) {
   return best;
 }
 
-// The Antigravity workers switched on on this computer, one row per worker. Includes:
-// 1. Switched-on registrations in gateway-runtime/antigravity-agent-bindings/*.json (named by agentId or conversationId; supports continue_agent-bound agentId !== conversationId).
-// 2. Active continue_agent-bound Antigravity agents in agent-records.json (linkedSessionId and previousSessionIds) whose conversation store exists on this computer and is not disabled.
-// Among all non-disabled candidate windows for an agent, the one with the freshest live disk activity (.db or non-empty -wal) wins.
-function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
+function agentRecordFiles({ homeDir = os.homedir(), env = process.env } = {}) {
+  const primary = agentRecordsFile({ homeDir, env });
+  const extraFiles = [primary];
+  if (typeof env.GEMINI_CONFIG_DIR === 'string' && env.GEMINI_CONFIG_DIR.trim()) {
+    extraFiles.push(path.join(env.GEMINI_CONFIG_DIR.trim(), 'nlc-central-v2', 'credentials', 'agent-records.json'));
+  }
+  const pd = profileDiscoveryModule();
+  if (pd && typeof pd.discoverAgentRecordFiles === 'function') {
+    return pd.discoverAgentRecordFiles({ homeDir, env, extraFiles });
+  }
+  return [...new Set(extraFiles)];
+}
+function readDisabledAndExplicitBindings({ homeDir = os.homedir(), env = process.env } = {}) {
   const dir = bindingsDir({ homeDir, env });
-  const convDir = conversationsDir({ homeDir, env });
   const disabled = new Set();
   const rawExplicit = [];
   let names = [];
   try { names = fs.readdirSync(dir); } catch { names = []; }
   for (const name of names.sort()) {
-    if (!name.endsWith('.json') || !UUID.test(name.slice(0, -5))) continue;
+    if (!name.endsWith('.json')) continue;
+    const named = name.slice(0, -5);
+    if (!isValidAgentId(named)) continue;
     let binding;
     try { binding = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
-    const named = name.slice(0, -5);
     if (binding && binding.enabled === false) {
       disabled.add(named);
-      if (typeof binding.agentId === 'string' && UUID.test(binding.agentId)) disabled.add(binding.agentId);
+      if (isValidAgentId(binding.agentId)) disabled.add(binding.agentId);
       if (typeof binding.conversationId === 'string' && UUID.test(binding.conversationId)) disabled.add(binding.conversationId);
       continue;
     }
-    if (!binding || binding.runtime !== 'antigravity' || binding.enabled !== true) continue;
-    const agentId = typeof binding.agentId === 'string' ? binding.agentId : '';
+    if (!binding || !isAntigravityFamilyRuntime(binding.runtime) || binding.enabled !== true) continue;
+    const agentId = isValidAgentId(binding.agentId) ? binding.agentId : '';
     const conversationId = typeof binding.conversationId === 'string' ? binding.conversationId : '';
-    if (!UUID.test(agentId) || !UUID.test(conversationId) || (agentId !== named && conversationId !== named)) continue;
+    if (!agentId || !UUID.test(conversationId) || (agentId !== named && conversationId !== named)) continue;
     rawExplicit.push({
       agentId,
       conversationId,
@@ -78,6 +106,71 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
       fallbackStampMs: Math.max(parseIsoMs(binding.updatedAt), parseIsoMs(binding.registeredAt)),
     });
   }
+  return { disabled, rawExplicit };
+}
+function existingConversationIds({ homeDir = os.homedir(), env = process.env } = {}) {
+  const convDir = conversationsDir({ homeDir, env });
+  const ids = new Set();
+  let names = [];
+  try { names = fs.readdirSync(convDir); } catch { return ids; }
+  for (const name of names) {
+    if (!name.endsWith('.db')) continue;
+    const cid = name.slice(0, -3);
+    if (UUID.test(cid)) ids.add(cid);
+  }
+  return ids;
+}
+function applyBindingUpdates(stateRoot, updates, { now = Date.now, homeDir = os.homedir(), env = process.env } = {}) {
+  const sb = sessionBindingsModule();
+  if (!sb || !stateRoot || !updates) return { changed: false, updatedAgentIds: [] };
+  const liveIds = existingConversationIds({ homeDir, env });
+  const items = sb.normalizeUpdates(updates, { liveIds, matchesRuntime: isAntigravityFamilyRuntime });
+  if (!items.length) return { changed: false, updatedAgentIds: [] };
+  const known = sb.readRuntimeAnswers(stateRoot, { runtime: 'antigravity', matchesRuntime: isAntigravityFamilyRuntime });
+  const nowMs = typeof now === 'function' ? now() : Date.now();
+  const { changed, updatedAgentIds } = sb.applyNormalizedBindingsToMap(known, items, nowMs, { defaultRuntime: 'antigravity' });
+  if (changed) {
+    try { sb.writeRuntimeAnswers(stateRoot, known, { runtime: 'antigravity', matchesRuntime: isAntigravityFamilyRuntime }); } catch { /* best-effort */ }
+  }
+  return { changed, updatedAgentIds: [...updatedAgentIds] };
+}
+function unboundSessionIds({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+  const convDir = conversationsDir({ homeDir, env });
+  const { disabled } = readDisabledAndExplicitBindings({ homeDir, env });
+  const listed = listAgents({ homeDir, env, stateRoot });
+  const boundSessions = new Set(listed.map((row) => row.sessionId));
+  const nowMs = Date.now();
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(convDir); } catch { return out; }
+  for (const name of names.sort()) {
+    if (!name.endsWith('.db')) continue;
+    const cid = name.slice(0, -3);
+    if (!UUID.test(cid) || disabled.has(cid) || boundSessions.has(cid)) continue;
+    const activityMs = conversationActivityMs(path.join(convDir, name));
+    if (activityMs > 0 && nowMs - activityMs <= INSPECT_RECENT_DB_MS) out.push(cid);
+  }
+  return out;
+}
+function sessionWatchDirs({ homeDir = os.homedir(), env = process.env } = {}) {
+  const dirs = [conversationsDir({ homeDir, env }), daemonDir({ homeDir, env })];
+  const pd = profileDiscoveryModule();
+  if (pd && typeof pd.discoverCredentialDirs === 'function') {
+    dirs.push(...pd.discoverCredentialDirs({ homeDir, env }));
+  } else {
+    dirs.push(path.dirname(agentRecordsFile({ homeDir, env })));
+  }
+  return [...new Set(dirs.filter(Boolean))];
+}
+
+// The Antigravity workers switched on on this computer, one row per worker. Includes:
+// 1. Switched-on registrations in gateway-runtime/antigravity-agent-bindings/*.json (named by agentId or conversationId; supports continue_agent-bound agentId !== conversationId).
+// 2. Active continue_agent-bound Antigravity agents in discovered agent-records.json files (linkedSessionId and previousSessionIds) whose conversation store exists on this computer and is not disabled.
+// 3. Canonical session-bindings.json entries pushed by Central SSE (agent_binding_updated / session-bindings) whose conversation store exists on this computer and is not disabled.
+// Among all non-disabled candidate windows for an agent, the one with the freshest live disk activity (.db or non-empty -wal) wins.
+function listAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+  const convDir = conversationsDir({ homeDir, env });
+  const { disabled, rawExplicit } = readDisabledAndExplicitBindings({ homeDir, env });
   const candidateMap = new Map();
   const explicitBoundAgents = new Set();
   function addCandidate({ agentId, conversationId, dbPath, hasDb, displayName, explicitDisplayName, sourcePriority, fallbackStampMs }) {
@@ -119,14 +212,15 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
       fallbackStampMs: item.fallbackStampMs,
     });
   }
-  let records = null;
-  try { records = JSON.parse(fs.readFileSync(agentRecordsFile({ homeDir, env }), 'utf8')); } catch { records = null; }
-  const agentMap = records && records.agents && typeof records.agents === 'object' && !Array.isArray(records.agents) ? records.agents : null;
-  if (agentMap) {
+  for (const recordPath of agentRecordFiles({ homeDir, env })) {
+    let records = null;
+    try { records = JSON.parse(fs.readFileSync(recordPath, 'utf8')); } catch { records = null; }
+    const agentMap = records && records.agents && typeof records.agents === 'object' && !Array.isArray(records.agents) ? records.agents : null;
+    if (!agentMap) continue;
     for (const [key, entry] of Object.entries(agentMap)) {
-      if (!entry || typeof entry !== 'object' || entry.runtime !== 'antigravity') continue;
+      if (!entry || typeof entry !== 'object' || !isAntigravityFamilyRuntime(entry.runtime)) continue;
       const agentId = typeof entry.id === 'string' ? entry.id : key;
-      if (!UUID.test(agentId) || disabled.has(agentId)) continue;
+      if (!isValidAgentId(agentId) || disabled.has(agentId)) continue;
       const displayName = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim().slice(0, 200) : null;
       const sessionPairs = [];
       if (typeof entry.linkedSessionId === 'string') {
@@ -153,6 +247,28 @@ function listAgents({ homeDir = os.homedir(), env = process.env } = {}) {
           fallbackStampMs,
         });
       }
+    }
+  }
+  const effectiveStateRoot = stateRoot || (typeof env.NLC_NODE_STATE_ROOT === 'string' && env.NLC_NODE_STATE_ROOT ? env.NLC_NODE_STATE_ROOT : '');
+  const sb = sessionBindingsModule();
+  if (effectiveStateRoot && sb && typeof sb.readRuntimeAnswers === 'function') {
+    const answers = sb.readRuntimeAnswers(effectiveStateRoot, { runtime: 'antigravity', matchesRuntime: isAntigravityFamilyRuntime });
+    for (const [conversationId, entry] of Object.entries(answers)) {
+      if (!UUID.test(conversationId) || !entry || !isValidAgentId(entry.agentId)) continue;
+      if (disabled.has(entry.agentId) || disabled.has(conversationId)) continue;
+      if (conversationId === entry.agentId && !explicitBoundAgents.has(entry.agentId)) continue;
+      const dbPath = path.join(convDir, conversationId + '.db');
+      if (!fs.existsSync(dbPath)) continue;
+      addCandidate({
+        agentId: entry.agentId,
+        conversationId,
+        dbPath,
+        hasDb: true,
+        displayName: typeof entry.agentName === 'string' && entry.agentName.trim() ? entry.agentName.trim().slice(0, 200) : null,
+        explicitDisplayName: null,
+        sourcePriority: 1,
+        fallbackStampMs: Number(entry.boundAtMs || entry.at || 0),
+      });
     }
   }
   const merged = [...candidateMap.values()].map((c) => {
@@ -793,16 +909,226 @@ function inspectSessions({
 function _getInspectDbOpenCount() { return inspectDbOpenCount; }
 function _clearInspectCache() { inspectDbCache.clear(); inspectTranscriptCache.clear(); }
 
-function refuse(message) { return Object.assign(new Error(message), { notSubmitted: true }); }
+function refuse(message, code) {
+  return Object.assign(new Error(message), { notSubmitted: true, ...(code ? { code } : {}) });
+}
 
-async function wake({ packet, reader, readerDir, homeDir = os.homedir(), env = process.env } = {}) {
+function findLiveHub({ homeDir = os.homedir(), env = process.env, daemonPath, isAlive = pidAlive } = {}) {
+  const dir = daemonPath || daemonDir({ homeDir, env });
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => /^hub_\d+\.json$/i.test(f)); } catch { files = []; }
+  const live = [];
+  for (const name of files) {
+    const full = path.join(dir, name);
+    try {
+      const h = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const pid = Number(h && h.pid);
+      if (!Number.isSafeInteger(pid) || pid <= 0 || !isAlive(pid)) continue;
+      if (!h.httpPort || !h.csrfToken) continue;
+      let mtimeMs = 0;
+      try { mtimeMs = fs.statSync(full).mtimeMs || 0; } catch { /* ignore */ }
+      live.push({ hub: h, mtimeMs, name });
+    } catch { /* skip stale or malformed hub file */ }
+  }
+  live.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
+  if (live.length) return live[0].hub;
+  throw refuse('The Antigravity app is not running on this computer (no live hub), so AgentMail cannot deliver to it (nothing was stored).', 'LOCAL_NO_ROUTE');
+}
+
+function defaultResolvePidExecutable(pid, { platform = process.platform } = {}) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (platform === 'darwin') {
+    for (const psBin of ['/bin/ps', 'ps']) {
+      try {
+        const res = cp.spawnSync(psBin, ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8', timeout: 3000 });
+        if (res && res.status === 0 && typeof res.stdout === 'string') {
+          const exe = res.stdout.trim();
+          if (exe && path.isAbsolute(exe) && /^language_server/i.test(path.basename(exe))) {
+            try { if (fs.statSync(exe).isFile()) return exe; } catch { /* not a file */ }
+          }
+          break;
+        }
+      } catch { /* try next ps path */ }
+    }
+  } else if (platform === 'linux') {
+    try {
+      const exe = fs.readlinkSync('/proc/' + pid + '/exe');
+      if (exe && path.isAbsolute(exe) && /^language_server/i.test(path.basename(exe))) {
+        if (fs.statSync(exe).isFile()) return exe;
+      }
+    } catch { /* best-effort */ }
+  }
+  return null;
+}
+
+function scanLanguageServerBinDir(dir, isFile) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  for (const name of names.sort()) {
+    if (!/^language_server(?:_[a-z0-9_]+)?(?:\.exe)?$/i.test(name)) continue;
+    const candidate = path.join(dir, name);
+    if (isFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveLanguageServerBinary({
+  hub = null,
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  resolvePidExecutable = defaultResolvePidExecutable,
+  statSync = fs.statSync,
+} = {}) {
+  const isFile = (candidate) => {
+    if (typeof candidate !== 'string' || !candidate || !path.isAbsolute(candidate)) return false;
+    try { return statSync(candidate).isFile(); } catch { return false; }
+  };
+  if (typeof env.NLC_ANTIGRAVITY_LS_BIN === 'string' && env.NLC_ANTIGRAVITY_LS_BIN) {
+    return isFile(env.NLC_ANTIGRAVITY_LS_BIN) ? env.NLC_ANTIGRAVITY_LS_BIN : null;
+  }
+  if (hub && Number.isSafeInteger(Number(hub.pid)) && Number(hub.pid) > 0 && typeof resolvePidExecutable === 'function') {
+    const fromPid = resolvePidExecutable(Number(hub.pid), { platform });
+    if (fromPid && isFile(fromPid)) return fromPid;
+  }
+  const candidates = [];
+  const scanDirs = [];
+  if (platform === 'darwin') {
+    const appRoots = ['/Applications/Antigravity.app', path.join(homeDir, 'Applications', 'Antigravity.app')];
+    for (const appRoot of appRoots) {
+      const binA = path.join(appRoot, 'Contents', 'Resources', 'bin');
+      const binB = path.join(appRoot, 'Contents', 'Resources', 'app', 'extensions', 'antigravity', 'bin');
+      candidates.push(
+        path.join(binA, 'language_server'),
+        path.join(binB, 'language_server_macos_arm'),
+        path.join(binB, 'language_server_macos_arm64'),
+        path.join(binB, 'language_server_macos_x64'),
+        path.join(binB, 'language_server'),
+      );
+      scanDirs.push(binA, binB);
+    }
+  } else if (platform === 'win32') {
+    const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+    candidates.push(
+      path.join(local, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe'),
+      path.join(local, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'),
+    );
+    if (env.ProgramFiles) {
+      candidates.push(path.join(env.ProgramFiles, 'Antigravity', 'resources', 'bin', 'language_server.exe'));
+    }
+  } else {
+    candidates.push(
+      '/usr/share/antigravity/resources/bin/language_server',
+      '/opt/antigravity/resources/bin/language_server',
+      path.join(homeDir, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server'),
+    );
+    scanDirs.push(
+      '/usr/share/antigravity/resources/bin',
+      '/opt/antigravity/resources/bin',
+      path.join(homeDir, '.local', 'share', 'antigravity', 'resources', 'bin'),
+    );
+  }
+  for (const candidate of candidates) {
+    if (isFile(candidate)) return candidate;
+  }
+  for (const dir of scanDirs) {
+    const found = scanLanguageServerBinDir(dir, isFile);
+    if (found) return found;
+  }
+  return null;
+}
+
+function defaultSpawnAgentApi(bin, args, runEnv, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const child = cp.spawn(bin, args, { env: runEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.stderr.on('data', (chunk) => { err += chunk; });
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      reject(Object.assign(new Error('Antigravity delivery timed out'), { code: 'ANTIGRAVITY_TIMEOUT', notSubmitted: false }));
+    }, timeoutMs);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(Object.assign(error, { notSubmitted: true }));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, out, err });
+    });
+  });
+}
+
+async function deliverNative(binding, message, {
+  homeDir = os.homedir(),
+  env = process.env,
+  platform = process.platform,
+  daemonPath,
+  isAlive = pidAlive,
+  resolvePidExecutable = defaultResolvePidExecutable,
+  run,
+  timeoutMs = 30000,
+} = {}) {
+  if (message.length > MAX_ARG) {
+    throw refuse('Mail too long for the Antigravity delivery call (' + message.length + ' characters, limit ' + MAX_ARG + '); nothing was submitted.', 'ANTIGRAVITY_MAIL_TOO_LONG');
+  }
+  const hub = findLiveHub({ homeDir, env, daemonPath, isAlive });
+  const lsBin = resolveLanguageServerBinary({ hub, homeDir, env, platform, resolvePidExecutable });
+  if (!lsBin && typeof run !== 'function') {
+    throw refuse('The Antigravity language server binary could not be found on this computer; nothing was submitted.', 'ANTIGRAVITY_BINARY_MISSING');
+  }
+  const args = ['agentapi', 'send-message', binding.conversationId, message];
+  const runEnv = {
+    ...process.env,
+    ...env,
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:' + hub.httpPort,
+    ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken,
+  };
+  let result;
+  try {
+    result = typeof run === 'function'
+      ? await run(lsBin, args, runEnv)
+      : await defaultSpawnAgentApi(lsBin, args, runEnv, timeoutMs);
+  } catch (error) {
+    if (error && (error.code === 'ANTIGRAVITY_TIMEOUT' || error.notSubmitted === false)) {
+      error.notSubmitted = false;
+      throw error;
+    }
+    throw Object.assign(error, { notSubmitted: true });
+  }
+  if (!result || result.code !== 0 || !/"sendMessage"/.test(String(result.out || ''))) {
+    throw refuse('Antigravity refused the delivery: ' + String((result && (result.err || result.out)) || 'unknown error').slice(0, 160), 'ANTIGRAVITY_SEND_REFUSED');
+  }
+  return { sent: true, conversationId: binding.conversationId };
+}
+
+async function wake({
+  packet,
+  reader,
+  readerDir,
+  homeDir = os.homedir(),
+  env = process.env,
+  stateRoot,
+  platform = process.platform,
+  daemonPath,
+  isAlive = pidAlive,
+  resolvePidExecutable = defaultResolvePidExecutable,
+  run,
+  timeoutMs = 30000,
+} = {}) {
   if (!packet || typeof packet.agentId !== 'string' || typeof packet.message !== 'string' || !packet.message) throw refuse('The wake packet needs the agent id and the message.');
+  const { disabled } = readDisabledAndExplicitBindings({ homeDir, env });
+  if (disabled.has(packet.agentId)) {
+    throw refuse('The worker is disabled.');
+  }
   const resolvedReaderDir = readerDir || readerDirOf({ homeDir, env });
   if (!reader) {
-    try { reader = require(path.join(resolvedReaderDir, 'antigravity.cjs')); } catch { throw refuse('This computer has no Antigravity registration reader to wake the worker with.'); }
+    try { reader = require(path.join(resolvedReaderDir, 'antigravity.cjs')); } catch { reader = null; }
   }
   let binding = null;
-  const listed = listAgents({ homeDir, env }).find((row) => row.agentId === packet.agentId);
+  const effectiveStateRoot = stateRoot !== undefined ? stateRoot : env.NLC_NODE_STATE_ROOT;
+  const listed = listAgents({ homeDir, env, stateRoot: effectiveStateRoot }).find((row) => row.agentId === packet.agentId);
   if (listed && listed.sessionId && listed.receiptFile) {
     binding = {
       schema: 1,
@@ -816,7 +1142,7 @@ async function wake({ packet, reader, readerDir, homeDir = os.homedir(), env = p
   }
   if (!binding) {
     let bindingError = null;
-    if (typeof reader.binding === 'function') {
+    if (reader && typeof reader.binding === 'function') {
       try { binding = await reader.binding(packet.agentId); } catch (error) { bindingError = error; }
     }
     if (!binding) {
@@ -829,8 +1155,11 @@ async function wake({ packet, reader, readerDir, homeDir = os.homedir(), env = p
       throw refuse('The worker is disabled.');
     }
   }
-  try { return await reader.deliver(binding, packet.message); }
-  catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+  if (reader && typeof reader.deliver === 'function') {
+    try { return await reader.deliver(binding, packet.message); }
+    catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+  }
+  return deliverNative(binding, packet.message, { homeDir, env, platform, daemonPath, isAlive, resolvePidExecutable, run, timeoutMs });
 }
 
 async function main() {
@@ -842,5 +1171,30 @@ async function main() {
   catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
 }
 
-module.exports = { listAgents, wake, findReceipt, bindingsDir, readerDirOf, conversationsDir, agentRecordsFile, daemonDir, brainDir, credentialFile, inspectSessions, _getReceiptOpenCount, _clearReceiptCache, _getInspectDbOpenCount, _clearInspectCache };
+module.exports = {
+  listAgents,
+  wake,
+  deliverNative,
+  findLiveHub,
+  resolveLanguageServerBinary,
+  findReceipt,
+  applyBindingUpdates,
+  unboundSessionIds,
+  sessionWatchDirs,
+  isAntigravityFamilyRuntime,
+  isValidAgentId,
+  bindingsDir,
+  readerDirOf,
+  conversationsDir,
+  agentRecordsFile,
+  agentRecordFiles,
+  daemonDir,
+  brainDir,
+  credentialFile,
+  inspectSessions,
+  _getReceiptOpenCount,
+  _clearReceiptCache,
+  _getInspectDbOpenCount,
+  _clearInspectCache,
+};
 if (require.main === module) main();

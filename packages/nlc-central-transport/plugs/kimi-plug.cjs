@@ -20,12 +20,27 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
   return null;
 }
 
-// The Kimi conversations this computer can wake, each with the command the Doorbell runs to wake it: a real node program running
-// kimi-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, none is offered.
-function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot, resolved } = {}) {
+function findWakeRunner({ env = process.env, platform = process.platform, programDir = path.dirname(process.execPath) } = {}) {
+  const named = findNodeProgram({ env, platform });
+  if (named) return { file: named, prefix: [] };
+  if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return null;
+  const name = platform === 'win32' ? 'node.exe' : 'node';
+  const usual = typeof env.NLC_WAKE_NODE_PLACES === 'string'
+    ? env.NLC_WAKE_NODE_PLACES.split(path.delimiter).filter(Boolean).map((folder) => path.join(folder, name))
+    : (platform === 'win32' ? [] : ['/usr/local/bin/node', '/opt/homebrew/bin/node', '/usr/bin/node']);
+  const places = [path.join(programDir, 'central-runtime', name), ...usual];
+  for (const file of places) { try { if (fs.statSync(file).isFile()) return { file, prefix: [] }; } catch { /* not here */ } }
+  const host = typeof env.NLC_NODE_HOST === 'string' && env.NLC_NODE_HOST ? env.NLC_NODE_HOST : path.join(programDir, platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host');
+  try { if (path.isAbsolute(host) && fs.statSync(host).isFile()) return { file: host, prefix: ['--run-wake-script'] }; } catch { /* not the Node app */ }
+  return null;
+}
+
+// The Kimi conversations this computer can wake, each with the command the Doorbell runs to wake it: a real node program (or NLC Node Host --run-wake-script) running
+// kimi-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no runner, none is offered.
+function desktopAgents({ homeDir = os.homedir(), env = process.env, platform = process.platform, stateRoot, resolved } = {}) {
   const wake = require('./kimi-desktop-wake.cjs');
-  const node = findNodeProgram({ env });
-  if (!node || !stateRoot) return [];
+  const runner = findWakeRunner({ env, platform });
+  if (!runner || !stateRoot) return [];
   const agents = wake.listAgents({ homeDir, env });
   if (!agents.length) return [];
   const script = path.join(stateRoot, 'doorbell', 'kimi-desktop-wake.cjs');
@@ -39,12 +54,12 @@ function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot, r
     }
   } catch { return []; }
   const wakeEnv = {};
-  for (const name of ['NLC_KIMI_READER_DIR', 'NLC_KIMI_BINDINGS_DIR']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
+  for (const name of ['NLC_KIMI_READER_DIR', 'NLC_KIMI_BINDINGS_DIR', 'HOME', 'USERPROFILE']) if (typeof env[name] === 'string' && env[name]) wakeEnv[name] = env[name];
   return agents.map((agent) => ({
     ...agent,
     ...(resolved ? {receiptFile:resolved.get(agent.agentId)} : {}),
-    command: node,
-    args: [script],
+    command: runner.file,
+    args: [...runner.prefix, script],
     env: wakeEnv,
     timeoutMs: 30000,
     mailCapabilities: ['agentmail'],

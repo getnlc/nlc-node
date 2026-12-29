@@ -76,7 +76,7 @@ test('the plug offers each switched-on Kimi worker with mailCapabilities ["agent
   const stateRoot = path.join(dir, 'state');
   registrations(dir, [[A, reg(A)], [B, reg(B, { enabled: false })]]);
   const env = { PATH: path.dirname(process.execPath) };
-  assert.deepEqual(plug.desktop.agents({ homeDir: dir, env: { PATH: '' }, stateRoot }), []);
+  assert.deepEqual(plug.desktop.agents({ homeDir: dir, env: { PATH: '', NLC_WAKE_NODE_PLACES: '' }, stateRoot }), []);
   assert.deepEqual(plug.desktop.agents({ homeDir: dir, env }), []);
   const rows = plug.desktop.agents({ homeDir: dir, env, stateRoot });
   assert.equal(rows.length, 1);
