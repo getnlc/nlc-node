@@ -23,13 +23,131 @@ function Install-NlcNode {
   $HostExe = Join-Path $InstallDir 'NLC Node Host.exe'
   $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
+  function Get-ProcessCommandLine([int]$ProcessId) {
+    try {
+      $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop
+      return [string]$proc.CommandLine
+    } catch { return '' }
+  }
+
   function Stop-Node {
     param([switch]$ForUpdate)
     if (Test-Path -LiteralPath $HostExe) {
       $stopArgs = if ($ForUpdate) { @('--stop', '--for-update') } else { @('--stop') }
       try { Start-Process -FilePath $HostExe -ArgumentList $stopArgs -WindowStyle Hidden -Wait | Out-Null } catch { }
     }
-    Get-Process -Name 'NLC Node', 'NLC Node Host' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Launcher -or $_.Path -eq $HostExe } | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { } }
+    Get-Process -Name 'NLC Node', 'NLC Node Host' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Launcher -or $_.Path -eq $HostExe } | ForEach-Object {
+      if ($ForUpdate -and $_.Path -eq $HostExe) {
+        # Leave IDE-owned stdio --opensky-mcp children running during updates so IDEs do not race to respawn and re-lock
+        # NLC Node Host.exe; the lock-resilient swap below renames any open binary aside without wiping the install folder.
+        $cmdLine = Get-ProcessCommandLine $_.Id
+        if ($cmdLine -match '--opensky-mcp(\s|$)') { return }
+      }
+      try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
+    }
+  }
+
+  function Install-UnpackedPayload {
+    param([string]$UnpackedDir, [string]$TargetDir, [string]$WorkDir)
+    $stamp = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    if (-not (Test-Path -LiteralPath $TargetDir)) {
+      Move-Item -LiteralPath $UnpackedDir -Destination $TargetDir -Force -ErrorAction Stop
+      return
+    }
+    # First attempt a whole-folder atomic swap (succeeds when no process holds a handle inside $TargetDir).
+    $prevDir = Join-Path $WorkDir 'previous'
+    $wholeSwapped = $false
+    try {
+      Move-Item -LiteralPath $TargetDir -Destination $prevDir -Force -ErrorAction Stop
+      try {
+        Move-Item -LiteralPath $UnpackedDir -Destination $TargetDir -Force -ErrorAction Stop
+        $wholeSwapped = $true
+      } catch {
+        if (-not (Test-Path -LiteralPath $TargetDir) -and (Test-Path -LiteralPath $prevDir)) {
+          try { Move-Item -LiteralPath $prevDir -Destination $TargetDir -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        throw
+      }
+    } catch {
+      if (-not (Test-Path -LiteralPath $TargetDir)) { throw }
+    }
+    if ($wholeSwapped) {
+      # Remove old copy immediately; if a running child (e.g. --opensky-mcp) still locks a binary inside $prevDir,
+      # park that locked binary inside $TargetDir as *.old.<stamp> so $Work cleans up cleanly with no orphan sibling folder.
+      Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $prevDir) {
+        Get-ChildItem -LiteralPath $prevDir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
+          $parked = Join-Path $TargetDir ($_.Name + ".old." + $stamp)
+          try { Move-Item -LiteralPath $_.FullName -Destination $parked -Force -ErrorAction Stop } catch { }
+        }
+        Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
+      return
+    }
+
+    # Fallback when a running child (e.g. --opensky-mcp) locks a binary inside $TargetDir:
+    # NEVER run Remove-Item $TargetDir -Recurse -Force (which would wipe central-transport\plugs before hitting the locked .exe).
+    # Instead, clean stale backups best-effort and swap every item in place using NTFS rename-aside with full rollback on failure.
+    Get-ChildItem -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '\.(old|new|rollback)\.[0-9a-f]{8}$' } |
+      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
+    $swapped = New-Object System.Collections.Generic.List[object]
+    try {
+      foreach ($item in (Get-ChildItem -LiteralPath $UnpackedDir -Force)) {
+        $dst = Join-Path $TargetDir $item.Name
+        $backup = "$dst.old.$stamp"
+        $hadDst = Test-Path -LiteralPath $dst
+        if ($item.PSIsContainer) {
+          $staged = "$dst.new.$stamp"
+          Move-Item -LiteralPath $item.FullName -Destination $staged -Force -ErrorAction Stop
+          try {
+            if ($hadDst) { Move-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction Stop }
+            Move-Item -LiteralPath $staged -Destination $dst -Force -ErrorAction Stop
+            $swapped.Add([pscustomobject]@{ Dst = $dst; Backup = $backup; HadBackup = $hadDst })
+          } catch {
+            if (-not (Test-Path -LiteralPath $dst) -and $hadDst -and (Test-Path -LiteralPath $backup)) {
+              try { Move-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue }
+            throw
+          }
+        } else {
+          if ($hadDst) { Move-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction Stop }
+          try {
+            Move-Item -LiteralPath $item.FullName -Destination $dst -Force -ErrorAction Stop
+            $swapped.Add([pscustomobject]@{ Dst = $dst; Backup = $backup; HadBackup = $hadDst })
+          } catch {
+            if (-not (Test-Path -LiteralPath $dst) -and $hadDst -and (Test-Path -LiteralPath $backup)) {
+              try { Move-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            throw
+          }
+        }
+      }
+    } catch {
+      for ($i = $swapped.Count - 1; $i -ge 0; $i--) {
+        $entry = $swapped[$i]
+        if (Test-Path -LiteralPath $entry.Dst) {
+          $rb = "$($entry.Dst).rollback.$stamp"
+          try { Move-Item -LiteralPath $entry.Dst -Destination $rb -Force -ErrorAction Stop } catch { Remove-Item -LiteralPath $entry.Dst -Recurse -Force -ErrorAction SilentlyContinue }
+          if (Test-Path -LiteralPath $rb) { Remove-Item -LiteralPath $rb -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+        if ($entry.HadBackup -and (Test-Path -LiteralPath $entry.Backup)) {
+          try { Move-Item -LiteralPath $entry.Backup -Destination $entry.Dst -Force -ErrorAction SilentlyContinue } catch { }
+        }
+      }
+      Get-ChildItem -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*.new.$stamp" } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+      throw
+    }
+
+    foreach ($entry in $swapped) {
+      if ($entry.HadBackup -and (Test-Path -LiteralPath $entry.Backup)) {
+        Remove-Item -LiteralPath $entry.Backup -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
   }
 
   if ($Remove) {
@@ -82,12 +200,17 @@ function Install-NlcNode {
     $unpacked = Join-Path $Work 'unpacked'
     Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
     if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'NLC Node Host.exe'))) { Fail 'the download did not hold NLC Node.' }
+    $expectPlugs = Test-Path -LiteralPath (Join-Path $unpacked 'central-transport\plugs')
     Stop-Node -ForUpdate
     Start-Sleep -Milliseconds 500
-    if (Test-Path -LiteralPath $InstallDir) { Remove-Item -LiteralPath $InstallDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Get-ChildItem -LiteralPath $unpacked -Force | ForEach-Object { Move-Item -LiteralPath $_.FullName -Destination $InstallDir -Force }
-    Get-ChildItem -LiteralPath $InstallDir -Recurse -File | ForEach-Object { try { Unblock-File -LiteralPath $_.FullName } catch { } }
+    Install-UnpackedPayload -UnpackedDir $unpacked -TargetDir $InstallDir -WorkDir $Work
+    if (-not (Test-Path -LiteralPath $HostExe)) { Fail 'NLC Node Host.exe was missing after update.' }
+    if ($expectPlugs) {
+      $plugsDir = Join-Path $InstallDir 'central-transport\plugs'
+      $plugFiles = @(Get-ChildItem -LiteralPath $plugsDir -Filter '*-plug.cjs' -File -ErrorAction SilentlyContinue)
+      if ($plugFiles.Count -eq 0) { Fail 'NLC Node central-transport plugs were missing after update.' }
+    }
+    Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { try { Unblock-File -LiteralPath $_.FullName } catch { } }
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
     foreach ($toolName in @('ffmpeg', 'whisper')) {
       $srcTool = Join-Path $InstallDir $toolName
