@@ -99,47 +99,54 @@ for (const relScript of SCRIPTS) {
     assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v1\n');
 
     // 2. Spawn `NLC Node Host.exe` to hold a real Windows executable image lock (simulating Antigravity --opensky-mcp).
-    const locker = spawn(hostExe, ['-e', 'process.stdout.write("LOCKED\\n"); setInterval(() => {}, 1000);'], {
+    // Self-terminates after 60s as a safety valve so a crashed test runner can never leak a background process.
+    const locker = spawn(hostExe, ['-e', 'process.stdout.write("LOCKED\\n"); setTimeout(() => process.exit(0), 60000);'], {
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     });
-    t.after(() => { try { locker.kill('SIGKILL'); } catch { /* ignore */ } });
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('locker process did not start')), 10000);
-      locker.stdout.once('data', () => { clearTimeout(timer); resolve(); });
-      locker.once('error', (err) => { clearTimeout(timer); reject(err); });
-    });
-
-    // 3. Publish v2 payload and run update WHILE v1 `NLC Node Host.exe` is still running and locked!
-    const v2Sha = buildPayloadZip(t, server, { versionTag: 'v2', copyNodeExe: false });
-    done = runInstallUpToRegistry(script, local);
-    assert.equal(done.status, 0, `v2 locked update failed: ${done.stdout}${done.stderr}`);
-
-    // Verify v2 binary, plugs, installer, marker, and build SHA are all in place!
-    assert.equal(fs.readFileSync(hostExe, 'utf8'), 'host-v2', 'NLC Node Host.exe must be replaced with v2 while v1 is locked');
-    assert.equal(fs.readFileSync(path.join(installed, 'NLC Node.exe'), 'utf8'), 'launcher-v2');
-    assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v2\n');
-    assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'claude-plug.cjs'), 'utf8'), '// claude-v2\n');
-    assert.equal(fs.readFileSync(path.join(installed, 'node-install', 'install.ps1'), 'utf8'), '# installer-v2\n');
-    assert.ok(fs.existsSync(path.join(installed, 'install.complete')), 'install.complete must be written');
-    assert.equal(fs.readFileSync(path.join(local, 'NLC Node', 'installed-build.txt'), 'utf8').trim(), v2Sha);
-    assert.deepEqual(fs.readdirSync(path.dirname(installed)), ['NLC Node'], 'nothing may be left beside NLC Node');
-
-    const oldBackups = fs.readdirSync(installed).filter((n) => /^NLC Node Host\.exe\.old\.[0-9a-f]{8}$/.test(n));
-    assert.equal(oldBackups.length, 1, `expected locked v1 binary renamed aside inside install dir, got: ${JSON.stringify(fs.readdirSync(installed))}`);
-
-    // 4. Release the lock, run v3 update, and verify the stale `.old.*` file is automatically cleaned up!
-    await new Promise((resolve) => {
+    const stopLocker = () => new Promise((resolve) => {
+      if (locker.exitCode !== null || locker.killed) return resolve();
       locker.once('exit', resolve);
-      locker.kill('SIGKILL');
+      try { locker.kill('SIGKILL'); } catch { resolve(); }
     });
-    buildPayloadZip(t, server, { versionTag: 'v3', copyNodeExe: false });
-    done = runInstallUpToRegistry(script, local);
-    assert.equal(done.status, 0, `v3 cleanup update failed: ${done.stdout}${done.stderr}`);
-    assert.equal(fs.readFileSync(hostExe, 'utf8'), 'host-v3');
-    assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v3\n');
-    const remainingOld = fs.readdirSync(installed).filter((n) => /\.(old|new|rollback)\.[0-9a-f]{8}$/.test(n));
-    assert.deepEqual(remainingOld, [], 'stale backup files must be cleaned up on the next unlocked update');
+    t.after(stopLocker);
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('locker process did not start')), 10000);
+        locker.stdout.once('data', () => { clearTimeout(timer); resolve(); });
+        locker.once('error', (err) => { clearTimeout(timer); reject(err); });
+      });
+
+      // 3. Publish v2 payload and run update WHILE v1 `NLC Node Host.exe` is still running and locked!
+      const v2Sha = buildPayloadZip(t, server, { versionTag: 'v2', copyNodeExe: false });
+      done = runInstallUpToRegistry(script, local);
+      assert.equal(done.status, 0, `v2 locked update failed: ${done.stdout}${done.stderr}`);
+
+      // Verify v2 binary, plugs, installer, marker, and build SHA are all in place!
+      assert.equal(fs.readFileSync(hostExe, 'utf8'), 'host-v2', 'NLC Node Host.exe must be replaced with v2 while v1 is locked');
+      assert.equal(fs.readFileSync(path.join(installed, 'NLC Node.exe'), 'utf8'), 'launcher-v2');
+      assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v2\n');
+      assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'claude-plug.cjs'), 'utf8'), '// claude-v2\n');
+      assert.equal(fs.readFileSync(path.join(installed, 'node-install', 'install.ps1'), 'utf8'), '# installer-v2\n');
+      assert.ok(fs.existsSync(path.join(installed, 'install.complete')), 'install.complete must be written');
+      assert.equal(fs.readFileSync(path.join(local, 'NLC Node', 'installed-build.txt'), 'utf8').trim(), v2Sha);
+      assert.deepEqual(fs.readdirSync(path.dirname(installed)), ['NLC Node'], 'nothing may be left beside NLC Node');
+
+      const oldBackups = fs.readdirSync(installed).filter((n) => /^NLC Node Host\.exe\.old\.[0-9a-f]{8}$/.test(n));
+      assert.equal(oldBackups.length, 1, `expected locked v1 binary renamed aside inside install dir, got: ${JSON.stringify(fs.readdirSync(installed))}`);
+
+      // 4. Release the lock, run v3 update, and verify the stale `.old.*` file is automatically cleaned up!
+      await stopLocker();
+      buildPayloadZip(t, server, { versionTag: 'v3', copyNodeExe: false });
+      done = runInstallUpToRegistry(script, local);
+      assert.equal(done.status, 0, `v3 cleanup update failed: ${done.stdout}${done.stderr}`);
+      assert.equal(fs.readFileSync(hostExe, 'utf8'), 'host-v3');
+      assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v3\n');
+      const remainingOld = fs.readdirSync(installed).filter((n) => /\.(old|new|rollback)\.[0-9a-f]{8}$/.test(n));
+      assert.deepEqual(remainingOld, [], 'stale backup files must be cleaned up on the next unlocked update');
+    } finally {
+      await stopLocker();
+    }
   });
 
   test(`${relScript}: fallback in-place NTFS swap succeeds and preserves plugs when CWD + binary lock prevents renaming InstallDir`, windows, async (t) => {
@@ -156,33 +163,37 @@ for (const relScript of SCRIPTS) {
     const hostExe = path.join(installed, 'NLC Node Host.exe');
 
     // Holding cwd = installed blocks directory rename on Windows, forcing the per-item in-place NTFS swap fallback.
-    const locker = spawn(hostExe, ['-e', 'process.stdout.write("CWD_LOCKED\\n"); setInterval(() => {}, 1000);'], {
+    const locker = spawn(hostExe, ['-e', 'process.stdout.write("CWD_LOCKED\\n"); setTimeout(() => process.exit(0), 60000);'], {
       cwd: installed,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     });
-    t.after(() => { try { locker.kill('SIGKILL'); } catch { /* ignore */ } });
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('cwd locker process did not start')), 10000);
-      locker.stdout.once('data', () => { clearTimeout(timer); resolve(); });
-      locker.once('error', (err) => { clearTimeout(timer); reject(err); });
-    });
-
-    const v2Sha = buildPayloadZip(t, server, { versionTag: 'v2', copyNodeExe: false });
-    done = runInstallUpToRegistry(script, local);
-    assert.equal(done.status, 0, `v2 cwd-locked update failed: ${done.stdout}${done.stderr}`);
-
-    assert.equal(fs.readFileSync(hostExe, 'utf8'), 'host-v2');
-    assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v2\n');
-    assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'claude-plug.cjs'), 'utf8'), '// claude-v2\n');
-    assert.equal(fs.readFileSync(path.join(installed, 'node-install', 'install.ps1'), 'utf8'), '# installer-v2\n');
-    assert.ok(fs.existsSync(path.join(installed, 'install.complete')));
-    assert.equal(fs.readFileSync(path.join(local, 'NLC Node', 'installed-build.txt'), 'utf8').trim(), v2Sha);
-    assert.deepEqual(fs.readdirSync(path.dirname(installed)), ['NLC Node'], 'nothing may be left beside NLC Node');
-
-    await new Promise((resolve) => {
+    const stopLocker = () => new Promise((resolve) => {
+      if (locker.exitCode !== null || locker.killed) return resolve();
       locker.once('exit', resolve);
-      locker.kill('SIGKILL');
+      try { locker.kill('SIGKILL'); } catch { resolve(); }
     });
+    t.after(stopLocker);
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('cwd locker process did not start')), 10000);
+        locker.stdout.once('data', () => { clearTimeout(timer); resolve(); });
+        locker.once('error', (err) => { clearTimeout(timer); reject(err); });
+      });
+
+      const v2Sha = buildPayloadZip(t, server, { versionTag: 'v2', copyNodeExe: false });
+      done = runInstallUpToRegistry(script, local);
+      assert.equal(done.status, 0, `v2 cwd-locked update failed: ${done.stdout}${done.stderr}`);
+
+      assert.equal(fs.readFileSync(hostExe, 'utf8'), 'host-v2');
+      assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'antigravity-plug.cjs'), 'utf8'), '// ag-v2\n');
+      assert.equal(fs.readFileSync(path.join(installed, 'central-transport', 'plugs', 'claude-plug.cjs'), 'utf8'), '// claude-v2\n');
+      assert.equal(fs.readFileSync(path.join(installed, 'node-install', 'install.ps1'), 'utf8'), '# installer-v2\n');
+      assert.ok(fs.existsSync(path.join(installed, 'install.complete')));
+      assert.equal(fs.readFileSync(path.join(local, 'NLC Node', 'installed-build.txt'), 'utf8').trim(), v2Sha);
+      assert.deepEqual(fs.readdirSync(path.dirname(installed)), ['NLC Node'], 'nothing may be left beside NLC Node');
+    } finally {
+      await stopLocker();
+    }
   });
 }
