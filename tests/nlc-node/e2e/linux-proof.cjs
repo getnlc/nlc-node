@@ -126,10 +126,20 @@ function makeNewerBuild(oldPayload, newPayload) {
   if (pack.status !== 0) throw new Error('could not pack the newer payload: ' + tail(pack.stderr));
   fs.rmSync(work, { recursive: true, force: true });
 }
+function signChecksumIfConfigured(shaPath) {
+  const priv = String(process.env.NLC_NODE_UPDATE_PRIVATE_KEY_B64 || '').trim();
+  if (!priv || !fs.existsSync(shaPath)) return;
+  const { loadPrivateKey, signBytes } = require(path.join(root, 'scripts/nlc-node/sign-checksums.cjs'));
+  const key = loadPrivateKey(priv);
+  const sig = signBytes(key, fs.readFileSync(shaPath, 'utf8'));
+  fs.writeFileSync(`${shaPath}.sig`, `${sig}\n`);
+}
 function publish(served, file, bytesPath) {
   fs.copyFileSync(bytesPath, path.join(served, `${file}.part`));
   fs.renameSync(path.join(served, `${file}.part`), path.join(served, file));
-  fs.writeFileSync(path.join(served, `${file}.sha256`), `${sha256File(path.join(served, file))}  ${file}\n`);
+  const shaPath = path.join(served, `${file}.sha256`);
+  fs.writeFileSync(shaPath, `${sha256File(path.join(served, file))}  ${file}\n`);
+  signChecksumIfConfigured(shaPath);
 }
 
 

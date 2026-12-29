@@ -105,6 +105,8 @@ jobs:
           for f in "${RUNNER_TEMP}/out/"*.dmg; do (cd "$(dirname "$f")" && shasum -a 256 "$(basename "$f")" > "$(basename "$f").sha256"); done
           ls -l "${RUNNER_TEMP}/out"
       - name: Prove it connects, takes an update notice and updates
+        env:
+          NLC_NODE_UPDATE_PRIVATE_KEY_B64: ${{ secrets.NLC_NODE_UPDATE_PRIVATE_KEY_B64 }}
         run: node tests/nlc-node/e2e/selfupdate-proof.cjs --artifacts "${RUNNER_TEMP}/out" --transcript "${RUNNER_TEMP}/selfupdate.txt"
       - name: Prove raea travels in the payload and runs
         if: matrix.arch == 'arm64'
@@ -226,6 +228,8 @@ jobs:
           Get-ChildItem "$env:RUNNER_TEMP\out" | Format-Table Name, Length
       - name: Prove it connects, takes an update notice and updates, with no window on screen
         shell: pwsh
+        env:
+          NLC_NODE_UPDATE_PRIVATE_KEY_B64: ${{ secrets.NLC_NODE_UPDATE_PRIVATE_KEY_B64 }}
         run: node tests/nlc-node/e2e/selfupdate-proof.cjs --artifacts "$env:RUNNER_TEMP\out" --transcript "$env:RUNNER_TEMP\selfupdate.txt"
       - name: Prove raea travels in the payload and runs
         shell: pwsh
@@ -303,6 +307,8 @@ jobs:
         run: node tests/nlc-node/e2e/linux-smoke.cjs --payload "${RUNNER_TEMP}/out/payload-linux-${{ matrix.arch }}.tar.gz" --transcript "${RUNNER_TEMP}/linux-smoke.txt"
       - name: Prove the install line, pairing, a wake, a self-update, a restart and the uninstall on Linux
         continue-on-error: true
+        env:
+          NLC_NODE_UPDATE_PRIVATE_KEY_B64: ${{ secrets.NLC_NODE_UPDATE_PRIVATE_KEY_B64 }}
         run: node tests/nlc-node/e2e/linux-proof.cjs --artifacts "${RUNNER_TEMP}/out" --transcript "${RUNNER_TEMP}/linux-proof.txt"
       - name: Upload built archives to staged GitHub Release (publish runs only)
         if: inputs.publish_tag != ''

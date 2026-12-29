@@ -57,8 +57,19 @@ export function createArtifactSource({ folder, env = process.env, fetchImpl = gl
         if (!HEX64.test(word)) throw new Error('bad checksum');
         mkdirSync(folder(), { recursive: true });
         const before = readSha(sidecar);
-        if (before && before !== word) remove(join(folder(), name));
+        if (before && before !== word) {
+          remove(join(folder(), name));
+          remove(`${sidecar}.sig`);
+        }
         writeFileSync(sidecar, `${word}  ${name}\n`);
+        // Fetch matching Ed25519 signature sidecar when published beside the checksum file.
+        try {
+          const sigRes = await fetchImpl(`${source}/${name}.sha256.sig`, { signal: AbortSignal.timeout(15000) });
+          if (sigRes && sigRes.ok) {
+            const sigText = (await sigRes.text()).slice(0, 512).trim();
+            if (sigText && /^[A-Za-z0-9+/=\s]+$/.test(sigText)) writeFileSync(`${sidecar}.sig`, `${sigText}\n`);
+          }
+        } catch { /* signature sidecar optional for legacy artifact sources */ }
         return true;
       } catch { failedAt.set(`s:${name}`, now()); return existsSync(sidecar); }
     });

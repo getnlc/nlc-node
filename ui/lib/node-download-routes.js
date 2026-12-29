@@ -228,13 +228,15 @@ export function registerNodeDownloadRoutes({ app, artifactDir, publicOrigin, env
   registerNodeLinkPageRoutes({ app, folder, publicOrigin, env, cleanLink });
   app.get('/downloads/nlc-node/payload/:name', async (request, response) => {
     const raw = String(request.params.name || '');
-    const isSha = raw.endsWith('.sha256');
-    const name = isSha ? raw.slice(0, -'.sha256'.length) : raw;
+    const isShaSig = raw.endsWith('.sha256.sig');
+    const isSha = !isShaSig && raw.endsWith('.sha256');
+    const name = isShaSig ? raw.slice(0, -'.sha256.sig'.length) : (isSha ? raw.slice(0, -'.sha256'.length) : raw);
     if (!Object.prototype.hasOwnProperty.call(PAYLOADS, name)) return unknownComputer(response);
-    if (isSha) await checksumsFirst([PAYLOADS[name].file]); else await source.ensureFile(PAYLOADS[name].file);
-    const path = payloadFile(name) + (isSha ? '.sha256' : '');
+    if (isSha || isShaSig) await checksumsFirst([PAYLOADS[name].file]); else await source.ensureFile(PAYLOADS[name].file);
+    const suffix = isShaSig ? '.sha256.sig' : (isSha ? '.sha256' : '');
+    const path = payloadFile(name) + suffix;
     if (!isFile(path)) return notReady(response);
-    return sendFile(response, path, isSha ? `${PAYLOADS[name].file}.sha256` : PAYLOADS[name].file, isSha ? 'text/plain' : PAYLOADS[name].type);
+    return sendFile(response, path, `${PAYLOADS[name].file}${suffix}`, (isSha || isShaSig) ? 'text/plain' : PAYLOADS[name].type);
   });
 
   app.get('/downloads/nlc-node', async (request, response) => {
