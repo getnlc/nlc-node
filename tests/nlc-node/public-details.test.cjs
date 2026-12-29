@@ -101,6 +101,7 @@ test('an installed computer fetches NLC Node and OpenSky updates solely from its
     origin: pairedOrigin,
     platform: 'linux',
     arch: 'x64',
+    updatePublicKey: null,
     fetchImpl: async (url) => {
       nodeAsked.push(url);
       return new Response('#!/bin/sh\n# NLC Node installer\nexit 0\n', { status: 200 });
