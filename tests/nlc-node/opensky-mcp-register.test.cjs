@@ -307,6 +307,7 @@ test('packaged-host guard skips dev node binary and app.cjs auto-registration re
 
   const entitledState = tmpDir('sky-auto-yes-');
   fs.writeFileSync(path.join(entitledState, 'opensky-entitlement.json'), JSON.stringify({ entitled: true, expiresAt: '2099-01-01T00:00:00Z' }));
+  fs.writeFileSync(path.join(entitledState, 'skydive-config.json'), JSON.stringify({ enabled: true }));
   const appEntitled = createNodeApp({
     stateRoot: entitledState,
     nodeDir: tmpDir('sky-auto-node2-'),

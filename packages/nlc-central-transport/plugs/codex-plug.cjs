@@ -121,6 +121,104 @@ function attachCodexHooks({
   return { ok: true, runtime: 'codex', count: attached, changedFiles: writes.map((w) => w.file) };
 }
 
+function stripCodexNodeCoreWrapper(source) {
+  if (typeof source !== 'string' || !source.includes(MARKER)) return source;
+  const tag = '/*' + MARKER + '*/';
+  const start = source.indexOf(tag);
+  if (start < 0) return source;
+  const anchor = 'startRefresh();';
+  const anchorIdx = source.indexOf(anchor, start);
+  if (anchorIdx >= 0) return source.slice(0, start) + source.slice(anchorIdx);
+  // Standalone file prefix form: /*nlc-node-central-client:v1*/\n(function(){...})();\n
+  const iifeEnd = source.indexOf('})();\n', start);
+  if (iifeEnd >= 0) return source.slice(0, start) + source.slice(iifeEnd + 6);
+  return source;
+}
+
+function isCodexNlcManagedHookEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const hooks = Array.isArray(entry.hooks) ? entry.hooks : [];
+  if (!hooks.length) return false;
+  return hooks.every((hook) => {
+    const cmd = String(hook && hook.command || '');
+    const args = Array.isArray(hook && hook.args) ? hook.args.map(String).join(' ') : '';
+    const joined = `${cmd} ${args}`;
+    return joined.includes(MARKER)
+      || joined.includes('nlc-central-warm-launch')
+      || joined.includes('nlc-central-v2')
+      || joined.includes('nlc-central-runtime')
+      || joined.includes('NLC Node Host');
+  });
+}
+
+function detachCodexHooks({ homeDir = os.homedir(), env = process.env } = {}) {
+  const codexHome = env.CODEX_HOME || path.join(homeDir, '.codex');
+  const changedFiles = [];
+  let removed = 0;
+
+  const settingsFile = path.join(codexHome, 'hooks.json');
+  if (fs.existsSync(settingsFile)) {
+    const before = fs.readFileSync(settingsFile, 'utf8');
+    let config;
+    try { config = JSON.parse(before); } catch {
+      return { ok: false, runtime: 'codex', removed: 0, changedFiles, reason: 'invalid_json' };
+    }
+    if (config && typeof config === 'object' && !Array.isArray(config) && config.hooks && typeof config.hooks === 'object') {
+      let changed = false;
+      for (const [eventName, entries] of Object.entries(config.hooks)) {
+        if (!Array.isArray(entries)) continue;
+        const kept = [];
+        for (const entry of entries) {
+          if (isCodexNlcManagedHookEntry(entry)) {
+            removed += 1;
+            changed = true;
+            continue;
+          }
+          if (entry && Array.isArray(entry.hooks)) {
+            for (const hook of entry.hooks) {
+              if (!Array.isArray(hook.args)) continue;
+              hook.args = hook.args.map((arg) => {
+                const stripped = stripCodexNodeCoreWrapper(arg);
+                if (stripped !== arg) {
+                  removed += 1;
+                  changed = true;
+                }
+                return stripped;
+              });
+            }
+          }
+          kept.push(entry);
+        }
+        if (kept.length === 0) delete config.hooks[eventName];
+        else config.hooks[eventName] = kept;
+      }
+      if (changed) {
+        const tmp = `${settingsFile}.node-detach.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+        fs.renameSync(tmp, settingsFile);
+        changedFiles.push(settingsFile);
+      }
+    }
+  }
+
+  const warmFile = path.join(codexHome, 'hooks', 'nlc-central-warm-launch.cjs');
+  if (fs.existsSync(warmFile)) {
+    try {
+      const before = fs.readFileSync(warmFile, 'utf8');
+      const stripped = stripCodexNodeCoreWrapper(before);
+      if (stripped !== before) {
+        const tmp = `${warmFile}.node-detach.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, stripped, { mode: 0o600 });
+        fs.renameSync(tmp, warmFile);
+        changedFiles.push(warmFile);
+        removed += 1;
+      }
+    } catch { /* ignore unreadable warm file */ }
+  }
+
+  return { ok: true, runtime: 'codex', removed, changedFiles };
+}
+
 // The Codex app carries its own command line tool; the installer needs it to write Codex's settings the supported way. A clean
 // computer has the app but no `codex` on its PATH, so the tool is found inside the app. Returns '' when none.
 function findCodexExecutable({ homeDir = os.homedir(), platform = process.platform, env = process.env, exists = fs.existsSync, list = fs.readdirSync, stat = fs.statSync } = {}) {
@@ -417,6 +515,8 @@ module.exports = {
   MARKER,
   attachCodexHooks,
   attach: attachCodexHooks,
+  detachCodexHooks,
+  detach: detachCodexHooks,
   deliverPort: (opts) => deliverPort({ ...opts, plug: 'codex' }),
   registerDoorbell,
   ringDoorbell,

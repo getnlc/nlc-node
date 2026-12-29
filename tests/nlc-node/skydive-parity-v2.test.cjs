@@ -21,9 +21,12 @@ const {
   readInstalledMarker,
 } = require('../../lib/nlc-node/skydive-install.cjs');
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
+const { writeSkydiveConfig } = require('../../lib/nlc-node/skydive-config.cjs');
 
 function tmpDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  writeSkydiveConfig(dir, { enabled: true });
+  return dir;
 }
 
 function writeFakeSidecar(dir, name, handlerSource) {

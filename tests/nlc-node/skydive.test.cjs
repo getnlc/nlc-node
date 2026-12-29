@@ -42,11 +42,11 @@ function fakeProtector() {
   };
 }
 
-test('skydive config defaults to enabled hybrid mode and clamps caps', () => {
+test('skydive config defaults to disabled hybrid mode and clamps caps', () => {
   const dir = tmpDir('sky-cfg-');
   const initial = readSkydiveConfig(dir);
   assert.deepEqual(initial, DEFAULTS);
-  assert.equal(initial.enabled, true);
+  assert.equal(initial.enabled, false);
   assert.equal(initial.mode, 'hybrid');
 
   const updated = writeSkydiveConfig(dir, {
@@ -198,6 +198,11 @@ test('skydive module validates draw shapes, enforces toggle, and requires local 
   }).create({});
 
   await inst.start();
+  const initialStatus = await inst.tools.skydive_status();
+  assert.equal(initialStatus.ok, true);
+  assert.equal(initialStatus.enabled, false);
+  assert.equal(initialStatus.mode, 'hybrid');
+  await inst.setEnabled(true);
   const status = await inst.tools.skydive_status();
   assert.equal(status.ok, true);
   assert.equal(status.enabled, true);
@@ -294,6 +299,7 @@ test('window exposes Skydive toggle, settings, key save/clear without leaking se
 test('end-to-end loopback handshake with real child process sidecar (ready, capture, draw, confirm, stop)', async () => {
   const { spawn } = require('node:child_process');
   const stateRoot = tmpDir('sky-e2e-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const fakeScript = path.join(stateRoot, 'fake-sidecar.cjs');
   fs.writeFileSync(fakeScript, `
     const http = require('node:http');
@@ -365,6 +371,7 @@ test('end-to-end loopback handshake with real child process sidecar (ready, capt
 test('cold-start auto-wait: delayed NLC_SKYDIVE_READY succeeds on first call with singleflight spawn', async () => {
   const { spawn } = require('node:child_process');
   const stateRoot = tmpDir('sky-cold-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const fakeScript = path.join(stateRoot, 'delayed-sidecar.cjs');
   fs.writeFileSync(fakeScript, `
     const http = require('node:http');
@@ -419,6 +426,7 @@ test('cold-start auto-wait: delayed NLC_SKYDIVE_READY succeeds on first call wit
 test('cold-start auto-wait rejects cleanly on early exit and on readiness timeout', async () => {
   const { spawn } = require('node:child_process');
   const stateRoot = tmpDir('sky-fail-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
 
   const crashScript = path.join(stateRoot, 'crash-sidecar.cjs');
   fs.writeFileSync(crashScript, 'setTimeout(() => process.exit(1), 30);');
@@ -488,6 +496,7 @@ test('confirm safety gate catches risk tag even when benign intent is set, multi
   // Cold-start risky action MUST spawn sidecar, call /v1/confirm, return PAUSED, and NOT execute /v1/act until approved
   const stateRoot = tmpDir('sky-confirm-');
   const logFile = path.join(stateRoot, 'requests.jsonl');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const fakeScript = path.join(stateRoot, 'confirm-sidecar.cjs');
   fs.writeFileSync(fakeScript, `
     const fs = require('node:fs');
@@ -575,6 +584,7 @@ test('confirm safety gate catches risk tag even when benign intent is set, multi
 test('4xx sidecar error propagates as BAD_ARGUMENT with parsed message, while HTTP 500 propagates as BUSY (not OFFLINE)', async () => {
   const { spawn } = require('node:child_process');
   const stateRoot = tmpDir('sky-err-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const fakeScript = path.join(stateRoot, 'err-sidecar.cjs');
   fs.writeFileSync(fakeScript, `
     const http = require('node:http');
@@ -698,6 +708,7 @@ test('user-facing window UI and module error copy says OpenSky while keeping int
 test('app boot auto-starts enabled OpenSky sidecar after installSkydiveImpl resolves', async () => {
   const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
   const stateRoot = tmpDir('sky-app-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const nodeDir = tmpDir('sky-node-');
   const homeDir = tmpDir('sky-home-');
   let installed = false;
@@ -762,8 +773,10 @@ test('OpenSky row tooltip never says the mouse or Esc pauses it, in either mode'
 
 test('a yes is for the request it was asked for: not another click, not another value', async () => {
   const forwarded = [];
+  const stateRoot = tmpDir('sky-exact-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const inst = skydiveDescriptor({
-    stateRoot: tmpDir('sky-exact-'),
+    stateRoot,
     platform: 'win32',
     resolveBinary: () => '',
     requestImpl: async (endpoint, payload) => {

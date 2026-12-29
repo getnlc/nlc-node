@@ -13,6 +13,7 @@ const { createNodeApp, checkOpenskyEntitlement } = require('../../lib/nlc-node/a
 const { writeLocalEndpoint } = require('../../lib/nlc-node/local-endpoint.cjs');
 const { serverKey } = require('../../lib/nlc-node/server-pairings.cjs');
 const { skydiveDescriptor } = require('../../lib/nlc-node/modules/skydive.cjs');
+const { writeSkydiveConfig } = require('../../lib/nlc-node/skydive-config.cjs');
 const { runOpenskyMcp, OPENSKY_TOOLS, formatToolResult } = require('../../lib/nlc-node/opensky-mcp.cjs');
 const { invocationShouldExit } = require('../../lib/nlc-node/runtime.cjs');
 
@@ -107,6 +108,7 @@ function createMcpHarness(options = {}) {
 
 test('skydive_capture clamps quality (30..95) and skydive_controls clamps maxControls (1..96)', async () => {
   const stateRoot = tmpDir('sky-clamp-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const seen = [];
   const inst = skydiveDescriptor({
     stateRoot,
@@ -175,6 +177,7 @@ test('checkOpenskyEntitlement enforces owner 19 Dec ruling (paired server token,
 
 test('/v1/skydive/local-call enforces entitlement, local pause, strips approved/confirmed, audits safely, and preserves guard details', async () => {
   const stateRoot = tmpDir('sky-local-state-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const nodeDir = tmpDir('sky-local-node-');
   const homeDir = tmpDir('sky-local-home-');
 

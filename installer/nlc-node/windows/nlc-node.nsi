@@ -102,6 +102,10 @@ SectionEnd
 Section "Uninstall"
   ; Only NLC Node's own files are removed. The customer's shared folders and the NLC Trash folder in their home folder are never touched.
   IfFileExists "$INSTDIR\NLC Node Host.exe" 0 state_cleanup
+  ; Remove wired agent hooks and local OpenSky MCP registrations before stopping and deleting the host.
+  nsExec::ExecToStack '"$INSTDIR\NLC Node Host.exe" --cleanup-hooks'
+  Pop $0
+  Pop $1
   ; The restart supervisor goes first, or it would start the Node again right after it is stopped.
   nsExec::ExecToStack '"$INSTDIR\NLC Node Host.exe" --remove-supervision'
   Pop $0

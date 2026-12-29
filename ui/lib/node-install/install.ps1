@@ -2,7 +2,7 @@
 # It installs for your user only (no administrator rights), starts NLC Node and opens its window.
 # Remove it again:  $env:NLC_NODE_UNINSTALL='1'; irm __NLC_ORIGIN__/downloads/nlc-node/install.ps1 | iex
 # Your own folders and the NLC Trash folder are never touched.
-param([switch]$Uninstall, [switch]$NoCentralAttach)
+param([switch]$Uninstall, [switch]$NoCentralAttach, [switch]$AttachCentral)
 
 $Origin = '__NLC_ORIGIN__'
 $LinkDefault = '__NLC_LINK__'
@@ -34,6 +34,8 @@ function Install-NlcNode {
 
   if ($Remove) {
     Say 'Removing NLC Node from this computer...'
+    # Remove wired agent hooks and local OpenSky MCP registrations before stopping and removing the host.
+    if (Test-Path -LiteralPath $HostExe) { try { Start-Process -FilePath $HostExe -ArgumentList '--cleanup-hooks' -WindowStyle Hidden -Wait | Out-Null } catch { } }
     # Take the restart supervisor away first, or it would start NLC Node again right after it is stopped.
     if (Test-Path -LiteralPath $HostExe) { try { Start-Process -FilePath $HostExe -ArgumentList '--remove-supervision' -WindowStyle Hidden -Wait | Out-Null } catch { } }
     try { Start-Process -FilePath 'schtasks.exe' -ArgumentList @('/Delete', '/TN', 'NLC Node', '/F') -WindowStyle Hidden -Wait | Out-Null } catch { }
@@ -152,7 +154,7 @@ function Install-NlcNode {
       if (-not $paired) { Say '     The link did not work (it may have expired). Enter a fresh code in the NLC Node window instead.' }
     }
 
-    if (-not $NoCentralAttach) {
+    if ($AttachCentral -and -not $NoCentralAttach) {
       $attach = Start-Process -FilePath $HostExe -ArgumentList '--attach-central' -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput (Join-Path $Work 'central-attach.json') -RedirectStandardError (Join-Path $Work 'central-attach-error.txt')
       if ($attach.ExitCode -ne 0) { Say '     Central kept its existing bridge; Node file tools are running.' }
     }

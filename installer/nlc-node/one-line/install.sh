@@ -48,6 +48,8 @@ main() {
 
   if [ "$UNINSTALL" = "1" ]; then
     say "Removing NLC Node from this Mac..."
+    # Remove wired agent hooks and local OpenSky MCP registrations before stopping and removing the host.
+    [ -x "$HOST_BIN" ] && "$HOST_BIN" --cleanup-hooks >/dev/null 2>&1
     # Take the restart supervisor away first, or it would start NLC Node again right after it is stopped.
     [ -x "$HOST_BIN" ] && "$HOST_BIN" --remove-supervision >/dev/null 2>&1
     [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1
@@ -252,6 +254,8 @@ linux_main() {
 
   if [ "$UNINSTALL" = "1" ]; then
     say "Removing NLC Node from this computer..."
+    # Remove wired agent hooks and local OpenSky MCP registrations before stopping and removing the host.
+    [ -x "$HOST_BIN" ] && "$HOST_BIN" --cleanup-hooks >/dev/null 2>&1
     # Take the restart supervisor away first, or it would start NLC Node again right after it is stopped.
     [ -x "$HOST_BIN" ] && "$HOST_BIN" --remove-supervision >/dev/null 2>&1
     [ -x "$HOST_BIN" ] && "$HOST_BIN" --stop >/dev/null 2>&1

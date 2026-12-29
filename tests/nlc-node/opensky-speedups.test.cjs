@@ -12,6 +12,7 @@ const { spawn } = require('node:child_process');
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
 const { writeLocalEndpoint } = require('../../lib/nlc-node/local-endpoint.cjs');
 const { skydiveDescriptor } = require('../../lib/nlc-node/modules/skydive.cjs');
+const { writeSkydiveConfig } = require('../../lib/nlc-node/skydive-config.cjs');
 const {
   OPENSKY_TOOLS,
   formatToolResult,
@@ -113,6 +114,7 @@ test('OPENSKY_TOOLS schema exposes window/crop on skydive_capture and coordSpace
 
 test('skydive module validates and forwards window/crop on skydive_capture and coordSpace/includeScreenshot/captureOptions on skydive_act while keeping all safety gates intact', async () => {
   const stateRoot = tmpDir('sky-spd-mod-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const seen = [];
   const inst = skydiveDescriptor({
     stateRoot,
@@ -224,6 +226,7 @@ test('opensky-mcp formatToolResult + stdio tools/call returns image block for sk
 
   // 2. End-to-end local-call + MCP stdio + audit log non-leakage check
   const stateRoot = tmpDir('sky-spd-e2e-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const nodeDir = tmpDir('sky-spd-node-');
   const homeDir = tmpDir('sky-spd-home-');
 

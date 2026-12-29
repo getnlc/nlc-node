@@ -11,6 +11,7 @@ const { spawn } = require('node:child_process');
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
 const { writeLocalEndpoint } = require('../../lib/nlc-node/local-endpoint.cjs');
 const { skydiveDescriptor, ALLOWED_ACTIONS } = require('../../lib/nlc-node/modules/skydive.cjs');
+const { writeSkydiveConfig } = require('../../lib/nlc-node/skydive-config.cjs');
 const { OPENSKY_TOOLS, runOpenskyMcp } = require('../../lib/nlc-node/opensky-mcp.cjs');
 
 function tmpDir(prefix) {
@@ -108,6 +109,7 @@ test('option-a: OPENSKY_TOOLS schema exposes background UIA controls & act optio
 
 test('option-a: skydive module validates and forwards background UIA args while keeping all PAUSED/safety guards 100% intact', async () => {
   const stateRoot = tmpDir('sky-uia-mod-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const seen = [];
   const inst = skydiveDescriptor({
     stateRoot,
@@ -169,6 +171,7 @@ test('option-a: skydive module validates and forwards background UIA args while 
 
 test('option-a: MCP tools/call returns background UIA result + post-action screenshot image block without leaking secrets to audit log', async () => {
   const stateRoot = tmpDir('sky-uia-e2e-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const nodeDir = tmpDir('sky-uia-node-');
   const homeDir = tmpDir('sky-uia-home-');
 

@@ -9,6 +9,7 @@ const path = require('node:path');
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
 const { createLaunchController } = require('../../lib/nlc-node/launch-protocol.cjs');
 const { skydiveDescriptor } = require('../../lib/nlc-node/modules/skydive.cjs');
+const { writeSkydiveConfig } = require('../../lib/nlc-node/skydive-config.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const noopProtector = {
@@ -40,10 +41,12 @@ test('fresh createNodeApp boot with OpenSky pre-installed & enabled passes NLC_O
     fs.rmSync(stateRoot, { recursive: true, force: true });
   });
 
-  // Pre-install OpenSky binary so sharedSkydive.start() spawns immediately during host.start().
+  // Pre-install OpenSky binary and explicitly opt in so sharedSkydive.start() spawns immediately during host.start().
   const binDir = path.join(stateRoot, 'skydive', 'current');
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, 'OpenSky.exe'), 'stub');
+  writeSkydiveConfig(stateRoot, { enabled: true });
+  fs.writeFileSync(path.join(stateRoot, 'skydive-config.json'), JSON.stringify({ enabled: true }));
 
   const spawnedEnvs = [];
   app = createNodeApp({
@@ -138,6 +141,7 @@ test('skydive sidecar drains stderr to bounded token-scrubbed opensky-sidecar.lo
   const binDir = path.join(stateRoot, 'skydive', 'current');
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, 'OpenSky.exe'), 'stub');
+  writeSkydiveConfig(stateRoot, { enabled: true });
 
   const liveNodeToken = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4';
   const secretBase64 = 'QWxhZGRpbjpvcGVuIHNlc2FtZSBzdXBlciBzZWNyZXQgdG9rZW4xMjM0NTY=';
@@ -218,8 +222,11 @@ test('OpenSky modal height is synchronized to 500 across window.css, launcher.cp
   // Drag rule preserved intact.
   assert.match(css, /\.modal-page \.se-inner h3 \{ app-region: drag; margin: calc\(-1 \* var\(--space-5\)\)[^}]*padding: var\(--space-5\) 0 0/);
 
-  // 422x372 tray flyout untouched on both Windows and macOS.
-  assert.match(cpp, /MulDiv\(422,\s*dpi,\s*96\)[\s\S]{0,120}MulDiv\(372,\s*dpi,\s*96\)/);
-  assert.match(swift, /makeView\(width:\s*422,\s*height:\s*372\)/);
-  assert.match(swift, /popover\.contentSize\s*=\s*NSSize\(width:\s*422,\s*height:\s*372\)/);
+  // Bounded dynamic tray flyout (422px wide, 260..620px dynamic height) on both Windows and macOS.
+  assert.match(cpp, /FLYOUT_WIDTH_CSS\s*=\s*422/);
+  assert.match(cpp, /FLYOUT_MIN_HEIGHT_CSS\s*=\s*260/);
+  assert.match(cpp, /FLYOUT_MAX_HEIGHT_CSS\s*=\s*620/);
+  assert.match(swift, /flyoutWidth:\s*CGFloat\s*=\s*422/);
+  assert.match(swift, /flyoutMinHeight:\s*CGFloat\s*=\s*260/);
+  assert.match(swift, /flyoutMaxHeight:\s*CGFloat\s*=\s*620/);
 });

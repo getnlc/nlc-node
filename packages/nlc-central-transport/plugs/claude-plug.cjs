@@ -160,6 +160,86 @@ function attachClaudeHooks({
   return { ok: true, runtime: 'claude', count: attached, changedFiles };
 }
 
+function stripNodeCoreWrapper(source) {
+  if (typeof source !== 'string' || !source.includes(MARKER)) return source;
+  const tag = '/*' + MARKER + '*/';
+  const start = source.indexOf(tag);
+  if (start < 0) return source;
+  const anchor = 'startRefresh();';
+  const anchorIdx = source.indexOf(anchor, start);
+  if (anchorIdx < 0) return source;
+  return source.slice(0, start) + source.slice(anchorIdx);
+}
+
+function isNlcManagedHookEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const hooks = Array.isArray(entry.hooks) ? entry.hooks : [];
+  if (!hooks.length) return false;
+  return hooks.every((hook) => {
+    const cmd = String(hook && hook.command || '');
+    const args = Array.isArray(hook && hook.args) ? hook.args.map(String).join(' ') : '';
+    const joined = `${cmd} ${args}`;
+    return joined.includes(MARKER)
+      || joined.includes('nlc-central-warm-launch')
+      || joined.includes('nlc-central-v2')
+      || joined.includes('nlc-central-runtime')
+      || joined.includes('NLC Node Host');
+  });
+}
+
+function detachClaudeHooks({ homeDir = os.homedir(), env = process.env } = {}) {
+  const configDir = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
+  const settingsFile = path.join(configDir, 'settings.json');
+  const changedFiles = [];
+  let removed = 0;
+  if (!fs.existsSync(settingsFile)) {
+    return { ok: true, runtime: 'claude', removed: 0, changedFiles };
+  }
+  const before = fs.readFileSync(settingsFile, 'utf8');
+  let config;
+  try { config = JSON.parse(before); } catch {
+    return { ok: false, runtime: 'claude', removed: 0, changedFiles, reason: 'invalid_json' };
+  }
+  if (!config || typeof config !== 'object' || Array.isArray(config) || !config.hooks || typeof config.hooks !== 'object') {
+    return { ok: true, runtime: 'claude', removed: 0, changedFiles };
+  }
+  let changed = false;
+  for (const [eventName, entries] of Object.entries(config.hooks)) {
+    if (!Array.isArray(entries)) continue;
+    const kept = [];
+    for (const entry of entries) {
+      if (isNlcManagedHookEntry(entry)) {
+        removed += 1;
+        changed = true;
+        continue;
+      }
+      if (entry && Array.isArray(entry.hooks)) {
+        for (const hook of entry.hooks) {
+          if (!Array.isArray(hook.args)) continue;
+          hook.args = hook.args.map((arg) => {
+            const stripped = stripNodeCoreWrapper(arg);
+            if (stripped !== arg) {
+              removed += 1;
+              changed = true;
+            }
+            return stripped;
+          });
+        }
+      }
+      kept.push(entry);
+    }
+    if (kept.length === 0) delete config.hooks[eventName];
+    else config.hooks[eventName] = kept;
+  }
+  if (changed) {
+    const tmp = `${settingsFile}.node-detach.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, settingsFile);
+    changedFiles.push(settingsFile);
+  }
+  return { ok: true, runtime: 'claude', removed, changedFiles };
+}
+
 function findClaudeDesktopConfigDirs({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
   const candidates = [];
   if (platform === 'win32') {
@@ -350,6 +430,8 @@ module.exports = {
   MARKER,
   attachClaudeHooks,
   attach: attachClaudeHooks,
+  detachClaudeHooks,
+  detach: detachClaudeHooks,
   deliverPort: (opts) => deliverPort({ settingsFile: path.join(os.homedir(), '.claude', 'settings.json'), ...opts, plug: 'claude' }),
   registerDoorbell,
   ringDoorbell,

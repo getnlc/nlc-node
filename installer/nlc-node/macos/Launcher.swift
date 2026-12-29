@@ -130,15 +130,35 @@ final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, 
         NSApplication.shared.setActivationPolicy(.accessory)
     }
 
+    private let flyoutWidth: CGFloat = 422
+    private let flyoutMinHeight: CGFloat = 260
+    private let flyoutMaxHeight: CGFloat = 620
+    private var currentFlyoutHeight: CGFloat = 320
+
+    private func clampedFlyoutHeight(_ requested: CGFloat) -> CGFloat {
+        let visibleHeight = (anchor?.window?.screen ?? NSScreen.main)?.visibleFrame.height ?? (flyoutMaxHeight + 48)
+        let screenMax = max(flyoutMinHeight, min(flyoutMaxHeight, visibleHeight - 48))
+        return max(flyoutMinHeight, min(screenMax, requested))
+    }
+
+    private func resizePopover(requestedHeight: CGFloat) {
+        let clamped = clampedFlyoutHeight(requestedHeight)
+        currentFlyoutHeight = clamped
+        popover.contentSize = NSSize(width: flyoutWidth, height: clamped)
+    }
+
     func show(_ url: URL) {
+        let initialHeight = clampedFlyoutHeight(currentFlyoutHeight)
         if webView == nil {
-            let view = makeView(width: 422, height: 372)
+            let view = makeView(width: flyoutWidth, height: initialHeight)
             let controller = NSViewController()
             controller.view = view
             popover.contentViewController = controller
-            popover.contentSize = NSSize(width: 422, height: 372)
+            popover.contentSize = NSSize(width: flyoutWidth, height: initialHeight)
             popover.behavior = .transient
             webView = view
+        } else {
+            popover.contentSize = NSSize(width: flyoutWidth, height: initialHeight)
         }
         // A Node that was started again has a new port: the window follows it.
         if webView?.url?.port != url.port { webView?.load(URLRequest(url: url)) }
@@ -176,6 +196,9 @@ final class NodeWindow: NSObject, WKNavigationDelegate, WKScriptMessageHandler, 
         if text == "reopen", let url = windowURL() {
             let target = inSettings ? settingsURL(url) : url
             asking?.load(URLRequest(url: target))
+        }
+        if !inSettings, text.hasPrefix("height:"), let parsed = Double(text.dropFirst(7)), parsed > 0 {
+            resizePopover(requestedHeight: CGFloat(parsed))
         }
     }
 

@@ -38,7 +38,7 @@ function makeFakeSidecar(t, { answer = {}, voice = null } = {}) {
   const binDir = path.join(dir, 'skydive', 'current');
   fs.mkdirSync(binDir, { recursive: true });
   fs.writeFileSync(path.join(binDir, 'OpenSky.exe'), 'stub');
-  if (voice) writeSkydiveConfig(dir, { voice });
+  writeSkydiveConfig(dir, voice ? { enabled: true, voice } : { enabled: true });
 
   const seen = [];
   const sseClients = new Set();
@@ -843,6 +843,7 @@ test('skydive wakeRecord reset:true resets before sample 1, wakeCancel re-import
   t.after(() => fs.rmSync(slowDir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(slowDir, 'skydive', 'current'), { recursive: true });
   fs.writeFileSync(path.join(slowDir, 'skydive', 'current', 'OpenSky.exe'), 'stub');
+  writeSkydiveConfig(slowDir, { enabled: true });
 
   const slowInst = skydiveDescriptor({
     stateRoot: slowDir,
@@ -950,6 +951,7 @@ test('skydive micTest epoch stops superseded in-flight start, rejects non-2xx wi
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'skydive', 'current'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'skydive', 'current', 'OpenSky.exe'), 'stub');
+  writeSkydiveConfig(dir, { enabled: true });
 
   const inst = skydiveDescriptor({
     stateRoot: dir,
@@ -1076,7 +1078,8 @@ test('skydive v0.2.9 wire alignment: accepted:false fails cleanly, summary profi
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, 'skydive', 'current'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'skydive', 'current', 'OpenSky.exe'), 'stub');
-  writeSkydiveConfig(dir, { voice: { setUp: false, on: false, callSign: 'Hey OpenSky', microphone: 'usb-step4-mic' } });
+  writeSkydiveConfig(dir, { enabled: true });
+  writeSkydiveConfig(dir, { enabled: true, voice: { setUp: false, on: false, callSign: 'Hey OpenSky', microphone: 'usb-step4-mic' } });
 
   const inst = skydiveDescriptor({
     stateRoot: dir,

@@ -112,16 +112,19 @@ try {
     $parts = $window.Split("|")
     Write-Output "native window: owner process id $($parts[0]), title '$($parts[1])', rectangle $($parts[2])"
     if ([int]$parts[0] -ne $tray.Id) { throw "The window belongs to process $($parts[0]), not the NLC Node tray app $($tray.Id) ($theme)." }
-    # The approved flyout: no title bar, no resize frame, 422 x 372 at the bottom-right of the work area (dpi 96 on the runner).
+    # The approved flyout: no title bar, no resize frame, width 422 with bounded dynamic height [260..min(620, workArea-24)] anchored at the bottom-right of the work area (dpi 96 on the runner).
     $style = [NodeWin]::StyleOf("NLCNodeWindow")
     Write-Output ("window style bits: 0x{0:X}" -f $style)
     if (($style -band 0xC00000L) -ne 0) { throw "The Node window still has a title bar ($theme)." }
     if (($style -band 0x40000L) -ne 0) { throw "The Node window still has a resize frame ($theme)." }
     $box = @($parts[2].Split(",") | ForEach-Object { [int]$_ })
     $work = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    if (($box[2] - $box[0]) -ne 422 -or ($box[3] - $box[1]) -ne 372) { throw "The Node window is not 422 x 372: $($box -join ',') ($theme)." }
+    $winW = $box[2] - $box[0]
+    $winH = $box[3] - $box[1]
+    $maxH = [math]::Min(620, $work.Height - 24)
+    if ($winW -ne 422 -or $winH -lt 260 -or $winH -gt $maxH) { throw "The Node window is outside bounded dynamic size (422 x [260..$maxH]): $($box -join ',') ($theme)." }
     if ([math]::Abs($work.Right - $box[2]) -gt 16 -or [math]::Abs($work.Bottom - $box[3]) -gt 16) { throw "The Node window is not at the bottom-right of the work area: $($box -join ',') ($theme)." }
-    Write-Output "flyout: frameless, 422 x 372, at the bottom-right of the work area"
+    Write-Output "flyout: frameless, $winW x $winH (bounded [260..$maxH]), anchored at the bottom-right of the work area"
     $loaded = Wait-Until {
       $p = Join-Path $stateRoot "window-loaded.txt"
       if (Test-Path $p) { (Get-Content -Raw $p).Trim() }

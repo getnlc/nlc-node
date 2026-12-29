@@ -1,15 +1,92 @@
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #include <windows.h>
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <wrl.h>
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <string>
 #include <vector>
 #include "WebView2.h"
 
+#if defined(__MINGW32__)
+#define NLC_WV2_UUID(T) template<> inline const GUID& __mingw_uuidof<T>() { return IID_##T; }
+NLC_WV2_UUID(ICoreWebView2Controller2)
+NLC_WV2_UUID(ICoreWebView2Settings3)
+NLC_WV2_UUID(ICoreWebView2Settings9)
+NLC_WV2_UUID(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)
+NLC_WV2_UUID(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)
+NLC_WV2_UUID(ICoreWebView2NavigationStartingEventHandler)
+NLC_WV2_UUID(ICoreWebView2NewWindowRequestedEventHandler)
+NLC_WV2_UUID(ICoreWebView2WebMessageReceivedEventHandler)
+NLC_WV2_UUID(ICoreWebView2NavigationCompletedEventHandler)
+NLC_WV2_UUID(ICoreWebView2ProcessFailedEventHandler)
+#undef NLC_WV2_UUID
+
+static HRESULT nlcCreateWebView2Environment(PCWSTR browserExecutableFolder, PCWSTR userDataFolder, ICoreWebView2EnvironmentOptions* options, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* handler) {
+  typedef HRESULT (STDAPICALLTYPE *CreateEnvFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+  static CreateEnvFn fn = nullptr;
+  if (!fn) {
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring dir(exePath);
+    const size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) dir = dir.substr(0, slash);
+    HMODULE mod = LoadLibraryW((dir + L"\\WebView2Loader.dll").c_str());
+    if (!mod) mod = LoadLibraryW(L"WebView2Loader.dll");
+    if (mod) fn = reinterpret_cast<CreateEnvFn>(GetProcAddress(mod, "CreateCoreWebView2EnvironmentWithOptions"));
+  }
+  return fn ? fn(browserExecutableFolder, userDataFolder, options, handler) : HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+}
+
+namespace nlc_wrl {
+template <typename Interface, typename Fn, typename Sig = decltype(&Interface::Invoke)>
+class LambdaHandler;
+
+template <typename Interface, typename Fn, typename... Args>
+class LambdaHandler<Interface, Fn, HRESULT (STDMETHODCALLTYPE Interface::*)(Args...)> final : public Interface {
+  std::atomic<ULONG> refs_{1};
+  Fn fn_;
+public:
+  explicit LambdaHandler(Fn&& fn) : fn_(std::forward<Fn>(fn)) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(Interface)) {
+      *ppv = static_cast<Interface*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG left = --refs_;
+    if (left == 0) delete this;
+    return left;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(Args... args) override {
+    return fn_(args...);
+  }
+};
+
+template <typename Interface, typename Fn>
+Microsoft::WRL::ComPtr<Interface> Callback(Fn&& fn) {
+  Microsoft::WRL::ComPtr<Interface> ptr;
+  ptr.Attach(new LambdaHandler<Interface, std::decay_t<Fn>>(std::forward<Fn>(fn)));
+  return ptr;
+}
+} // namespace nlc_wrl
+using nlc_wrl::Callback;
+#else
 using Microsoft::WRL::Callback;
+#endif
 using Microsoft::WRL::ComPtr;
 
 static std::wstring executableDirectory() {
@@ -20,9 +97,24 @@ static std::wstring executableDirectory() {
 }
 
 static std::wstring localStateDirectory() {
+  wchar_t overrideDir[MAX_PATH];
+  const DWORD overrideLen = GetEnvironmentVariableW(L"NLC_NODE_STATE_DIR", overrideDir, MAX_PATH);
+  if (overrideLen > 0 && overrideLen < MAX_PATH) return std::wstring(overrideDir, overrideLen);
   wchar_t localAppData[MAX_PATH];
   if (GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH) == 0) return L"";
   return std::wstring(localAppData) + L"\\NLC Node";
+}
+
+static std::wstring trayMutexName() {
+  wchar_t overrideDir[MAX_PATH];
+  const DWORD overrideLen = GetEnvironmentVariableW(L"NLC_NODE_STATE_DIR", overrideDir, MAX_PATH);
+  if (overrideLen == 0 || overrideLen >= MAX_PATH) return L"Local\\NLCNodeTray";
+  unsigned long long hash = 1469598103934665603ULL;
+  for (DWORD i = 0; i < overrideLen; ++i) {
+    hash ^= static_cast<unsigned long long>(overrideDir[i]);
+    hash *= 1099511628211ULL;
+  }
+  return L"Local\\NLCNodeTray-" + std::to_wstring(hash);
 }
 
 static std::string readTextFile(const std::wstring& filePath) {
@@ -264,6 +356,14 @@ static std::wstring webViewTarget;
 static const wchar_t* SETTINGS_PAGE = L"#opensky";
 static const UINT WM_CLOSE_SETTINGS = WM_APP + 3;
 static void openSettingsWindow();
+static constexpr int FLYOUT_WIDTH_CSS = 422;
+static constexpr int FLYOUT_MIN_HEIGHT_CSS = 260;
+static constexpr int FLYOUT_MAX_HEIGHT_CSS = 620;
+static constexpr int FLYOUT_DEFAULT_HEIGHT_CSS = 320;
+static constexpr int FLYOUT_MARGIN_CSS = 12;
+static int currentFlyoutHeightCss = FLYOUT_DEFAULT_HEIGHT_CSS;
+static void positionNodeWindow(int requestedCssHeight);
+
 static ULONGLONG flyoutHiddenAt = 0;
 static ULONGLONG flyoutShownAt = 0;
 static HWINEVENTHOOK foregroundHook = nullptr;
@@ -493,7 +593,11 @@ static void startWebView() {
   const std::wstring dataFolder = stateDirectory.empty() ? L"" : stateDirectory + L"\\webview2";
   webViewStarting = true;
   useOwnTemp(stateDirectory);
+#if defined(__MINGW32__)
+  const HRESULT started = nlcCreateWebView2Environment(nullptr, dataFolder.empty() ? nullptr : dataFolder.c_str(), nullptr,
+#else
   const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(nullptr, dataFolder.empty() ? nullptr : dataFolder.c_str(), nullptr,
+#endif
     Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
       [](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
         if (FAILED(result) || environment == nullptr) { restoreTemp(); webViewStarting = false; explainMissingRuntime(result); return S_OK; }
@@ -528,6 +632,10 @@ static void startWebView() {
                     }
                     if (wcscmp(message, L"key") == 0) giveKeyToPage(webView.Get(), args);
                     if (wcscmp(message, L"reopen") == 0) reopenPage(webView.Get());
+                    if (wcsncmp(message, L"height:", 7) == 0) {
+                      const int requested = _wtoi(message + 7);
+                      if (requested > 0) positionNodeWindow(requested);
+                    }
                     CoTaskMemFree(message);
                   }
                   return S_OK;
@@ -584,8 +692,7 @@ static LRESULT CALLBACK nodeWindowProc(HWND window, UINT message, WPARAM wParam,
       }
       return 0;
     case WM_DPICHANGED: {
-      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-      SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      positionNodeWindow(currentFlyoutHeightCss);
       return 0;
     }
     case WM_SETTINGCHANGE:
@@ -646,8 +753,7 @@ static LRESULT CALLBACK settingsWindowProc(HWND window, UINT message, WPARAM wPa
       fitSettingsView();
       return 0;
     case WM_DPICHANGED: {
-      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-      SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left, suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      positionNodeWindow(currentFlyoutHeightCss);
       return 0;
     }
     case WM_SETTINGCHANGE:
@@ -700,8 +806,8 @@ static void openSettingsWindow() {
   MONITORINFO screen = { sizeof(MONITORINFO) };
   GetMonitorInfoW(MonitorFromWindow(nodeWindow, MONITOR_DEFAULTTOPRIMARY), &screen);
   const RECT work = screen.rcWork;
-  const int width = min(MulDiv(768, dpi, 96), static_cast<int>(work.right - work.left));
-  const int height = min(MulDiv(500, dpi, 96), static_cast<int>(work.bottom - work.top));
+  const int width = (std::min)(MulDiv(768, dpi, 96), static_cast<int>(work.right - work.left));
+  const int height = (std::min)(MulDiv(500, dpi, 96), static_cast<int>(work.bottom - work.top));
   settingsAskedToClose = false;
   settingsWindow = CreateWindowExW(WS_EX_APPWINDOW, SETTINGS_WINDOW_CLASS, L"OpenSky", WS_POPUP | WS_CLIPCHILDREN | WS_SYSMENU | WS_MINIMIZEBOX,
     work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2, width, height, nullptr, nullptr, instance, nullptr);
@@ -763,6 +869,43 @@ static void CALLBACK onForegroundChanged(HWINEVENTHOOK, DWORD, HWND window, LONG
   ShowWindow(nodeWindow, SW_HIDE);
 }
 
+static RECT flyoutWorkArea(HWND window) {
+  RECT work = {};
+  HMONITOR monitor = window != nullptr ? MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY) : nullptr;
+  MONITORINFO info = { sizeof(MONITORINFO) };
+  if (monitor != nullptr && GetMonitorInfoW(monitor, &info)) {
+    return info.rcWork;
+  }
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+  return work;
+}
+
+static void computeFlyoutRect(HWND window, int requestedCssHeight, int& outX, int& outY, int& outWidth, int& outHeight, int& outClampedCss) {
+  const UINT dpi = windowDpi(window);
+  const RECT work = flyoutWorkArea(window);
+  const int margin = MulDiv(FLYOUT_MARGIN_CSS, dpi, 96);
+  const int workHeight = static_cast<int>(work.bottom - work.top);
+  const int minPx = MulDiv(FLYOUT_MIN_HEIGHT_CSS, dpi, 96);
+  const int maxWorkPx = (std::max)(minPx, workHeight - 2 * margin);
+  const int maxPx = (std::min)(MulDiv(FLYOUT_MAX_HEIGHT_CSS, dpi, 96), maxWorkPx);
+  const int clampedCss = (std::max)(FLYOUT_MIN_HEIGHT_CSS, (std::min)(FLYOUT_MAX_HEIGHT_CSS, requestedCssHeight));
+  const int desiredPx = MulDiv(clampedCss, dpi, 96);
+  outHeight = (std::max)(minPx, (std::min)(maxPx, desiredPx));
+  outWidth = MulDiv(FLYOUT_WIDTH_CSS, dpi, 96);
+  outX = (std::max)(static_cast<int>(work.left), static_cast<int>(work.right) - outWidth - margin);
+  outY = (std::max)(static_cast<int>(work.top), static_cast<int>(work.bottom) - outHeight - margin);
+  outClampedCss = clampedCss;
+}
+
+static void positionNodeWindow(int requestedCssHeight) {
+  int x = 0, y = 0, width = 0, height = 0, clampedCss = FLYOUT_DEFAULT_HEIGHT_CSS;
+  computeFlyoutRect(nodeWindow, requestedCssHeight, x, y, width, height, clampedCss);
+  currentFlyoutHeightCss = clampedCss;
+  if (nodeWindow == nullptr) return;
+  SetWindowPos(nodeWindow, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+  fitWebViewToWindow();
+}
+
 static bool ensureNodeWindow() {
   if (nodeWindow != nullptr) return true;
   HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -773,16 +916,11 @@ static bool ensureNodeWindow() {
   windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   windowClass.style = CS_DROPSHADOW;
   RegisterClassW(&windowClass);
-  const UINT dpi = windowDpi(nullptr);
-  RECT work;
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-  // The approved flyout is 422 x 372, opened above the taskbar in the bottom-right corner. No frame: the page draws its own border.
+  // Bounded dynamic-height flyout anchored flush above the taskbar in the bottom-right corner. No frame: the page draws its own border.
   const DWORD style = WS_POPUP | WS_CLIPCHILDREN;
-  const int width = MulDiv(422, dpi, 96);
-  const int height = MulDiv(372, dpi, 96);
-  const int margin = MulDiv(12, dpi, 96);
-  const int x = max(work.left, work.right - width - margin);
-  const int y = max(work.top, work.bottom - height - margin);
+  int x = 0, y = 0, width = 0, height = 0, clampedCss = FLYOUT_DEFAULT_HEIGHT_CSS;
+  computeFlyoutRect(nullptr, currentFlyoutHeightCss, x, y, width, height, clampedCss);
+  currentFlyoutHeightCss = clampedCss;
   nodeWindow = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, NODE_WINDOW_CLASS, NODE_WINDOW_TITLE, style, x, y, width, height, nullptr, nullptr, instance, nullptr);
   if (nodeWindow == nullptr) return false;
   const int rounded = 2; // DWMWCP_ROUND
@@ -797,6 +935,7 @@ static bool ensureNodeWindow() {
 
 static void showNodeWindow(const std::wstring& url) {
   if (!ensureNodeWindow()) return;
+  positionNodeWindow(currentFlyoutHeightCss);
   webViewTarget = url;
   flyoutShownAt = GetTickCount64();
   if (foregroundHook == nullptr) foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, onForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1032,7 +1171,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   HANDLE trayMutex = nullptr;
   bool trayAlreadyRunning = false;
   if (!verificationRun) {
-    trayMutex = CreateMutexW(nullptr, TRUE, TRAY_MUTEX);
+    const std::wstring mutexName = trayMutexName();
+    trayMutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
     trayAlreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
   }
 

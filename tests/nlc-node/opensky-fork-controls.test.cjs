@@ -119,6 +119,7 @@ test('the window offers Prompt or Auto-Allow in OpenSky Settings; Auto-Allow is 
 
 test('skydive module end-to-end: toggle OFF prompts PAUSED & blocks spoofed autoAllow; toggle ON syncs /v1/config live and auto-allows routine delete/send/submit without Confirm modal', async () => {
   const stateRoot = tmpDir('sky-autoallow-e2e-');
+  writeSkydiveConfig(stateRoot, { enabled: true });
   const logFile = path.join(stateRoot, 'sidecar.jsonl');
 
   const script = writeFakeSidecar(stateRoot, 'autoallow-sidecar.cjs', `(url, body, res, ctx) => {
