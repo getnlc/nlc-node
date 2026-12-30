@@ -82,7 +82,7 @@ test('NLC Node relays POST /v1/voice/transcribe to paired NLC server /api/node/v
   assert.ok(ep && ep.port > 0);
   assert.ok(tok && tok.length >= 32);
 
-  // 1. Relay voice clip
+  // 1. Relay voice clip (default omitted purpose -> omitted on server payload so server fails closed to local STT)
   const res = await fetch(`http://${ep.host}:${ep.port}/v1/voice/transcribe`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
@@ -94,6 +94,39 @@ test('NLC Node relays POST /v1/voice/transcribe to paired NLC server /api/node/v
   const transcribeCall = serverCalls.find((c) => c.url === '/api/node/voice/transcribe');
   assert.ok(transcribeCall, 'expected relay call to NLC server /api/node/voice/transcribe');
   assert.equal(transcribeCall.auth, 'Bearer machine-secret-tok');
+  assert.equal(Object.prototype.hasOwnProperty.call(transcribeCall.body, 'purpose'), false);
+
+  // 1b. Relay voice clip with explicit purpose="command" -> forwarded verbatim
+  const cmdRes = await fetch(`http://${ep.host}:${ep.port}/v1/voice/transcribe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+    body: JSON.stringify({ audioBase64: Buffer.from('RIFFcmd').toString('base64'), mimeType: 'audio/wav', language: 'en', purpose: 'command' }),
+  });
+  assert.equal(cmdRes.status, 200);
+  const cmdCall = serverCalls.filter((c) => c.url === '/api/node/voice/transcribe').at(-1);
+  assert.equal(cmdCall.body.purpose, 'command');
+
+  // 1c. Relay voice clip with explicit purpose="wake" -> forwarded verbatim (normalized lowercase)
+  const wakeRes = await fetch(`http://${ep.host}:${ep.port}/v1/voice/transcribe`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+    body: JSON.stringify({ audioBase64: Buffer.from('RIFFwake').toString('base64'), mimeType: 'audio/wav', purpose: ' WAKE ' }),
+  });
+  assert.equal(wakeRes.status, 200);
+  const wakeCall = serverCalls.filter((c) => c.url === '/api/node/voice/transcribe').at(-1);
+  assert.equal(wakeCall.body.purpose, 'wake');
+
+  // 1d. Relay voice clip with unknown/malformed purpose -> dropped so server fails closed to local STT
+  for (const badPurpose of ['arbitrary', 123, { purpose: 'command' }, '']) {
+    const invRes = await fetch(`http://${ep.host}:${ep.port}/v1/voice/transcribe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
+      body: JSON.stringify({ audioBase64: Buffer.from('RIFFbad').toString('base64'), mimeType: 'audio/wav', purpose: badPurpose }),
+    });
+    assert.equal(invRes.status, 200);
+    const invCall = serverCalls.filter((c) => c.url === '/api/node/voice/transcribe').at(-1);
+    assert.equal(Object.prototype.hasOwnProperty.call(invCall.body, 'purpose'), false);
+  }
 
   // 2. Reject missing audio with 400
   const bad = await fetch(`http://${ep.host}:${ep.port}/v1/voice/transcribe`, {
