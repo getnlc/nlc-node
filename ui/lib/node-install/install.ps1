@@ -174,32 +174,68 @@ function Install-NlcNode {
   $Work = Join-Path (Split-Path -Parent $InstallDir) ('.nlc-node-' + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $Work -Force | Out-Null
   try {
-    Say '1/5  Downloading NLC Node...'
-    $zip = Join-Path $Work 'payload.zip'
-    try {
-      $payloadUrl = "$Origin/downloads/nlc-node/payload/win-x64.zip"
-      $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-      $got = $false
-      if (Test-Path -LiteralPath $curl) {
-        # A connection that crawls (under 200 KB/s for 8 seconds) is dropped and the download carries on from where it was on a fresh one.
-        # Silent and with its messages dropped: a native program's messages must never become a PowerShell error here.
-        try { & $curl -s -L --retry 200 --retry-all-errors --retry-delay 1 --speed-limit 204800 --speed-time 8 -C - -o $zip $payloadUrl 2>$null; $got = ($LASTEXITCODE -eq 0) } catch { $got = $false }
-      }
-      if (-not $got) { Invoke-WebRequest -UseBasicParsing -Uri $payloadUrl -OutFile $zip }
-      $shaText = (New-Object Net.WebClient).DownloadString("$Origin/downloads/nlc-node/payload/win-x64.zip.sha256")
-    } catch { Fail 'the download did not work. NLC may still be preparing it; please try again in a few minutes.' }
-    $want = ($shaText.Trim() -split '\s+')[0].ToLowerInvariant()
-    $sha = [Security.Cryptography.SHA256]::Create()
-    $stream = [IO.File]::OpenRead($zip)
-    try { $got = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $stream.Dispose(); $sha.Dispose() }
-    if (-not $want -or $want -ne $got) { Fail 'the download is damaged (its check did not match). Nothing was installed. Please try again.' }
-    # A self-update names the build the server announced; anything else is refused.
-    if ($env:NLC_NODE_EXPECT_SHA -and $env:NLC_NODE_EXPECT_SHA.ToLowerInvariant() -ne $want) { Fail 'the published build is not the one that was announced. Nothing was installed.' }
+    if ($env:NLC_NODE_HANDOFF -eq '1' -and $env:NLC_NODE_PREUNPACKED_DIR -and (Test-Path -LiteralPath $env:NLC_NODE_PREUNPACKED_DIR) -and $env:NLC_NODE_PREUNPACKED_SHA) {
+      $want = $env:NLC_NODE_PREUNPACKED_SHA.Trim().ToLowerInvariant()
+      if ($env:NLC_NODE_EXPECT_SHA -and $env:NLC_NODE_EXPECT_SHA.ToLowerInvariant() -ne $want) { Fail 'the published build is not the one that was announced. Nothing was installed.' }
+      $unpacked = $env:NLC_NODE_PREUNPACKED_DIR
+      if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'NLC Node Host.exe'))) { Fail 'the download did not hold NLC Node.' }
+      Say '2/5  Putting it in place...'
+    } else {
+      Say '1/5  Downloading NLC Node...'
+      $zip = Join-Path $Work 'payload.zip'
+      try {
+        $payloadUrl = "$Origin/downloads/nlc-node/payload/win-x64.zip"
+        $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+        $got = $false
+        if (Test-Path -LiteralPath $curl) {
+          # A connection that crawls (under 200 KB/s for 8 seconds) is dropped and the download carries on from where it was on a fresh one.
+          # Silent and with its messages dropped: a native program's messages must never become a PowerShell error here.
+          try { & $curl -s -L --retry 200 --retry-all-errors --retry-delay 1 --speed-limit 204800 --speed-time 8 -C - -o $zip $payloadUrl 2>$null; $got = ($LASTEXITCODE -eq 0) } catch { $got = $false }
+        }
+        if (-not $got) { Invoke-WebRequest -UseBasicParsing -Uri $payloadUrl -OutFile $zip }
+        $shaText = (New-Object Net.WebClient).DownloadString("$Origin/downloads/nlc-node/payload/win-x64.zip.sha256")
+      } catch { Fail 'the download did not work. NLC may still be preparing it; please try again in a few minutes.' }
+      $want = ($shaText.Trim() -split '\s+')[0].ToLowerInvariant()
+      $sha = [Security.Cryptography.SHA256]::Create()
+      $stream = [IO.File]::OpenRead($zip)
+      try { $got = ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() } finally { $stream.Dispose(); $sha.Dispose() }
+      if (-not $want -or $want -ne $got) { Fail 'the download is damaged (its check did not match). Nothing was installed. Please try again.' }
+      # A self-update names the build the server announced; anything else is refused.
+      if ($env:NLC_NODE_EXPECT_SHA -and $env:NLC_NODE_EXPECT_SHA.ToLowerInvariant() -ne $want) { Fail 'the published build is not the one that was announced. Nothing was installed.' }
 
-    Say '2/5  Putting it in place...'
-    $unpacked = Join-Path $Work 'unpacked'
-    Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
-    if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'NLC Node Host.exe'))) { Fail 'the download did not hold NLC Node.' }
+      Say '2/5  Putting it in place...'
+      $unpacked = Join-Path $Work 'unpacked'
+      Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
+      if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'NLC Node Host.exe'))) { Fail 'the download did not hold NLC Node.' }
+      # Hand off to the installer bundled inside the release payload so self-updates never depend on a stale server or older install copy.
+      $payloadInstaller = Join-Path $unpacked 'node-install\install.ps1'
+      if ($env:NLC_NODE_HANDOFF -ne '1' -and (Test-Path -LiteralPath $payloadInstaller)) {
+        $payloadRaw = Get-Content -Raw -LiteralPath $payloadInstaller -ErrorAction SilentlyContinue
+        if ($payloadRaw -and $payloadRaw.Contains('Install-NlcNode')) {
+          $tokOrigin = '__NL' + 'C_ORIGIN__'
+          $tokLink = '__NL' + 'C_LINK__'
+          $handoffPath = Join-Path $Work 'handoff-install.ps1'
+          [IO.File]::WriteAllText($handoffPath, $payloadRaw.Replace($tokOrigin, $Origin).Replace($tokLink, $LinkDefault))
+          $prevHandoff = $env:NLC_NODE_HANDOFF
+          $prevDir = $env:NLC_NODE_PREUNPACKED_DIR
+          $prevSha = $env:NLC_NODE_PREUNPACKED_SHA
+          try {
+            $env:NLC_NODE_HANDOFF = '1'
+            $env:NLC_NODE_PREUNPACKED_DIR = $unpacked
+            $env:NLC_NODE_PREUNPACKED_SHA = $want
+            $handoffArgs = @{}
+            if ($NoCentralAttach) { $handoffArgs['NoCentralAttach'] = $true }
+            if ($AttachCentral) { $handoffArgs['AttachCentral'] = $true }
+            & $handoffPath @handoffArgs
+          } finally {
+            $env:NLC_NODE_HANDOFF = $prevHandoff
+            $env:NLC_NODE_PREUNPACKED_DIR = $prevDir
+            $env:NLC_NODE_PREUNPACKED_SHA = $prevSha
+          }
+          return
+        }
+      }
+    }
     $expectPlugs = Test-Path -LiteralPath (Join-Path $unpacked 'central-transport\plugs')
     Stop-Node -ForUpdate
     Start-Sleep -Milliseconds 500

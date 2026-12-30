@@ -1,5 +1,5 @@
 'use strict';
-// Regression test for REPA-2026-12-30-11:
+// Regression test for Windows locked-binary updates and payload installer handoff:
 // On Windows, an IDE (Antigravity/Claude/Codex) runs `NLC Node Host.exe --opensky-mcp` as a persistent stdio child
 // and auto-respawns it if killed. Previously install.ps1 ran `Remove-Item $InstallDir -Recurse -Force` during updates,
 // which wiped `central-transport\plugs\*` before failing on the locked `NLC Node Host.exe` — stranding all desktop
@@ -80,6 +80,44 @@ test('both copies of install.ps1 are identical and contain no destructive Instal
   const step2 = first.slice(step2Idx, step3Idx);
   assert.doesNotMatch(step2, /Remove-Item\s+-LiteralPath\s+\$InstallDir\s+-Recurse\s+-Force/, 'update path must never recursively delete $InstallDir');
   assert.match(first, /--opensky-mcp/, 'Stop-Node -ForUpdate must preserve IDE-owned --opensky-mcp children');
+  assert.match(first, /NLC_NODE_HANDOFF/, 'install.ps1 must support NLC_NODE_HANDOFF to the unpacked payload installer');
+  assert.match(first, /NLC_NODE_PREUNPACKED_DIR/, 'install.ps1 must pass NLC_NODE_PREUNPACKED_DIR on handoff');
+  assert.match(first, /NLC_NODE_PREUNPACKED_SHA/, 'install.ps1 must pass NLC_NODE_PREUNPACKED_SHA on handoff');
+});
+
+test('install.ps1 hands off to the bundled payload node-install/install.ps1 with NLC_NODE_HANDOFF=1', windows, (t) => {
+  const local = tmp(t, 'handoff-local-');
+  const server = tmp(t, 'handoff-server-');
+  const marker = path.join(server, 'handoff-ran.txt');
+  const src = tmp(t, 'handoff-payload-');
+  fs.mkdirSync(path.join(src, 'central-transport', 'plugs'), { recursive: true });
+  fs.mkdirSync(path.join(src, 'node-install'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'NLC Node.exe'), 'launcher-handoff');
+  fs.writeFileSync(path.join(src, 'NLC Node Host.exe'), 'host-handoff');
+  fs.writeFileSync(path.join(src, 'central-transport', 'plugs', 'antigravity-plug.cjs'), '// ag-handoff\n');
+  fs.writeFileSync(
+    path.join(src, 'node-install', 'install.ps1'),
+    [
+      'param([switch]$Uninstall, [switch]$NoCentralAttach, [switch]$AttachCentral)',
+      'function Install-NlcNode {}',
+      `[IO.File]::WriteAllText('${marker.replace(/\\/g, '\\\\')}', "$env:NLC_NODE_HANDOFF|$env:NLC_NODE_PREUNPACKED_SHA|__NLC_ORIGIN__|$(Test-Path -LiteralPath $env:NLC_NODE_PREUNPACKED_DIR)")`,
+      "throw 'files-are-in-place'",
+    ].join('\r\n'),
+  );
+  const published = path.join(server, 'downloads', 'nlc-node', 'payload');
+  fs.mkdirSync(published, { recursive: true });
+  const zip = path.join(published, 'win-x64.zip');
+  execFileSync(system32('tar.exe'), ['-a', '-cf', zip, '-C', src, 'NLC Node.exe', 'NLC Node Host.exe', 'central-transport', 'node-install'], { windowsHide: true });
+  const wantSha = crypto.createHash('sha256').update(fs.readFileSync(zip)).digest('hex');
+  fs.writeFileSync(`${zip}.sha256`, `${wantSha}  win-x64.zip\n`);
+
+  const script = path.join(server, 'install.ps1');
+  const originHref = pathToFileURL(server).href;
+  fs.writeFileSync(script, fs.readFileSync(path.join(ROOT, SCRIPTS[0]), 'utf8').replaceAll('__NLC_ORIGIN__', originHref));
+  const done = runInstallUpToRegistry(script, local);
+  assert.equal(done.status, 0, `handoff run failed: ${done.stdout}${done.stderr}`);
+  assert.ok(fs.existsSync(marker), 'bundled payload installer must have been executed via NLC_NODE_HANDOFF');
+  assert.equal(fs.readFileSync(marker, 'utf8').trim(), `1|${wantSha}|${originHref}|True`);
 });
 
 for (const relScript of SCRIPTS) {
