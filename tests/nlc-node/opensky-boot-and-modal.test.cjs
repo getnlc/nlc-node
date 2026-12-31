@@ -236,7 +236,7 @@ test('OpenSky modal height is synchronized to 500 across window.css, launcher.cp
   assert.match(swift, /flyoutMaxHeight:\s*CGFloat\s*=\s*620/);
 });
 
-test('createNodeApp isolates homeDir and env from host credentials and every createNodeApp unit test passes explicit homeDir', async (t) => {
+test('createNodeApp isolates homeDir and env from host credentials and every createNodeApp/createCentralConnector unit test passes explicit homeDir and env', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-isolation-'));
   const stateRoot = path.join(root, 'state');
   const isolatedHome = path.join(root, 'home');
@@ -283,21 +283,22 @@ test('createNodeApp isolates homeDir and env from host credentials and every cre
   const centralHealth = health.modules.find((m) => m.id === 'central');
   assert.equal(centralHealth?.health?.mail?.state, 'waiting_for_connection', 'isolated homeDir + env: {} must not load host Central credentials');
 
-  // Static guardrail: every createNodeApp( call across tests/nlc-node/*.test.cjs MUST explicitly pass homeDir.
+  // Static guardrail: every createNodeApp({ and createCentralConnector({ call across tests/nlc-node/*.test.cjs MUST explicitly pass homeDir AND env.
   const testsDir = path.join(ROOT, 'tests', 'nlc-node');
   const unisolated = [];
+  const callRe = /\b(?:createNodeApp|createCentralConnector)\s*\(\s*\{/;
   for (const name of fs.readdirSync(testsDir).sort()) {
     if (!name.endsWith('.test.cjs')) continue;
     const file = path.join(testsDir, name);
     const lines = fs.readFileSync(file, 'utf8').split('\n');
     for (let i = 0; i < lines.length; i++) {
-      if (!lines[i].includes('createNodeApp(')) continue;
+      if (!callRe.test(lines[i])) continue;
       if (lines[i].trim().startsWith('//') || lines[i].trim().startsWith('*')) continue;
       const snippet = lines.slice(i, Math.min(lines.length, i + 20)).join('\n');
-      if (!/\bhomeDir\b/.test(snippet)) {
+      if (!/\bhomeDir\b/.test(snippet) || !/\benv\b/.test(snippet)) {
         unisolated.push(`${name}:${i + 1}`);
       }
     }
   }
-  assert.deepEqual(unisolated, [], 'every createNodeApp() call in tests/nlc-node/*.test.cjs must explicitly pass an isolated homeDir');
+  assert.deepEqual(unisolated, [], 'every createNodeApp() and createCentralConnector() call in tests/nlc-node/*.test.cjs must explicitly pass isolated homeDir and env');
 });

@@ -15,7 +15,7 @@ test('the Central module is started even while the mail receiver is still starti
   const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
   let release; const slow = new Promise(resolve => { release = resolve; });
-  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ start: () => slow, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const connector = createCentralConnector({ stateRoot, homeDir: base, env: {}, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ start: () => slow, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const module = connector.descriptor.create();
   fs.writeFileSync(path.join(stateRoot,'linked'),'');
   await connector.service.handleDoorbell('register', { agentId: 'agent-1' }); // the receiver runs only while an agent is on the Doorbell

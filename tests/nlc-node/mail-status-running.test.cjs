@@ -18,7 +18,7 @@ function fixture(t) {
 test('the mail status reads running once the receiver stream is open, although its start() never resolves', async t => {
   const { base, plugs, stateRoot } = fixture(t);
   let options = null;
-  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: opts => { options = opts; return { start: () => new Promise(() => {}), async stop() {} }; }, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const connector = createCentralConnector({ stateRoot, homeDir: base, env: {}, plugsDirs: [plugs], plugNames: ['fake'], createMail: opts => { options = opts; return { start: () => new Promise(() => {}), async stop() {} }; }, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const module = connector.descriptor.create();
   fs.writeFileSync(path.join(stateRoot,'linked'),'');
   await connector.service.handleDoorbell('register', { agentId: 'agent-1' });

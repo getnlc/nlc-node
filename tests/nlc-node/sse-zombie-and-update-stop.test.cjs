@@ -480,6 +480,7 @@ test('5. wake wiring: connection.cjs -> app.cjs -> central.cjs -> mail.cjs reset
   const connector = createCentralConnector({
     stateRoot,
     homeDir: dir,
+    env: {},
     plugsDirs: [plugsDir],
     plugNames: [],
     disableWatchdog: true,

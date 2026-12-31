@@ -13,7 +13,7 @@ function fixture(t, { credential = true } = {}) {
   if (credential) writeCredential();
   const started = [], stopped = [];
   const createMail = args => { started.push(args); return { async start() { args.started = true; }, async stop() { stopped.push(args); } }; };
-  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const connector = createCentralConnector({ stateRoot, homeDir: base, env: {}, plugsDirs: [plugs], plugNames: ['fake'], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const addAgent = () => { fs.writeFileSync(path.join(stateRoot,'linked'),''); return connector.service.handleDoorbell('register', { agentId: 'agent-1' }); };
   return { connector, started, stopped, writeCredential, stateRoot, addAgent };
 }
@@ -52,7 +52,7 @@ test('the receiver reports running, waiting for a connection, or failed with its
   fs.writeFileSync(path.join(plugs, 'fake-plug.cjs'), 'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[],agents:({stateRoot})=>require("fs").existsSync(require("path").join(stateRoot,"linked"))?[{agentId:"agent-1",sessionId:"session-1",command:process.execPath}]:[]}};');
   const dir = path.join(cfg, 'nlc-central-v2', 'credentials'); fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'nlc-central-installation.json'), JSON.stringify({ runtimeExchangeUrl: 'https://central.fixture/runtime/event', runtimeInstallationToken: 'tok', localPrincipalDigest: 'a'.repeat(64), sourceId: 's', transport: 'x' }));
-  const failConnector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ async start() { throw new Error('receiver exploded for the test'); }, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const failConnector = createCentralConnector({ stateRoot, homeDir: base, env: {}, plugsDirs: [plugs], plugNames: ['fake'], createMail: () => ({ async start() { throw new Error('receiver exploded for the test'); }, async stop() {} }), execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const failing = failConnector.descriptor.create(); await failing.start(); fs.writeFileSync(path.join(stateRoot,'linked'),''); await failConnector.service.handleDoorbell('register', { agentId: 'agent-1' }); await new Promise(resolve => setImmediate(resolve));
   assert.equal(failing.health().mail.state, 'failed'); assert.match(failing.health().mail.error, /receiver exploded for the test/);
   assert.match(JSON.parse(fs.readFileSync(path.join(stateRoot, 'mail-status.json'), 'utf8')).error, /receiver exploded for the test/);

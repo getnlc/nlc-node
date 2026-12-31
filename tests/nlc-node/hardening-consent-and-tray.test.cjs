@@ -331,7 +331,11 @@ test('4. Real Pause kill-switch stops background watchdog immediately and resume
   let paused = false;
   const connector = createCentralConnector({
     homeDir,
+    env: {},
     stateRoot,
+    disableMail: true,
+    readMailCredentials: () => [],
+    plugsDirs: [],
     isPaused: () => paused,
     watchdogOptions: {
       intervalMs: 60_000,
@@ -375,7 +379,11 @@ test('4. Real Pause kill-switch stops background watchdog immediately and resume
   const stateRoot2 = tmpDir(t, 'nlc-pause-boot-');
   const connector2 = createCentralConnector({
     homeDir,
+    env: {},
     stateRoot: stateRoot2,
+    disableMail: true,
+    readMailCredentials: () => [],
+    plugsDirs: [],
     isPaused: () => true,
     watchdogOptions: { intervalMs: 60_000, plugs: [] },
   });

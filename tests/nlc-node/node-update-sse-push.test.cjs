@@ -238,6 +238,7 @@ test('central.cjs forwards onUpdateAvailable into createMail', async (t) => {
   const connector = createCentralConnector({
     stateRoot,
     homeDir: base,
+    env: {},
     plugsDirs: [plugs],
     plugNames: ['fake'],
     disableWatchdog: true,

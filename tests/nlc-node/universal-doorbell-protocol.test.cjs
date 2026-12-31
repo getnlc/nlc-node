@@ -170,12 +170,14 @@ function openSseClient({ port, reqPath, token = TOKEN, hostHeader = null }) {
   });
 }
 
-async function startTestNode(t, { stateRoot, homeDir, plugsDirs = [], fetchImpl = null, readMailCredentials = null, createMail = null } = {}) {
+async function startTestNode(t, { stateRoot, homeDir, env = {}, plugsDirs = [], fetchImpl = null, readMailCredentials = null, createMail = null, disableMail = (!fetchImpl && !createMail && !readMailCredentials) } = {}) {
   const connector = createCentralConnector({
     stateRoot,
     homeDir,
+    env,
     plugsDirs,
     disableWatchdog: true,
+    ...(disableMail ? { disableMail: true } : {}),
     agentWindowMs: 0,
     ...(fetchImpl ? { fetchImpl } : {}),
     ...(readMailCredentials ? { readMailCredentials } : {}),

@@ -21,7 +21,7 @@ function fixture(t, { withHook = true, withCredential = true } = {}) {
   }
   const asked = [];
   const createMail = () => ({ async start() {}, async stop() {}, ...(withHook ? { naturalHook: async (input) => { asked.push(input); return { hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: 'MEMO: hello' }, releasedMemos: [], surfaceReceipts: [], errors: [] }; } } : {}) });
-  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['claude'], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const connector = createCentralConnector({ stateRoot, homeDir: base, env: {}, plugsDirs: [plugs], plugNames: ['claude'], createMail, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   return { connector, asked, register: () => connector.service.handleDoorbell('register', { agentId: AGENT }) };
 }
 
@@ -157,7 +157,7 @@ test('SC-001 + SC-002 end-to-end: real connector, real receiver (createNodeMail)
     throw new Error('Unexpected fetch URL: ' + url);
   };
 
-  const connector = createCentralConnector({ stateRoot, homeDir: base, plugsDirs: [plugs], plugNames: ['claude'], fetchImpl, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
+  const connector = createCentralConnector({ stateRoot, homeDir: base, env: {}, plugsDirs: [plugs], plugNames: ['claude'], fetchImpl, execute: async () => ({ stdout: '{}', exitCode: 0 }) });
   const mod = connector.descriptor.create();
   t.after(() => mod.stop());
   await mod.start();

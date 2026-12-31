@@ -1052,7 +1052,9 @@ test('7a. Loopback server exposes Bearer-authenticated GET /v1/watchdog/status a
   const token = 't'.repeat(40);
   const connector = createCentralConnector({
     homeDir: dir,
+    env: {},
     stateRoot,
+    disableMail: true,
     plugsDirs: [path.join(dir, 'empty-plugs')],
     watchdogOptions: { intervalMs: 600_000, getProcesses: () => [] },
   });

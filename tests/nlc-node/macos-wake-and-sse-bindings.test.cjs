@@ -454,6 +454,7 @@ test('central.cjs cold-start sessionWatchDirs watches session directory with zer
   const connector = createCentralConnector({
     stateRoot,
     homeDir: base,
+    env: {},
     plugsDirs: [plugs],
     plugNames: ['watch'],
     disableWatchdog: true,

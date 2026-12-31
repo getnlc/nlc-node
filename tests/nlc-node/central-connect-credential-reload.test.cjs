@@ -198,6 +198,7 @@ test('4. createCentralConnector.service.notifyCredentialsUpdated() reloads live 
   const connector = createCentralConnector({
     stateRoot,
     homeDir: base,
+    env: {},
     plugsDirs: [plugs],
     plugNames: ['fake'],
     disableWatchdog: true,
