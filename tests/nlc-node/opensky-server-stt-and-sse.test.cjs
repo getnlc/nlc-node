@@ -60,14 +60,19 @@ test('NLC Node relays POST /v1/voice/transcribe to paired NLC server /api/node/v
   await new Promise((resolve) => fakeNlc.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${fakeNlc.address().port}`;
 
+  const homeDir = path.join(stateRoot, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
   app = createNodeApp({
     stateRoot,
+    homeDir,
+    env: {},
     origin,
     platform: 'win32',
     protector: noopProtector,
     installRaeaImpl: async () => {},
     installSkydiveImpl: async () => {},
     registerOpenskyMcpImpl: async () => {},
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     WebSocketImpl: class FakeWs {
       close() {}
       send() {}

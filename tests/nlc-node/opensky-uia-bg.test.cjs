@@ -210,9 +210,11 @@ test('option-a: MCP tools/call returns background UIA result + post-action scree
     stateRoot,
     nodeDir,
     homeDir,
+    env: {},
     platform: 'win32',
     installRaeaImpl: null,
     installSkydiveImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     skydiveOptions: {
       resolveBinary: () => script,
       spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),

@@ -83,15 +83,19 @@ test('2a. OpenSky defaults to OFF and fresh app boot neither starts sidecar nor 
   fs.writeFileSync(path.join(binDir, 'OpenSky.exe'), 'stub');
   fs.writeFileSync(path.join(stateRoot, 'opensky-entitlement.json'), JSON.stringify({ entitled: true, expiresAt: '2099-01-01T00:00:00Z' }));
 
+  const homeDir = tmpDir(t, 'nlc-opensky-off-home-');
   let spawns = 0;
   let mcpRegs = 0;
   const app = createNodeApp({
     stateRoot,
+    homeDir,
+    env: {},
     platform: 'win32',
     protector: noopProtector,
     installRaeaImpl: null,
     installSkydiveImpl: null,
     registerOpenskyMcpImpl: () => { mcpRegs += 1; return { ok: true, results: [] }; },
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     skydiveOptions: {
       spawnImpl: () => {
         spawns += 1;
@@ -140,8 +144,11 @@ test('2b. Pairing consent scopes fail closed, honor { wireHooks, opensky }, pres
       }
       return { ok: false, status: 404, json: async () => ({}) };
     };
+    const homeDir = tmpDir(t, 'nlc-scopes-off-home-');
     const app = createNodeApp({
       stateRoot,
+      homeDir,
+      env: {},
       origin: 'https://nlc.example.test',
       platform: 'win32',
       protector: noopProtector,
@@ -151,6 +158,7 @@ test('2b. Pairing consent scopes fail closed, honor { wireHooks, opensky }, pres
       installRaeaImpl: null,
       installSkydiveImpl: null,
       registerOpenskyMcpImpl: null,
+      centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
       centralConnectOptions: {
         plugs: [{ name: 'test', desktop: { places: () => [stateRoot], configRoot: () => stateRoot, installerArgs: () => [] } }],
         fetchImpl: async () => { centralConnectCalls += 1; return { ok: false, status: 500 }; },

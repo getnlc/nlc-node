@@ -110,7 +110,8 @@ test('createNodeApp starts raea installation from nodeDir on start() and wires n
   const stateRoot = path.join(f.root, 'state');
   const installCalls = [];
   const app = createNodeApp({
-    stateRoot, homeDir: f.homeDir, nodeDir: f.nodeDir, platform: PLATFORM,
+    stateRoot, homeDir: f.homeDir, env: {}, nodeDir: f.nodeDir, platform: PLATFORM,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     installRaeaImpl: async (opts) => { installCalls.push(opts); return { status: 'installed', version: '9.9.9' }; },
   });
   t.after(async () => { try { await app.stop(); } catch { /* stopped */ } });

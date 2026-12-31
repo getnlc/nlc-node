@@ -718,8 +718,10 @@ test('app boot auto-starts enabled OpenSky sidecar after installSkydiveImpl reso
     stateRoot,
     nodeDir,
     homeDir,
+    env: {},
     platform: 'win32',
     installRaeaImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     installSkydiveImpl: async () => {
       await new Promise((r) => setTimeout(r, 40));
       installed = true;

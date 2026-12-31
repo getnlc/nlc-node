@@ -354,14 +354,19 @@ test('app.cjs routes event: audio over /v1/window/events SSE without emitting ev
 
   // Entitle OpenSky locally so voiceAllowed() is true
   fs.writeFileSync(path.join(sidecar.dir, 'opensky-entitlement.json'), JSON.stringify({ entitled: true }), 'utf8');
+  const homeDir = path.join(sidecar.dir, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
 
   const app = createNodeApp({
     stateRoot: sidecar.dir,
+    homeDir,
+    env: {},
     platform: 'win32',
     protector: noopProtector,
     installRaeaImpl: async () => {},
     installSkydiveImpl: async () => {},
     registerOpenskyMcpImpl: async () => {},
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     skydiveOptions: { spawnImpl: sidecar.spawnImpl },
   });
   await app.start();

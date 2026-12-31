@@ -17,8 +17,9 @@ const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), name));
 test('nothing served without the key contains the key, and without it the window can neither be read nor changed', async () => {
   const stateRoot = tmp('window-key-state-');
   const app = createNodeApp({
-    stateRoot, nodeDir: tmp('window-key-node-'), homeDir: tmp('window-key-home-'), platform: 'win32',
+    stateRoot, nodeDir: tmp('window-key-node-'), homeDir: tmp('window-key-home-'), env: {}, platform: 'win32',
     installRaeaImpl: null, installSkydiveImpl: async () => ({ status: 'none' }), skydiveOptions: { resolveBinary: () => '' },
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
   });
   await app.start();
   try {
@@ -87,8 +88,9 @@ const goesAway = (note) => (file) => { note(file); return { pid: 999999, exited:
 const hangs = (note) => (file) => { note(file); return { pid: 999999, exited: new Promise(() => {}), end: () => note('ended') }; };
 async function startNode(stateRoot, started = []) {
   const app = createNodeApp({
-    stateRoot, nodeDir: tmp('window-page-node-'), homeDir: tmp('window-page-home-'), platform: 'win32',
+    stateRoot, nodeDir: tmp('window-page-node-'), homeDir: tmp('window-page-home-'), env: {}, platform: 'win32',
     installRaeaImpl: null, installSkydiveImpl: async () => ({ status: 'none' }), skydiveOptions: { resolveBinary: () => '' },
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     windowOpenOptions: { exists: () => true, stop: async () => { started.push('stop'); }, startImpl: (file, args) => { started.push([file, ...args].join(' ')); }, launchImpl: reports(stateRoot, (file) => { started.push(file); }) },
   });
   await app.start();
@@ -272,8 +274,9 @@ test('asking for the window gives back only yes or no, and web sites are refused
   const stateRoot = tmp('window-ask-');
   const started = [];
   const app = createNodeApp({
-    stateRoot, nodeDir: tmp('window-ask-node-'), homeDir: tmp('window-ask-home-'), platform: 'win32',
+    stateRoot, nodeDir: tmp('window-ask-node-'), homeDir: tmp('window-ask-home-'), env: {}, platform: 'win32',
     installRaeaImpl: null, installSkydiveImpl: async () => ({ status: 'none' }), skydiveOptions: { resolveBinary: () => '' },
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     windowOpenOptions: { exists: () => true, stop: async () => {}, startImpl: () => {}, launchImpl: reports(stateRoot, (file) => { started.push(file); }) },
   });
   await app.start();
@@ -357,8 +360,8 @@ test('what already talks to the Node carries on when the Node starts again with 
   fs.writeFileSync(path.join(stateRoot, 'token'), `${old}\n`);
   for (let round = 1; round <= 2; round += 1) {
     const app = createNodeApp({
-      stateRoot, nodeDir, homeDir, platform: 'win32', installRaeaImpl: null, installSkydiveImpl: async () => ({ status: 'none' }), skydiveOptions: { resolveBinary: () => '' },
-      centralOptions: { execute: async () => ({ exitCode: 0, stdout: packet }) },
+      stateRoot, nodeDir, homeDir, env: {}, platform: 'win32', installRaeaImpl: null, installSkydiveImpl: async () => ({ status: 'none' }), skydiveOptions: { resolveBinary: () => '' },
+      centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [], execute: async () => ({ exitCode: 0, stdout: packet }) },
     });
     await app.start();
     try {

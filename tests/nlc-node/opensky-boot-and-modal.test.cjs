@@ -48,14 +48,19 @@ test('fresh createNodeApp boot with OpenSky pre-installed & enabled passes NLC_O
   writeSkydiveConfig(stateRoot, { enabled: true });
   fs.writeFileSync(path.join(stateRoot, 'skydive-config.json'), JSON.stringify({ enabled: true }));
 
+  const homeDir = path.join(stateRoot, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
   const spawnedEnvs = [];
   app = createNodeApp({
     stateRoot,
+    homeDir,
+    env: {},
     platform: 'win32',
     protector: noopProtector,
     installRaeaImpl: async () => {},
     installSkydiveImpl: async () => {},
     registerOpenskyMcpImpl: async () => {},
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     skydiveOptions: {
       spawnImpl: (_bin, _args, opts) => {
         spawnedEnvs.push({ ...opts.env });
@@ -229,4 +234,70 @@ test('OpenSky modal height is synchronized to 500 across window.css, launcher.cp
   assert.match(swift, /flyoutWidth:\s*CGFloat\s*=\s*422/);
   assert.match(swift, /flyoutMinHeight:\s*CGFloat\s*=\s*260/);
   assert.match(swift, /flyoutMaxHeight:\s*CGFloat\s*=\s*620/);
+});
+
+test('createNodeApp isolates homeDir and env from host credentials and every createNodeApp unit test passes explicit homeDir', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-isolation-'));
+  const stateRoot = path.join(root, 'state');
+  const isolatedHome = path.join(root, 'home');
+  const poisonedCredDir = path.join(root, 'poisoned-cred');
+  fs.mkdirSync(isolatedHome, { recursive: true });
+  fs.mkdirSync(poisonedCredDir, { recursive: true });
+  fs.writeFileSync(path.join(poisonedCredDir, 'nlc-central-installation.json'), JSON.stringify({
+    runtimeExchangeUrl: 'https://live-central.example.invalid/runtime/event',
+    runtimeInstallationToken: 'secret-host-token',
+    localPrincipalDigest: 'a'.repeat(64),
+  }));
+  const prevCredEnv = process.env.NLC_CENTRAL_CREDENTIAL_DIR;
+  process.env.NLC_CENTRAL_CREDENTIAL_DIR = poisonedCredDir;
+  let app = null;
+  t.after(async () => {
+    if (prevCredEnv === undefined) delete process.env.NLC_CENTRAL_CREDENTIAL_DIR;
+    else process.env.NLC_CENTRAL_CREDENTIAL_DIR = prevCredEnv;
+    if (app) await app.stop().catch(() => {});
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const outboundCalls = [];
+  app = createNodeApp({
+    stateRoot,
+    homeDir: isolatedHome,
+    env: {},
+    platform: 'win32',
+    protector: noopProtector,
+    installRaeaImpl: null,
+    installSkydiveImpl: null,
+    registerOpenskyMcpImpl: null,
+    fetchImpl: async (url) => {
+      outboundCalls.push(String(url));
+      throw new Error('unexpected outbound fetch: ' + url);
+    },
+    centralOptions: {
+      disableWatchdog: true,
+    },
+  });
+  await app.start();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(outboundCalls, [], 'isolated createNodeApp with env: {} must make 0 outbound Central calls even when host NLC_CENTRAL_CREDENTIAL_DIR is set');
+  const health = await app.host.health();
+  const centralHealth = health.modules.find((m) => m.id === 'central');
+  assert.equal(centralHealth?.health?.mail?.state, 'waiting_for_connection', 'isolated homeDir + env: {} must not load host Central credentials');
+
+  // Static guardrail: every createNodeApp( call across tests/nlc-node/*.test.cjs MUST explicitly pass homeDir.
+  const testsDir = path.join(ROOT, 'tests', 'nlc-node');
+  const unisolated = [];
+  for (const name of fs.readdirSync(testsDir).sort()) {
+    if (!name.endsWith('.test.cjs')) continue;
+    const file = path.join(testsDir, name);
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i].includes('createNodeApp(')) continue;
+      if (lines[i].trim().startsWith('//') || lines[i].trim().startsWith('*')) continue;
+      const snippet = lines.slice(i, Math.min(lines.length, i + 20)).join('\n');
+      if (!/\bhomeDir\b/.test(snippet)) {
+        unisolated.push(`${name}:${i + 1}`);
+      }
+    }
+  }
+  assert.deepEqual(unisolated, [], 'every createNodeApp() call in tests/nlc-node/*.test.cjs must explicitly pass an isolated homeDir');
 });

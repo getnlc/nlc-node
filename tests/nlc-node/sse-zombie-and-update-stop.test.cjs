@@ -623,6 +623,7 @@ test('5. wake wiring: connection.cjs -> app.cjs -> central.cjs -> mail.cjs reset
   const app = createNodeApp({
     stateRoot: appDir,
     homeDir: appDir,
+    env: {},
     origin: 'https://server.example',
     protector,
     events: appEvents,
@@ -1057,6 +1058,7 @@ test('10. wake() arriving during error publish() skips backoff sleep immediately
   const app = createNodeApp({
     stateRoot: appDir,
     homeDir: appDir,
+    env: {},
     origin: 'https://server.example',
     protector: { protect: async (b) => b, unprotect: async (b) => b },
     events: appEvents,

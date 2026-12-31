@@ -552,11 +552,15 @@ test('connection detects wall-clock sleep jump on keepalive timer, resets backof
 test('createNodeApp wires all 21 new tools, long timeouts, jobsProvider, and clipboardState end-to-end', async () => {
   const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-app-e2e-'));
+  const homeDir = path.join(tmpDir, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
   const app = createNodeApp({
     stateRoot: tmpDir,
+    homeDir,
+    env: {},
     installRaeaImpl: null,
     indicatorEveryMs: 600000,
-    centralOptions: { start: async () => {}, stop: async () => {}, health: async () => ({ ok: true }) },
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
   });
   try {
     await app.start();

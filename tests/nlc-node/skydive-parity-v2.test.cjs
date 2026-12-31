@@ -563,8 +563,10 @@ test('app boot passes beforeSwap to installSkydiveImpl, stops running sidecar be
     stateRoot,
     nodeDir,
     homeDir,
+    env: {},
     platform: 'win32',
     installRaeaImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     installSkydiveImpl: async ({ beforeSwap }) => {
       assert.equal(typeof beforeSwap, 'function', 'app must pass beforeSwap to installSkydiveImpl');
       timeline.push('install-start');
@@ -631,9 +633,11 @@ test('app Check for update falls back across configured servers.json origins whe
     stateRoot,
     nodeDir,
     homeDir,
+    env: {},
     platform: 'win32',
     installRaeaImpl: null,
     installSkydiveImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     updateSkydiveImpl: async ({ manifestUrl }) => {
       attemptedUrls.push(manifestUrl);
       if (manifestUrl.startsWith('https://origin-404.test')) {
@@ -699,9 +703,11 @@ test('localhost /v1/skydive/eval-call (and /v1/skydive/local-call alias) enforce
     stateRoot,
     nodeDir,
     homeDir,
+    env: {},
     platform: 'win32',
     installRaeaImpl: null,
     installSkydiveImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     skydiveOptions: {
       resolveBinary: () => script,
       spawnImpl: (bin, args, opts) => spawn(process.execPath, [bin, ...args], opts),

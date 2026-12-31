@@ -297,8 +297,10 @@ test('packaged-host guard skips dev node binary and app.cjs auto-registration re
     stateRoot: tmpDir('sky-auto-no-'),
     nodeDir: tmpDir('sky-auto-node-'),
     homeDir: tmpDir('sky-auto-home-'),
+    env: {},
     installRaeaImpl: null,
     installSkydiveImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     registerOpenskyMcpImpl: () => { regCalls += 1; return { ok: true, results: [] }; },
   });
   await appUnentitled.start();
@@ -312,8 +314,10 @@ test('packaged-host guard skips dev node binary and app.cjs auto-registration re
     stateRoot: entitledState,
     nodeDir: tmpDir('sky-auto-node2-'),
     homeDir: tmpDir('sky-auto-home2-'),
+    env: {},
     installRaeaImpl: null,
     installSkydiveImpl: null,
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     registerOpenskyMcpImpl: () => { regCalls += 1; return { ok: true, results: [] }; },
   });
   await appEntitled.start();

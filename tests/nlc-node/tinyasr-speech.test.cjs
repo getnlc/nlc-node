@@ -141,14 +141,19 @@ test('3. NLC Node /v1/voice/transcribe falls back cleanly to local TinyASR when 
     },
     unload() {},
   };
+  const homeDir = path.join(stateRoot, 'home');
+  fs.mkdirSync(homeDir, { recursive: true });
   app = createNodeApp({
     stateRoot,
+    homeDir,
+    env: {},
     origin: 'http://127.0.0.1:1',
     platform: 'win32',
     protector: noopProtector,
     installRaeaImpl: async () => {},
     installSkydiveImpl: async () => {},
     registerOpenskyMcpImpl: async () => {},
+    centralOptions: { disableMail: true, disableWatchdog: true, readMailCredentials: () => [] },
     voiceTinyAsrRuntime: fakeTiny,
     WebSocketImpl: class FakeWs { close() {} send() {} },
   });
