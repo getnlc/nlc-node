@@ -73,7 +73,12 @@ function clampContextBytes(text, maxBytes = PENDING_CONTEXT_MAX_BYTES) {
   if (!str) return '';
   const buf = Buffer.from(str, 'utf8');
   if (buf.length <= maxBytes) return str;
-  return buf.subarray(buf.length - maxBytes).toString('utf8').trim();
+  let slice = buf.subarray(buf.length - maxBytes);
+  let offset = 0;
+  // Skip leading UTF-8 continuation bytes (10xxxxxx) so multi-byte characters are never split into U+FFFD.
+  while (offset < slice.length && (slice[offset] & 0xc0) === 0x80) offset++;
+  if (offset > 0) slice = slice.subarray(offset);
+  return slice.toString('utf8').trim();
 }
 
 function resolvePendingContextDir(options = {}) {
@@ -84,6 +89,24 @@ function resolvePendingContextDir(options = {}) {
     return path.join(options.artifactDirectoryPath.trim(), '.nlc-pending-context');
   }
   return null;
+}
+
+function isSafePendingDir(dir) {
+  try {
+    const st = fs.lstatSync(dir);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch (err) {
+    return Boolean(err && err.code === 'ENOENT');
+  }
+}
+
+function isSafePendingFile(filePath, { allowMissing = false } = {}) {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch (err) {
+    return allowMissing && Boolean(err && err.code === 'ENOENT');
+  }
 }
 
 function stashPendingContext(conversationId, text, options = {}) {
@@ -99,7 +122,9 @@ function stashPendingContext(conversationId, text, options = {}) {
   }
   const dir = resolvePendingContextDir(options);
   if (dir) {
+    if (!isSafePendingDir(dir)) return false;
     const filePath = path.join(dir, key + '.json');
+    if (!isSafePendingFile(filePath, { allowMissing: true })) return false;
     let existing = '';
     try {
       const prev = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -109,13 +134,16 @@ function stashPendingContext(conversationId, text, options = {}) {
     } catch { /* absent or expired */ }
     const combined = existing && existing !== clean ? existing + '\n\n' + clean : clean;
     const bounded = clampContextBytes(combined, maxBytes);
+    let tmp = null;
     try {
       fs.mkdirSync(dir, { recursive: true });
-      const tmp = filePath + '.' + process.pid + '.' + nowMs + '.' + Math.random().toString(16).slice(2, 10) + '.tmp';
+      if (!isSafePendingDir(dir) || !isSafePendingFile(filePath, { allowMissing: true })) return false;
+      tmp = filePath + '.' + process.pid + '.' + nowMs + '.' + Math.random().toString(16).slice(2, 10) + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify({ text: bounded, updatedAt: nowMs }), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, filePath);
       return true;
     } catch {
+      if (tmp) try { fs.unlinkSync(tmp); } catch { /* ignore */ }
       return false;
     }
   }
@@ -141,10 +169,23 @@ function drainPendingContext(conversationId, options = {}) {
   }
   const dir = resolvePendingContextDir(options);
   if (dir) {
+    if (!isSafePendingDir(dir)) return '';
     const filePath = path.join(dir, key + '.json');
+    if (!isSafePendingFile(filePath, { allowMissing: false })) return '';
+    const claimPath = filePath + '.' + process.pid + '.' + nowMs + '.' + Math.random().toString(16).slice(2, 10) + '.claim';
+    try {
+      fs.renameSync(filePath, claimPath);
+    } catch {
+      return '';
+    }
     let parsed = null;
-    try { parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { parsed = null; }
-    try { fs.unlinkSync(filePath); } catch { /* already gone */ }
+    try {
+      parsed = JSON.parse(fs.readFileSync(claimPath, 'utf8'));
+    } catch {
+      parsed = null;
+    } finally {
+      try { fs.unlinkSync(claimPath); } catch { /* already removed */ }
+    }
     if (!parsed || typeof parsed.text !== 'string' || !Number.isFinite(parsed.updatedAt)) return '';
     if (nowMs - parsed.updatedAt > ttlMs) return '';
     return parsed.text.trim();

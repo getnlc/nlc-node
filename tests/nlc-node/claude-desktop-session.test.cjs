@@ -880,4 +880,15 @@ test('inspectSessions clears stale lastStopReason on user/tool_result rows and d
   main = rows.find((r) => !r.isSubagent);
   assert.equal(main.isIdle, true, 'completed Turn 2 with end_turn must return to idle');
   assert.equal(main.isBusy, false);
+
+  // 5) Meta user entry ({ type: 'user', isMeta: true }) after end_turn MUST NOT clear lastStopReason (stays idle)!
+  fs.writeFileSync(mainTranscript, [
+    JSON.stringify({ type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Turn 2 done' }] } }),
+    JSON.stringify({ type: 'user', isMeta: true, timestamp: t2, message: { content: 'system metadata note' } }),
+  ].join('\n') + '\n');
+  session._clearInspectCache();
+  rows = session.inspectSessions({ homeDir: dir, env: {}, now: () => Date.parse(t3), isAlive: () => true });
+  main = rows.find((r) => !r.isSubagent);
+  assert.equal(main.isIdle, true, 'isMeta: true user row after end_turn must keep session idle');
+  assert.equal(main.isBusy, false);
 });

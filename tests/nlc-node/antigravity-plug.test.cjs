@@ -171,4 +171,51 @@ test('fromNodeOutput stashes PreToolUse additionalContext and drains it on PreIn
   assert.deepEqual(mergedTurn0, {
     injectSteps: [{ systemMessage: { systemMessage: 'Stashed before turn 0\n\nCentral turn-0 context' } }],
   });
+
+  // 7) Consume-once atomic drain: second drain returns '' and leaves zero leftover .claim/.tmp files.
+  const atomicDir = path.join(dir, 'atomic');
+  assert.equal(plug.stashPendingContext(CONV_ID, 'once-only-payload', { pendingContextDir: atomicDir }), true);
+  assert.equal(plug.drainPendingContext(CONV_ID, { pendingContextDir: atomicDir }), 'once-only-payload');
+  assert.equal(plug.drainPendingContext(CONV_ID, { pendingContextDir: atomicDir }), '');
+  assert.deepEqual(fs.readdirSync(atomicDir), [], 'atomic drain must clean up claim/tmp files');
+
+  // 8) UTF-8 boundary-safe tail clamping never splits multi-byte CJK/emoji into U+FFFD.
+  const cjk = '你好世界🚀'.repeat(20);
+  assert.equal(plug.stashPendingContext(CONV_ID, cjk, { pendingContextDir: dir, maxBytes: 17 }), true);
+  const clamped = plug.drainPendingContext(CONV_ID, { pendingContextDir: dir });
+  assert.ok(clamped.length > 0 && Buffer.byteLength(clamped, 'utf8') <= 17);
+  assert.equal(clamped.includes('\uFFFD'), false, 'clamped UTF-8 tail must not contain replacement character U+FFFD');
+
+  // 9) Symlink / non-file safety: refuse symlinked directory and non-regular target file without following or deleting.
+  const realTargetDir = path.join(dir, 'real-target');
+  fs.mkdirSync(realTargetDir, { recursive: true });
+  const symlinkDir = path.join(dir, 'link-dir');
+  fs.symlinkSync(realTargetDir, symlinkDir, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(plug.stashPendingContext(CONV_ID, 'must refuse dir symlink', { pendingContextDir: symlinkDir }), false);
+  assert.equal(plug.drainPendingContext(CONV_ID, { pendingContextDir: symlinkDir }), '');
+  assert.deepEqual(fs.readdirSync(realTargetDir), [], 'symlinked dir target must remain untouched');
+
+  // Non-regular target path at <convId>.json (e.g. directory) is refused cleanly with no orphan .tmp files.
+  const nonFileDir = path.join(dir, 'non-file-dir');
+  fs.mkdirSync(path.join(nonFileDir, CONV_ID + '.json'), { recursive: true });
+  assert.equal(plug.stashPendingContext(CONV_ID, 'must refuse non-file target', { pendingContextDir: nonFileDir }), false);
+  assert.equal(plug.drainPendingContext(CONV_ID, { pendingContextDir: nonFileDir }), '');
+  assert.deepEqual(fs.readdirSync(nonFileDir), [CONV_ID + '.json'], 'must not leave orphan .tmp files');
+
+  // File symlink check (when OS permits creating file symlinks).
+  const fileLinkDir = path.join(dir, 'file-link-dir');
+  fs.mkdirSync(fileLinkDir, { recursive: true });
+  const secretFile = path.join(dir, 'outside.json');
+  fs.writeFileSync(secretFile, JSON.stringify({ text: 'secret', updatedAt: Date.now() }));
+  const fileLinkPath = path.join(fileLinkDir, CONV_ID + '.json');
+  let createdFileSymlink = false;
+  try {
+    fs.symlinkSync(secretFile, fileLinkPath, 'file');
+    createdFileSymlink = true;
+  } catch { /* Windows without Developer Mode may disallow file symlinks */ }
+  if (createdFileSymlink) {
+    assert.equal(plug.stashPendingContext(CONV_ID, 'must refuse file symlink', { pendingContextDir: fileLinkDir }), false);
+    assert.equal(plug.drainPendingContext(CONV_ID, { pendingContextDir: fileLinkDir }), '');
+    assert.equal(JSON.parse(fs.readFileSync(secretFile, 'utf8')).text, 'secret', 'symlink target file must stay untouched');
+  }
 });

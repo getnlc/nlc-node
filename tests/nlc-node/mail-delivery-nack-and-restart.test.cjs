@@ -1011,6 +1011,81 @@ test('Boundary G: replayed already-accepted rows re-ACK Central without double-r
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(rings5.length, 0, 'compacted row already in signed.json must NEVER ring doorbell again');
   assert.equal(mail5.installation.state.getEntry(identity(row5)).status, 'accepted');
+
+  // G6: Replayed unsurfaced (memo.json status === 'pending') memo MUST NOT emit a false surfaced-memo ACK,
+  // and MUST still surface normally and re-ACK with its real receipt once surfaced!
+  const base6 = tmpDir(t, 'nlc-reack-g6-');
+  const rowPendingMemo = makeRow(77, { recipientId: AGENT_LIVE, mode: 'memo', cursor: 'cur-96' });
+  const marker6 = markerFor(rowPendingMemo.recipientId, rowPendingMemo.filename, rowPendingMemo.digest);
+  const acks6 = [];
+  let memoSurfacedInHistory = false;
+  const surfacedIso = '2026-12-31T06:40:00.000Z';
+  const node6 = createNodeInstallation({
+    root: base6,
+    credential: {},
+    provider: {
+      admit: () => true,
+      admitNotification: () => true,
+      stream: async function* () { await new Promise(() => {}); },
+      catchUp: async ({ cursor }) => ({ events: [], cursor: cursor || 'cur-96', hasMore: false }),
+      content: async (r) => ({
+        recipientId: r.recipientId,
+        filename: r.filename,
+        digest: r.digest,
+        mode: 'memo',
+        marker: marker6,
+        prompt: 'Memo body\n' + marker6,
+      }),
+      deliveryAck: async (p) => { acks6.push(p); return { ok: true }; },
+      received: async (p) => { acks6.push(p); return { ok: true }; },
+    },
+    directory: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, runtime: 'claude', mailCapabilities: ['agentmail', 'memo'] }],
+    submit: async () => { throw new Error('memo must never call submit'); },
+    observe: async () => (memoSurfacedInHistory
+      ? { agentId: AGENT_LIVE, filename: rowPendingMemo.filename, digest: rowPendingMemo.digest, marker: marker6, receivedAt: surfacedIso, nativeSessionId: SESSION_1 }
+      : null),
+    resolveNaturalIdentity: async () => ({ recipientId: AGENT_LIVE }),
+  });
+  t.after(() => node6.stop().catch(() => {}));
+
+  await node6.installation.handoff('poll', 'push', 1);
+  // Initial ingest & drain stages memo into memo.json (status: 'pending') and marks delivery.json 'accepted'.
+  await node6.installation.receiver.ingest({ events: [rowPendingMemo], cursor: 'cur-96' });
+  await node6.installation.receiver.drain();
+  assert.equal(node6.installation.state.getEntry(identity(rowPendingMemo)).status, 'accepted');
+  assert.equal(node6.installation.memoState.load().memos[identity(rowPendingMemo)].status, 'pending');
+  assert.equal(acks6.length, 0, 'staging an unsurfaced memo must not send surfaced-memo ACK');
+
+  // Central replays the unsurfaced memo -> MUST NOT send a false surfaced-memo ACK!
+  await node6.installation.receiver.ingest({ events: [{ ...rowPendingMemo, eventId: 'ev-77-r1', cursor: 'cur-97' }], cursor: 'cur-97' });
+  await node6.installation.receiver.drain();
+  assert.equal(acks6.length, 0, 'replaying an unsurfaced pending memo must emit 0 false surfaced-memo ACKs');
+  assert.equal(node6.installation.state.getEntry(identity(rowPendingMemo)).status, 'accepted');
+  assert.equal(node6.installation.state.getEntry(identity(rowPendingMemo)).reackOnly, undefined);
+  assert.equal(node6.installation.memoState.load().memos[identity(rowPendingMemo)].status, 'pending', 'memo must remain pending for real surfacing');
+
+  // Now the natural hook surfaces and confirms the memo -> real surfaced-memo ACK is emitted!
+  const surfaced = await node6.installation.memo.surfaceMemos({
+    recipientId: AGENT_LIVE,
+    naturalTurnId: 'turn-1',
+    boundary: 'UserPromptSubmit',
+    nativeContext: { recipientId: AGENT_LIVE },
+  });
+  assert.equal(surfaced.receipts.length, 1);
+  memoSurfacedInHistory = true;
+  await node6.installation.memo.confirmSurface({ row: rowPendingMemo, evidence: null });
+  assert.equal(node6.installation.memoState.load().memos[identity(rowPendingMemo)].status, 'surfaced');
+  assert.equal(acks6.length, 1);
+  assert.equal(acks6[0].state, 'surfaced-memo');
+  assert.equal(acks6[0].receivedAt, surfacedIso);
+
+  // Replay AFTER surfacing (even if native history no longer returns proof) -> re-ACKs using memoEntry.receipt!
+  memoSurfacedInHistory = false;
+  await node6.installation.receiver.ingest({ events: [{ ...rowPendingMemo, eventId: 'ev-77-r2', cursor: 'cur-98' }], cursor: 'cur-98' });
+  await node6.installation.receiver.drain();
+  assert.equal(acks6.length, 2, 'replaying an already-surfaced memo must re-ACK Central');
+  assert.equal(acks6[1].state, 'surfaced-memo');
+  assert.equal(acks6[1].receivedAt, surfacedIso);
 });
 
 // Boundary H: exit-4 / NATIVE_WRITER_BUSY doorbell rings keep rows queued (attemptedAt: null, 0 blocked, 0 NACK)
