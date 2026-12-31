@@ -1212,8 +1212,9 @@ function resolveLanguageServerBinary({
       path.join(local, 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe'),
       path.join(local, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe'),
     );
-    if (env.ProgramFiles) {
-      candidates.push(path.join(env.ProgramFiles, 'Antigravity', 'resources', 'bin', 'language_server.exe'));
+    const programFiles = env.ProgramFiles || env.PROGRAMFILES;
+    if (programFiles) {
+      candidates.push(path.join(programFiles, 'Antigravity', 'resources', 'bin', 'language_server.exe'));
     }
   } else {
     candidates.push(

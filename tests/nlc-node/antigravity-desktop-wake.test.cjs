@@ -1025,3 +1025,79 @@ test('inspectSessions uses GetAllCascadeTrajectories RPC (even with status 3/8 o
   assert.equal(fbC.isIdle, true);
   assert.equal(fbC.sessionStatus, 'idle');
 });
+
+test('Windows antigravity-plug with ProgramFiles env registers all discovered agents on real Doorbell and resolves language_server.exe via ProgramFiles or PROGRAMFILES', (t) => {
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const pfDir = path.join(dir, 'Program Files');
+  const localAppData = path.join(dir, 'AppData', 'Local');
+  const lsBin = path.join(pfDir, 'Antigravity', 'resources', 'bin', 'language_server.exe');
+  fs.mkdirSync(path.dirname(lsBin), { recursive: true });
+  fs.writeFileSync(lsBin, 'fake-ls-binary');
+
+  // Seed two switched-on Antigravity agents with conversation DBs.
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.writeFileSync(path.join(convDir, A + '.db'), '');
+  fs.writeFileSync(path.join(convDir, B + '.db'), '');
+  registrations(dir, [[A, reg(A)], [B, reg(B)]]);
+
+  // 1) End-to-end Windows env with mixed-case ProgramFiles + SystemRoot -> antigravity-plug -> createDesktopAgentSync -> real createDoorbell.
+  const winEnv = {
+    PATH: path.dirname(process.execPath),
+    ProgramFiles: pfDir,
+    SystemRoot: 'C:\\Windows',
+    LOCALAPPDATA: localAppData,
+    USERPROFILE: dir,
+  };
+  const doorbell = createDoorbell({ stateRoot });
+  const errors = [];
+  const sync = createDesktopAgentSync({
+    doorbell,
+    homeDir: dir,
+    env: winEnv,
+    platform: 'win32',
+    plugsDirs: [PLUGS],
+    stateRoot,
+    windowMs: 0,
+    onRegisterError: (rec) => errors.push(rec),
+  });
+  sync.sync();
+
+  const registered = doorbell.list().filter((e) => e.plug === 'antigravity').map((e) => e.agentId).sort();
+  assert.deepEqual(registered, [A, B].sort(), 'all discovered Windows Antigravity agents must register cleanly on Doorbell');
+  assert.deepEqual(errors, [], 'zero registration errors expected');
+  assert.deepEqual(sync.registrationErrors(), [], 'registrationErrors() must be empty');
+
+  // 2) Verify antigravity-plug desktopAgents propagates ProgramFiles / PROGRAMFILES into wakeEnv cleanly,
+  //    and findWakeRunner finds node.exe under PROGRAMFILES\nodejs when PATH is empty.
+  const nodeDir = path.join(pfDir, 'nodejs');
+  fs.mkdirSync(nodeDir, { recursive: true });
+  const fakeNodeExe = path.join(nodeDir, 'node.exe');
+  fs.writeFileSync(fakeNodeExe, 'fake-node');
+  const rowsFromUpper = plug.desktop.agents({
+    homeDir: dir,
+    platform: 'win32',
+    env: { PATH: '', NLC_WAKE_NODE_PLACES: '', PROGRAMFILES: pfDir },
+    stateRoot,
+  });
+  assert.equal(rowsFromUpper.length, 2, 'PROGRAMFILES must locate node.exe and list all agents');
+  assert.equal(rowsFromUpper[0].command, fakeNodeExe);
+  assert.equal(rowsFromUpper[0].env.PROGRAMFILES, pfDir);
+
+  // 3) Verify resolveLanguageServerBinary finds language_server.exe via either ProgramFiles or PROGRAMFILES on win32.
+  const viaMixed = wakeModule.resolveLanguageServerBinary({
+    homeDir: dir,
+    platform: 'win32',
+    env: { LOCALAPPDATA: localAppData, ProgramFiles: pfDir },
+  });
+  assert.equal(viaMixed, lsBin, 'resolveLanguageServerBinary must locate language_server.exe via ProgramFiles');
+
+  const viaUpper = wakeModule.resolveLanguageServerBinary({
+    homeDir: dir,
+    platform: 'win32',
+    env: { LOCALAPPDATA: localAppData, PROGRAMFILES: pfDir },
+  });
+  assert.equal(viaUpper, lsBin, 'resolveLanguageServerBinary must locate language_server.exe via PROGRAMFILES');
+});

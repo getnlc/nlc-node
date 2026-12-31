@@ -264,7 +264,8 @@ function findNodeProgram({ env = process.env, platform = process.platform } = {}
   if (typeof env.NLC_WAKE_NODE === 'string' && env.NLC_WAKE_NODE) return path.isAbsolute(env.NLC_WAKE_NODE) && fs.existsSync(env.NLC_WAKE_NODE) ? env.NLC_WAKE_NODE : null;
   const name = platform === 'win32' ? 'node.exe' : 'node';
   const folders = String(env.PATH || env.Path || '').split(platform === 'win32' ? ';' : ':').filter(Boolean);
-  if (platform === 'win32' && env.ProgramFiles) folders.push(path.join(env.ProgramFiles, 'nodejs'));
+  const programFiles = env.ProgramFiles || env.PROGRAMFILES;
+  if (platform === 'win32' && programFiles) folders.push(path.join(programFiles, 'nodejs'));
   for (const folder of folders) { const file = path.join(folder, name); try { if (path.isAbsolute(file) && fs.statSync(file).isFile()) return file; } catch { /* not here */ } }
   return null;
 }

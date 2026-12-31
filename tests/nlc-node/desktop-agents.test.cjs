@@ -124,3 +124,140 @@ test('doorbell.register preserves registeredAt across active-window switches and
   const afterUnregister = doorbell.list().find((e) => e.agentId === A);
   assert.notEqual(afterUnregister.registeredAt, firstRegisteredAt, 're-registering after unregister must get a fresh registeredAt');
 });
+
+test('doorbell.register accepts mixed-case Windows env var names and still rejects invalid names', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-doorbell-env-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  const doorbell = createDoorbell({ stateRoot: base });
+
+  const validEnv = {
+    ProgramFiles: 'C:\\Program Files',
+    SystemRoot: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    _LOCAL_FLAG: '1',
+    UPPER_123: 'ok',
+  };
+  const res = doorbell.register({
+    agentId: A,
+    command: process.execPath,
+    plug: 'fake',
+    sessionId: 's-env',
+    env: validEnv,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(doorbell.registered(A), true);
+  const persisted = JSON.parse(fs.readFileSync(path.join(base, 'doorbell.json'), 'utf8')).agents[A];
+  assert.deepEqual(persisted.env, validEnv);
+
+  for (const badName of ['', '1BAD', 'BAD=NAME', 'ProgramFiles(x86)', 'BAD-NAME', 'BAD NAME', 'A'.repeat(65)]) {
+    assert.throws(
+      () => doorbell.register({
+        agentId: B,
+        command: process.execPath,
+        plug: 'fake',
+        env: { [badName]: 'val' },
+      }),
+      /Doorbell env must be an object of NAME: text pairs/,
+      `invalid env name ${JSON.stringify(badName)} must be rejected`,
+    );
+  }
+});
+
+test('createDesktopAgentSync surfaces doorbell.register failures via onRegisterError, deduped console.error, and registrationErrors(), and clears on recovery', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-regerr-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const plugs = path.join(base, 'plugs');
+  const stateRoot = path.join(base, 'state');
+  const specFile = path.join(base, 'agent-spec.json');
+  fs.mkdirSync(plugs);
+  fs.mkdirSync(stateRoot);
+
+  fs.writeFileSync(
+    path.join(plugs, 'flaky-plug.cjs'),
+    'const fs=require("node:fs");module.exports={desktop:{agents:()=>JSON.parse(fs.readFileSync(' + JSON.stringify(specFile) + ',"utf8"))}};',
+  );
+
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  const { createDesktopAgentSync } = require('../../lib/nlc-node/desktop-agents.cjs');
+
+  // No-doorbell sync exposes empty registrationErrors().
+  const noopSync = createDesktopAgentSync();
+  assert.equal(typeof noopSync.registrationErrors, 'function');
+  assert.deepEqual(noopSync.registrationErrors(), []);
+
+  let fakeNow = 1000;
+  const doorbell = createDoorbell({ stateRoot, now: () => fakeNow });
+  const callbackRecords = [];
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => { logged.push(args.join(' ')); };
+  t.after(() => { console.error = origConsoleError; });
+
+  const sync = createDesktopAgentSync({
+    doorbell,
+    homeDir: base,
+    env: {},
+    plugsDirs: [plugs],
+    stateRoot,
+    now: () => fakeNow,
+    windowMs: 0,
+    onRegisterError: (rec) => callbackRecords.push(rec),
+  });
+
+  // 1) Invalid env name causes doorbell.register() to throw; sync must surface it instead of swallowing silently.
+  fs.writeFileSync(specFile, JSON.stringify([
+    { agentId: A, sessionId: 's-a', command: process.execPath, env: { 'BAD=NAME': 'x' } },
+  ]));
+  sync.sync();
+  assert.equal(doorbell.list().length, 0);
+  assert.equal(callbackRecords.length, 1);
+  assert.equal(callbackRecords[0].agentId, A);
+  assert.equal(callbackRecords[0].plug, 'flaky');
+  assert.match(callbackRecords[0].message, /Doorbell env/);
+  assert.equal(callbackRecords[0].at, 1000);
+  assert.equal(logged.length, 1, 'first failure must emit a console.error warning');
+  assert.match(logged[0], new RegExp(A));
+  assert.equal(sync.registrationErrors().length, 1);
+  assert.equal(sync.registrationErrors()[0].agentId, A);
+
+  // 2) Repeated sync with the exact same failure must NOT spam console.error.
+  fakeNow = 6000;
+  sync.sync();
+  assert.equal(logged.length, 1, 'repeated identical failure must be deduplicated on console.error');
+  assert.equal(sync.registrationErrors().length, 1);
+
+  // 3) Failure with a DIFFERENT error message for the same agent must log again.
+  fakeNow = 11000;
+  fs.writeFileSync(specFile, JSON.stringify([
+    { agentId: A, sessionId: 's-a', command: 'relative-not-absolute', env: {} },
+  ]));
+  sync.sync();
+  assert.equal(logged.length, 2, 'changed error message must emit a new console.error warning');
+  assert.match(sync.registrationErrors()[0].message, /absolute path/);
+
+  // 4) Once registration succeeds, the recorded error is cleared.
+  fakeNow = 16000;
+  fs.writeFileSync(specFile, JSON.stringify([
+    { agentId: A, sessionId: 's-a', command: process.execPath, env: { ProgramFiles: 'C:\\Program Files' } },
+  ]));
+  sync.sync();
+  assert.equal(doorbell.list().length, 1);
+  assert.deepEqual(sync.registrationErrors(), [], 'registrationErrors must clear once registration succeeds');
+
+  // 5) Error for an agent that disappears from a succeeded plug is also cleared.
+  fakeNow = 21000;
+  fs.writeFileSync(specFile, JSON.stringify([
+    { agentId: A, sessionId: 's-a', command: process.execPath, env: {} },
+    { agentId: B, sessionId: 's-b', command: process.execPath, env: { '1BAD': 'x' } },
+  ]));
+  sync.sync();
+  assert.equal(sync.registrationErrors().length, 1);
+  assert.equal(sync.registrationErrors()[0].agentId, B);
+  fakeNow = 26000;
+  fs.writeFileSync(specFile, JSON.stringify([
+    { agentId: A, sessionId: 's-a', command: process.execPath, env: {} },
+  ]));
+  sync.sync();
+  assert.deepEqual(sync.registrationErrors(), [], 'registrationErrors must clear when agent is no longer listed by succeeded plug');
+});
