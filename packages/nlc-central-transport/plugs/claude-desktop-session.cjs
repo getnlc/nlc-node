@@ -1478,6 +1478,7 @@ function parseClaudeTranscriptFile(filePath, platform = process.platform) {
         recentToolCalls.push(call);
       }
     } else if (obj.type === 'user' && obj.message && typeof obj.message === 'object') {
+      if (obj.isMeta !== true) lastStopReason = null;
       const blocks = Array.isArray(obj.message.content) ? obj.message.content : [];
       for (const block of blocks) {
         if (!block || block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
@@ -1678,7 +1679,8 @@ function inspectSessions({
     }
 
     const mainOpen = parsedMain ? parsedMain.openToolCall : null;
-    const mainIdle = record.status === 'idle' || (!mainOpen && parsedMain && parsedMain.lastStopReason === 'end_turn');
+    const mainIdle = record.status === 'idle'
+      || (record.status !== 'busy' && !mainOpen && Boolean(parsedMain && (parsedMain.lastStopReason === 'end_turn' || parsedMain.lastStopReason === 'stop_sequence')));
     const mainBusy = !mainIdle;
     const waitingOnActiveChildSubagent = Boolean(
       mainOpen && CLAUDE_DELEGATION_TOOLS.has(mainOpen.name) && hasHealthyActiveChild,

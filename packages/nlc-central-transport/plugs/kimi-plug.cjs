@@ -81,14 +81,78 @@ const driver = createRuntimeDriver({
   discover(ctx = {}) {
     return desktopAgents(ctx).map((row) => ({ ...row, runtime: 'kimi' }));
   },
-  async inspect({ homeDir = os.homedir(), env = process.env, agentId, sessionId, receiptFile } = {}) {
+  async inspect({ homeDir = os.homedir(), env = process.env, agentId, sessionId, receiptFile, reader, stateFile } = {}) {
     const wakeMod = require('./kimi-desktop-wake.cjs');
     const listed = wakeMod.listAgents({ homeDir, env });
     const matched = listed.find((row) => (agentId && row.agentId === agentId) || (sessionId && row.sessionId === sessionId)) || null;
     if (!matched) return null;
     const targetFile = receiptFile || matched.receiptFile || null;
-    const alive = Boolean(!targetFile || fs.existsSync(targetFile));
-    return normalizeInspectResult({ alive, busy: false, idle: alive });
+    let resolvedReader = reader || null;
+    if (!resolvedReader) {
+      try { resolvedReader = require(path.join(wakeMod.readerDirOf({ homeDir, env }), 'kimi.cjs')); }
+      catch { resolvedReader = null; }
+    }
+    if (!resolvedReader) {
+      if (targetFile && !fs.existsSync(targetFile)) {
+        return normalizeInspectResult({ alive: false, busy: false, idle: false });
+      }
+      return null;
+    }
+    if (typeof resolvedReader.readState === 'function') {
+      try {
+        const st = resolvedReader.readState(stateFile);
+        const lifecycle = st && (st.state ? st.state.lifecycleStatus : st.lifecycleStatus);
+        if (lifecycle === 'stopped') {
+          return normalizeInspectResult({ alive: false, busy: false, idle: false });
+        }
+      } catch (err) {
+        if (err && err.code === 'LOCAL_NO_ROUTE') {
+          return normalizeInspectResult({ alive: false, busy: false, idle: false });
+        }
+        return null;
+      }
+    }
+    let conv = null;
+    if (typeof resolvedReader.binding === 'function') {
+      try {
+        conv = await resolvedReader.binding(matched.agentId, {
+          registrations: wakeMod.bindingsDir({ homeDir, env }),
+          ...(stateFile ? { stateFile } : {}),
+        });
+      } catch (err) {
+        const code = err && err.code;
+        if (code === 'LOCAL_NO_ROUTE' || code === 'LOCAL_RECIPIENT_DISABLED') {
+          return normalizeInspectResult({ alive: false, busy: false, idle: false });
+        }
+        return null;
+      }
+    }
+    if (!conv) return null;
+    let busy = false;
+    if (typeof resolvedReader.activeTurn === 'function') {
+      try {
+        busy = Boolean(resolvedReader.activeTurn(conv, stateFile ? { stateFile } : {}));
+      } catch (err) {
+        if (err && err.code === 'LOCAL_NO_ROUTE') {
+          return normalizeInspectResult({ alive: false, busy: false, idle: false });
+        }
+        return null;
+      }
+    } else if (typeof resolvedReader.readState === 'function') {
+      try {
+        const st = resolvedReader.readState(stateFile);
+        const turns = (st && st.state && Array.isArray(st.state.activeKernelTurns))
+          ? st.state.activeKernelTurns
+          : (st && Array.isArray(st.activeKernelTurns) ? st.activeKernelTurns : []);
+        busy = Boolean(turns.some((t) => t && conv.kernelSessionId && t.kernelSessionId === conv.kernelSessionId));
+      } catch (err) {
+        if (err && err.code === 'LOCAL_NO_ROUTE') {
+          return normalizeInspectResult({ alive: false, busy: false, idle: false });
+        }
+        return null;
+      }
+    }
+    return normalizeInspectResult({ alive: true, busy, idle: !busy });
   },
   async wake(packet, ctx = {}) {
     return require('./kimi-desktop-wake.cjs').wake({ packet, ...ctx });

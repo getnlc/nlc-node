@@ -268,3 +268,110 @@ module.exports = {
   assert.equal(run('not-json').status, 2);
   assert.equal(run(JSON.stringify({ agentId: A, message: 'uncertain' })).status, 3);
 });
+
+test('kimi driver.inspect reports live activeTurn/activeKernelTurns busy, idle, stopped/LOCAL_NO_ROUTE offline, and indeterminate null on timeout or missing reader', async (t) => {
+  const dir = home(t);
+  const wire = path.join(dir, 'wire.jsonl');
+  fs.writeFileSync(wire, '');
+  registrations(dir, [[A, reg(A, { kernelRecordsPath: wire })]]);
+
+  // 1) Active turn via activeKernelTurns matching kernelSessionId -> busy: true, idle: false!
+  const busyByState = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => ({ state: { lifecycleStatus: 'running', activeKernelTurns: [{ kernelSessionId: 'ks-1' }] } }),
+      binding: async () => ({ agentId: A, conversationId: A, kernelSessionId: 'ks-1' }),
+    },
+  });
+  assert.deepEqual(busyByState, { alive: true, busy: true, idle: false, status: 'busy' });
+
+  // 2) Active turn via reader.activeTurn(conv) -> busy: true, idle: false!
+  const busyByFn = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => ({ state: { lifecycleStatus: 'running', activeKernelTurns: [] } }),
+      binding: async () => ({ agentId: A, conversationId: A, kernelSessionId: 'ks-2' }),
+      activeTurn: (conv) => conv.kernelSessionId === 'ks-2',
+    },
+  });
+  assert.deepEqual(busyByFn, { alive: true, busy: true, idle: false, status: 'busy' });
+
+  // 3) Idle live conversation -> busy: false, idle: true!
+  const idleLive = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => ({ state: { lifecycleStatus: 'running', activeKernelTurns: [] } }),
+      binding: async () => ({ agentId: A, conversationId: A, kernelSessionId: 'ks-3' }),
+      activeTurn: () => false,
+    },
+  });
+  assert.deepEqual(idleLive, { alive: true, busy: false, idle: true, status: 'idle' });
+
+  // 4) Stopped app / LOCAL_NO_ROUTE -> alive: false (offline)!
+  const stoppedState = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => ({ state: { lifecycleStatus: 'stopped' } }),
+      binding: async () => { throw new Error('should not query binding when stopped'); },
+    },
+  });
+  assert.deepEqual(stoppedState, { alive: false, busy: false, idle: false, status: 'offline' });
+
+  const noRouteState = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => { throw Object.assign(new Error('not running'), { code: 'LOCAL_NO_ROUTE' }); },
+    },
+  });
+  assert.deepEqual(noRouteState, { alive: false, busy: false, idle: false, status: 'offline' });
+
+  const noRouteBinding = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => ({ state: { lifecycleStatus: 'running' } }),
+      binding: async () => { throw Object.assign(new Error('gone'), { code: 'LOCAL_NO_ROUTE' }); },
+    },
+  });
+  assert.deepEqual(noRouteBinding, { alive: false, busy: false, idle: false, status: 'offline' });
+
+  // 5) Transient control timeout -> null (indeterminate, never false idle or offline)!
+  const transientTimeout = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: {},
+    agentId: A,
+    reader: {
+      readState: () => ({ state: { lifecycleStatus: 'running' } }),
+      binding: async () => { throw Object.assign(new Error('control timeout'), { code: 'KIMI_CONTROL_TIMEOUT' }); },
+    },
+  });
+  assert.equal(transientTimeout, null);
+
+  // 6) Reader absent: existing receipt file returns null (indeterminate), missing explicit receipt file returns offline.
+  const noReaderExisting = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: { NLC_KIMI_READER_DIR: path.join(dir, 'no-reader') },
+    agentId: A,
+    receiptFile: wire,
+  });
+  assert.equal(noReaderExisting, null);
+
+  const noReaderMissing = await plug.desktop.driver.inspect({
+    homeDir: dir,
+    env: { NLC_KIMI_READER_DIR: path.join(dir, 'no-reader') },
+    agentId: A,
+    receiptFile: path.join(dir, 'missing-wire.jsonl'),
+  });
+  assert.deepEqual(noReaderMissing, { alive: false, busy: false, idle: false, status: 'offline' });
+});

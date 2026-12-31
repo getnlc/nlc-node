@@ -797,3 +797,87 @@ test('fetchSessionBindings multi-profile 401 fallback, working-cred memory, 403 
     assert.deepEqual(seenCredEnv, ['Bearer explicit-env-tok'], 'explicit NLC_CENTRAL_CREDENTIAL_DIR must take priority over cached auto-discovered profile');
   }
 });
+
+test('inspectSessions clears stale lastStopReason on user/tool_result rows and does not let stale end_turn override record.status === busy', (t) => {
+  session._clearInspectCache();
+  const dir = workspace(t);
+  const socketPath = socketPathIn(dir);
+  const projDir = path.join(dir, '.claude', 'projects', 'busy-reset-test');
+  const subDir = path.join(projDir, SESSION, 'subagents');
+  fs.mkdirSync(subDir, { recursive: true });
+  const mainTranscript = path.join(projDir, SESSION + '.jsonl');
+  const subTranscript = path.join(subDir, 'agent-worker-1.jsonl');
+  const t1 = '2026-12-28T10:00:00.000Z';
+  const t2 = '2026-12-28T10:01:00.000Z';
+  const t3 = '2026-12-28T10:02:00.000Z';
+
+  const writeSession = (status) => {
+    const sessionsDir = path.join(dir, '.claude', 'sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionsDir, process.pid + '.json'), JSON.stringify({
+      pid: process.pid,
+      sessionId: SESSION,
+      cwd: dir,
+      startedAt: Date.now(),
+      entrypoint: 'claude-desktop',
+      messagingSocketPath: socketPath,
+      transcriptPath: mainTranscript,
+      ...(status !== undefined ? { status } : {}),
+    }));
+  };
+
+  // 1) Turn 1 assistant (end_turn) -> Turn 2 user prompt -> busy on both main (no explicit status) and subagent!
+  writeSession(undefined);
+  fs.writeFileSync(mainTranscript, [
+    JSON.stringify({ type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done turn 1' }] } }),
+    JSON.stringify({ type: 'user', timestamp: t2, message: { content: 'Start turn 2' } }),
+  ].join('\n') + '\n');
+  fs.writeFileSync(subTranscript, [
+    JSON.stringify({ type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Sub turn 1' }] } }),
+    JSON.stringify({ type: 'user', timestamp: t2, message: { content: 'Sub turn 2' } }),
+  ].join('\n') + '\n');
+  session._clearInspectCache();
+  let rows = session.inspectSessions({ homeDir: dir, env: {}, now: () => Date.parse(t3), isAlive: () => true });
+  let main = rows.find((r) => !r.isSubagent);
+  let sub = rows.find((r) => r.isSubagent);
+  assert.equal(main.isBusy, true, 'main session with Turn 2 user prompt after Turn 1 end_turn must be busy');
+  assert.equal(main.isIdle, false);
+  assert.equal(sub.isBusy, true, 'subagent with Turn 2 user prompt after Turn 1 end_turn must be busy');
+  assert.equal(sub.isIdle, false);
+
+  // 2) assistant (tool_use) -> user (tool_result) with no follow-up assistant yet -> busy!
+  fs.writeFileSync(mainTranscript, [
+    JSON.stringify({ type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Earlier turn' }] } }),
+    JSON.stringify({ type: 'assistant', timestamp: t2, message: { stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu-1', name: 'Read', input: { file_path: 'a.js' } }] } }),
+    JSON.stringify({ type: 'user', timestamp: t2, message: { content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'ok' }] } }),
+  ].join('\n') + '\n');
+  session._clearInspectCache();
+  rows = session.inspectSessions({ homeDir: dir, env: {}, now: () => Date.parse(t3), isAlive: () => true });
+  main = rows.find((r) => !r.isSubagent);
+  assert.equal(main.isBusy, true, 'tool_result awaiting assistant reply must be busy');
+  assert.equal(main.isIdle, false);
+
+  // 3) record.status === 'busy' with prior Turn 1 end_turn transcript -> MUST remain busy!
+  writeSession('busy');
+  fs.writeFileSync(mainTranscript, [
+    JSON.stringify({ type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Turn 1 done' }] } }),
+  ].join('\n') + '\n');
+  session._clearInspectCache();
+  rows = session.inspectSessions({ homeDir: dir, env: {}, now: () => Date.parse(t3), isAlive: () => true });
+  main = rows.find((r) => !r.isSubagent);
+  assert.equal(main.isBusy, true, 'explicit record.status === busy must NOT be overridden by stale transcript end_turn');
+  assert.equal(main.isIdle, false);
+
+  // 4) Turn 2 completes with assistant (stop_reason: 'end_turn') and status is no longer busy -> returns to idle!
+  writeSession(undefined);
+  fs.writeFileSync(mainTranscript, [
+    JSON.stringify({ type: 'assistant', timestamp: t1, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Turn 1 done' }] } }),
+    JSON.stringify({ type: 'user', timestamp: t2, message: { content: 'Turn 2 prompt' } }),
+    JSON.stringify({ type: 'assistant', timestamp: t3, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Turn 2 done' }] } }),
+  ].join('\n') + '\n');
+  session._clearInspectCache();
+  rows = session.inspectSessions({ homeDir: dir, env: {}, now: () => Date.parse(t3), isAlive: () => true });
+  main = rows.find((r) => !r.isSubagent);
+  assert.equal(main.isIdle, true, 'completed Turn 2 with end_turn must return to idle');
+  assert.equal(main.isBusy, false);
+});

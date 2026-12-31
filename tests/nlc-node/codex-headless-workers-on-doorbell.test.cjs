@@ -71,3 +71,31 @@ test('registration only accepts a rollout belonging to the enrolled worker and p
   await assert.rejects(request(),error=>error.status===400);
   assert.equal(saved().sessionId,W);
 });
+
+test('codex-headless-wake exits with BUSY_EXIT_CODE (4) and NATIVE_WRITER_BUSY when worker is busy', async (t) => {
+  const { spawnSync } = require('node:child_process');
+  const wakeMod = require(path.join(PLUGS, 'codex-headless-wake.cjs'));
+  assert.equal(wakeMod.BUSY_EXIT_CODE, 4);
+
+  const hooks = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-node-hooks-busy-'));
+  t.after(() => fs.rmSync(hooks, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(hooks, 'nlc-agentmail-desktop-ingress.cjs'),
+    'module.exports={async launchHeadless(){throw Object.assign(new Error("worker already running; mail remains queued"),{code:"NATIVE_WRITER_BUSY"});}};',
+  );
+
+  await assert.rejects(
+    wakeMod.wake({ packet: { agentId: W, message: 'queued work' }, hooksDir: hooks }),
+    (err) => err.code === 'NATIVE_WRITER_BUSY' && err.notSubmitted === true && err.busy === true,
+  );
+
+  const res = spawnSync(process.execPath, [path.join(PLUGS, 'codex-headless-wake.cjs')], {
+    input: JSON.stringify({ agentId: W, message: 'queued work' }),
+    encoding: 'utf8',
+    env: { ...process.env, NLC_DESKTOP_HOOKS_DIR: hooks },
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(res.status, 4, 'CLI exit code must be 4 (BUSY_EXIT_CODE)');
+  assert.match(res.stderr, /NATIVE_WRITER_BUSY/);
+});

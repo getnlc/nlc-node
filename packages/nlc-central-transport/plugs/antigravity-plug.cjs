@@ -55,13 +55,125 @@ function toNodeEvent(nativeEventName, nativeInput = {}) {
   return { port, input: base, host: conversationId ? { NLC_AGENT_ID: conversationId, NLC_SESSION_ID: conversationId } : {} };
 }
 
-function fromNodeOutput(nativeEventName, shared = {}, nativeInput = {}) {
+const PENDING_CONTEXT_TTL_MS = 5 * 60 * 1000;
+const PENDING_CONTEXT_MAX_BYTES = 32 * 1024;
+const PENDING_CONTEXT_MAX_MEM = 256;
+const SAFE_CONV_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const inMemoryPendingContext = new Map();
+
+function safeConvKey(conversationId) {
+  if (typeof conversationId !== 'string') return '';
+  const trimmed = conversationId.trim();
+  if (!trimmed || trimmed.includes('..') || !SAFE_CONV_KEY.test(trimmed)) return '';
+  return trimmed;
+}
+
+function clampContextBytes(text, maxBytes = PENDING_CONTEXT_MAX_BYTES) {
+  const str = String(text || '').trim();
+  if (!str) return '';
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return str;
+  return buf.subarray(buf.length - maxBytes).toString('utf8').trim();
+}
+
+function resolvePendingContextDir(options = {}) {
+  if (options && typeof options.pendingContextDir === 'string' && options.pendingContextDir.trim()) {
+    return options.pendingContextDir.trim();
+  }
+  if (options && typeof options.artifactDirectoryPath === 'string' && options.artifactDirectoryPath.trim()) {
+    return path.join(options.artifactDirectoryPath.trim(), '.nlc-pending-context');
+  }
+  return null;
+}
+
+function stashPendingContext(conversationId, text, options = {}) {
+  const key = safeConvKey(conversationId);
+  const clean = typeof text === 'string' ? text.trim() : '';
+  if (!key || !clean) return false;
+  const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : PENDING_CONTEXT_TTL_MS;
+  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : PENDING_CONTEXT_MAX_BYTES;
+  if (options.pendingContextStore && typeof options.pendingContextStore.stash === 'function') {
+    options.pendingContextStore.stash(key, clampContextBytes(clean, maxBytes));
+    return true;
+  }
+  const dir = resolvePendingContextDir(options);
+  if (dir) {
+    const filePath = path.join(dir, key + '.json');
+    let existing = '';
+    try {
+      const prev = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (prev && typeof prev.text === 'string' && Number.isFinite(prev.updatedAt) && nowMs - prev.updatedAt <= ttlMs) {
+        existing = prev.text.trim();
+      }
+    } catch { /* absent or expired */ }
+    const combined = existing && existing !== clean ? existing + '\n\n' + clean : clean;
+    const bounded = clampContextBytes(combined, maxBytes);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = filePath + '.' + process.pid + '.' + nowMs + '.' + Math.random().toString(16).slice(2, 10) + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify({ text: bounded, updatedAt: nowMs }), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const prev = inMemoryPendingContext.get(key);
+  const existing = prev && Number.isFinite(prev.updatedAt) && nowMs - prev.updatedAt <= ttlMs ? prev.text : '';
+  const combined = existing && existing !== clean ? existing + '\n\n' + clean : clean;
+  const bounded = clampContextBytes(combined, maxBytes);
+  if (!inMemoryPendingContext.has(key) && inMemoryPendingContext.size >= PENDING_CONTEXT_MAX_MEM) {
+    inMemoryPendingContext.delete(inMemoryPendingContext.keys().next().value);
+  }
+  inMemoryPendingContext.set(key, { text: bounded, updatedAt: nowMs });
+  return true;
+}
+
+function drainPendingContext(conversationId, options = {}) {
+  const key = safeConvKey(conversationId);
+  if (!key) return '';
+  const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs > 0 ? options.ttlMs : PENDING_CONTEXT_TTL_MS;
+  if (options.pendingContextStore && typeof options.pendingContextStore.drain === 'function') {
+    const val = options.pendingContextStore.drain(key);
+    return typeof val === 'string' ? val.trim() : '';
+  }
+  const dir = resolvePendingContextDir(options);
+  if (dir) {
+    const filePath = path.join(dir, key + '.json');
+    let parsed = null;
+    try { parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { parsed = null; }
+    try { fs.unlinkSync(filePath); } catch { /* already gone */ }
+    if (!parsed || typeof parsed.text !== 'string' || !Number.isFinite(parsed.updatedAt)) return '';
+    if (nowMs - parsed.updatedAt > ttlMs) return '';
+    return parsed.text.trim();
+  }
+  const prev = inMemoryPendingContext.get(key);
+  inMemoryPendingContext.delete(key);
+  if (!prev || typeof prev.text !== 'string' || !Number.isFinite(prev.updatedAt)) return '';
+  if (nowMs - prev.updatedAt > ttlMs) return '';
+  return prev.text.trim();
+}
+
+function fromNodeOutput(nativeEventName, shared = {}, nativeInput = {}, options = {}) {
   const port = NATIVE_TO_PORT[String(nativeEventName || '').trim()];
   const out = shared && typeof shared === 'object' ? shared : {};
   const specific = out.hookSpecificOutput && typeof out.hookSpecificOutput === 'object' ? out.hookSpecificOutput : {};
+  const convId = String((nativeInput && (nativeInput.conversationId || nativeInput.session_id)) || '').trim();
+  const storeOpts = {
+    ...options,
+    ...(nativeInput && typeof nativeInput.artifactDirectoryPath === 'string' && nativeInput.artifactDirectoryPath
+      ? { artifactDirectoryPath: nativeInput.artifactDirectoryPath }
+      : {}),
+  };
+  const ownText = String(specific.additionalContext || out.additionalContext || out.systemMessage || '').trim();
   if (port === 'PreToolUse') {
     if (specific.permissionDecision === 'deny') {
       return { decision: 'deny', ...(specific.permissionDecisionReason ? { reason: specific.permissionDecisionReason } : {}) };
+    }
+    if (ownText && convId) {
+      stashPendingContext(convId, ownText, storeOpts);
     }
     return { decision: 'allow' };
   }
@@ -69,11 +181,17 @@ function fromNodeOutput(nativeEventName, shared = {}, nativeInput = {}) {
     if (out.decision === 'block') return { decision: 'continue', ...(out.reason ? { reason: out.reason } : {}) };
     return { decision: 'allow' };
   }
-  if (port === 'UserPromptSubmit' && typeof nativeInput.invocationNum === 'number' && nativeInput.invocationNum !== 0) {
-    return {};
+  if (port === 'UserPromptSubmit') {
+    const drained = convId ? drainPendingContext(convId, storeOpts) : '';
+    const isFollowUp = typeof nativeInput.invocationNum === 'number' && nativeInput.invocationNum !== 0;
+    const allowOwn = !isFollowUp || out.midTurn === true || specific.midTurn === true;
+    const parts = [];
+    if (drained) parts.push(drained);
+    if (allowOwn && ownText && ownText !== drained) parts.push(ownText);
+    const combined = parts.join('\n\n').trim();
+    return combined ? { injectSteps: [{ systemMessage: { systemMessage: combined } }] } : {};
   }
-  const text = String(specific.additionalContext || out.additionalContext || '').trim();
-  return text ? { injectSteps: [{ systemMessage: { systemMessage: text } }] } : {};
+  return ownText ? { injectSteps: [{ systemMessage: { systemMessage: ownText } }] } : {};
 }
 
 function findNodeProgram({ env = process.env, platform = process.platform } = {}) {
@@ -222,6 +340,8 @@ module.exports = {
   NATIVE_TO_PORT,
   toNodeEvent,
   fromNodeOutput,
+  stashPendingContext,
+  drainPendingContext,
   deliverPort: (opts) => deliverPort({ ...opts, plug: 'antigravity' }),
   ringDoorbell,
 };

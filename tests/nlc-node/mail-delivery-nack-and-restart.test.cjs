@@ -1012,3 +1012,166 @@ test('Boundary G: replayed already-accepted rows re-ACK Central without double-r
   assert.equal(rings5.length, 0, 'compacted row already in signed.json must NEVER ring doorbell again');
   assert.equal(mail5.installation.state.getEntry(identity(row5)).status, 'accepted');
 });
+
+// Boundary H: exit-4 / NATIVE_WRITER_BUSY doorbell rings keep rows queued (attemptedAt: null, 0 blocked, 0 NACK)
+// and retry cleanly with backoff until the headless worker becomes free.
+test('Boundary H: NATIVE_WRITER_BUSY (exit 4) emits 0 blocked and 0 delivery-nack, keeps attemptedAt null, and delivers on retry', async (t) => {
+  const base = tmpDir(t, 'nlc-mail-busy-h-');
+  const plugsDir = path.join(base, 'plugs');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugsDir, 'mockrt-plug.cjs'),
+    'module.exports = { desktop: { receivedInput: (row, marker) => typeof row.text === "string" && row.text.includes(marker) } };',
+  );
+  const receiptFile = path.join(base, 'receipt.jsonl');
+  fs.writeFileSync(receiptFile, '');
+  const stateRoot = path.join(base, 'state');
+  const bell = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const row = makeRow(81, { recipientId: AGENT_LIVE, cursor: 'cur-81' });
+  const expectedMarker = markerFor(row.recipientId, row.filename, row.digest);
+
+  let ringCount = 0;
+  const fx = makeFakeProvider({
+    catchUpPages: [],
+    streamPages: [{ events: [row], cursor: 'cur-81' }],
+  });
+  const mail = createNodeMail({
+    stateRoot,
+    credential: {},
+    provider: fx.provider,
+    plugsDirs: [plugsDir],
+    watchDebounceMs: 10,
+    receiverOptions: { retryMs: 25 },
+    doorbell: {
+      list: () => bell,
+      listCached: () => bell,
+      ring: async (packet) => {
+        ringCount++;
+        if (ringCount === 1) {
+          return { ok: false, exitCode: 4, signal: null, error: 'NATIVE_WRITER_BUSY: worker already running; mail remains queued' };
+        }
+        fs.appendFileSync(receiptFile, JSON.stringify({ timestamp: '2026-12-26T12:20:00.000Z', text: packet.message }) + '\n');
+        return { ok: true };
+      },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail.stop().catch(() => {}));
+
+  mail.start();
+  assert.equal(await waitFor(() => fx.acks.some((a) => a.marker === expectedMarker), 2500), true, 'busy worker must retry and deliver cleanly once free');
+  assert.equal(ringCount, 2);
+  assert.equal(fx.nacks.length, 0, 'NATIVE_WRITER_BUSY must emit 0 delivery-nack');
+  assert.equal(fx.blocked.length, 0, 'NATIVE_WRITER_BUSY must emit 0 blocked reports');
+  assert.equal(mail.installation.state.getEntry(identity(row)).status, 'accepted');
+});
+
+// Boundary I: evaluateStall treats inspect === null (indeterminate) on an installed/linked plug as re-arm (0 NACK),
+// clears on later receipt, and NACKs cleanly once inspect explicitly returns idle/offline or maxUnknownInspectMs elapses.
+test('Boundary I: indeterminate inspect (null) on installed/linked plug re-arms with 0 NACK, settles on receipt, and NACKs once idle/offline or maxUnknownInspectMs elapses', async (t) => {
+  const base = tmpDir(t, 'nlc-mail-unknown-i-');
+  const plugsDir = path.join(base, 'plugs');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugsDir, 'mockrt-plug.cjs'),
+    'module.exports = { desktop: { receivedInput: (row, marker) => typeof row.text === "string" && row.text.includes(marker) } };',
+  );
+
+  // I1: inspect returns null twice -> 0 NACK, then receipt arrives -> delivery-ack with 0 NACK!
+  const receipt1 = path.join(base, 'receipt1.jsonl');
+  fs.writeFileSync(receipt1, '');
+  const bell1 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt1, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const row1 = makeRow(82, { recipientId: AGENT_LIVE, cursor: 'cur-82' });
+  const marker1 = markerFor(row1.recipientId, row1.filename, row1.digest);
+  let inspectCalls1 = 0;
+  let lastPacket1 = null;
+  const fx1 = makeFakeProvider({ catchUpPages: [], streamPages: [{ events: [row1], cursor: 'cur-82' }] });
+  const mail1 = createNodeMail({
+    stateRoot: path.join(base, 'state1'),
+    credential: {},
+    provider: fx1.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 30,
+    maxUnknownInspectMs: 5000,
+    watchDebounceMs: 10,
+    inspectSessionState: async () => {
+      inspectCalls1++;
+      if (inspectCalls1 === 2 && lastPacket1) {
+        fs.appendFileSync(receipt1, JSON.stringify({ timestamp: '2026-12-26T12:25:00.000Z', text: lastPacket1.message }) + '\n');
+      }
+      return null;
+    },
+    doorbell: {
+      list: () => bell1,
+      listCached: () => bell1,
+      ring: async (packet) => { lastPacket1 = packet; return { ok: true }; },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail1.stop().catch(() => {}));
+
+  mail1.start();
+  assert.equal(await waitFor(() => fx1.acks.some((a) => a.marker === marker1), 2500), true, 'receipt after indeterminate inspect must ACK');
+  assert.ok(inspectCalls1 >= 2, 'indeterminate inspect must re-arm rather than stalling on first check');
+  assert.equal(fx1.nacks.length, 0, 'indeterminate inspect must emit 0 delivery-nack while re-arming');
+  assert.equal(fx1.blocked.length, 0, 'indeterminate inspect must emit 0 blocked reports while re-arming');
+
+  // I2: inspect returns null once (0 NACK), then explicitly returns 'idle' -> emits agent_cannot_start_turn NACK!
+  const receipt2 = path.join(base, 'receipt2.jsonl');
+  fs.writeFileSync(receipt2, '');
+  const bell2 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt2, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const row2 = makeRow(83, { recipientId: AGENT_LIVE, cursor: 'cur-83' });
+  let inspectCalls2 = 0;
+  let nacksAfterFirstUnknown = -1;
+  const fx2 = makeFakeProvider({ catchUpPages: [], streamPages: [{ events: [row2], cursor: 'cur-83' }] });
+  const mail2 = createNodeMail({
+    stateRoot: path.join(base, 'state2'),
+    credential: {},
+    provider: fx2.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 30,
+    maxUnknownInspectMs: 5000,
+    inspectSessionState: async () => {
+      inspectCalls2++;
+      if (inspectCalls2 === 1) {
+        nacksAfterFirstUnknown = fx2.nacks.length;
+        return null;
+      }
+      return 'idle';
+    },
+    doorbell: { list: () => bell2, listCached: () => bell2, ring: async () => ({ ok: true }) },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail2.stop().catch(() => {}));
+
+  mail2.start();
+  assert.equal(await waitFor(() => fx2.nacks.some((n) => n.filename === row2.filename), 2500), true, 'transition from null to idle must emit NACK');
+  assert.equal(nacksAfterFirstUnknown, 0);
+  assert.equal(inspectCalls2, 2);
+  assert.equal(fx2.nacks[0].reason, 'agent_cannot_start_turn');
+
+  // I3: inspect stays null past maxUnknownInspectMs -> emits agent_cannot_start_turn NACK!
+  const receipt3 = path.join(base, 'receipt3.jsonl');
+  fs.writeFileSync(receipt3, '');
+  const bell3 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt3, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const row3 = makeRow(84, { recipientId: AGENT_LIVE, cursor: 'cur-84' });
+  let inspectCalls3 = 0;
+  const fx3 = makeFakeProvider({ catchUpPages: [], streamPages: [{ events: [row3], cursor: 'cur-84' }] });
+  const mail3 = createNodeMail({
+    stateRoot: path.join(base, 'state3'),
+    credential: {},
+    provider: fx3.provider,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 25,
+    maxUnknownInspectMs: 75,
+    inspectSessionState: async () => { inspectCalls3++; return null; },
+    doorbell: { list: () => bell3, listCached: () => bell3, ring: async () => ({ ok: true }) },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail3.stop().catch(() => {}));
+
+  mail3.start();
+  assert.equal(await waitFor(() => fx3.nacks.some((n) => n.filename === row3.filename), 2500), true, 'persistent null inspect past maxUnknownInspectMs must eventually NACK');
+  assert.ok(inspectCalls3 >= 2, 'must re-arm at least once before maxUnknownInspectMs elapses');
+  assert.equal(fx3.nacks[0].reason, 'agent_cannot_start_turn');
+});

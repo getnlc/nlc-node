@@ -94,3 +94,81 @@ test('PreInvocation and PostCompaction preserve transcript_path without breaking
   assert.equal(post.input.transcript_path, '/tmp/post.jsonl');
   assert.equal('stop_hook_active' in post.input, false);
 });
+
+test('fromNodeOutput stashes PreToolUse additionalContext and drains it on PreInvocation (invocationNum 0 and >0), while preserving deny and empty follow-up', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-plug-ctx-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.equal(typeof plug.stashPendingContext, 'function');
+  assert.equal(typeof plug.drainPendingContext, 'function');
+
+  // 1) PreToolUse deny returns deny without stashing.
+  const denied = plug.fromNodeOutput(
+    'PreToolUse',
+    { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'policy blocked', additionalContext: 'do not stash' } },
+    { conversationId: CONV_ID },
+    { pendingContextDir: dir },
+  );
+  assert.deepEqual(denied, { decision: 'deny', reason: 'policy blocked' });
+  assert.equal(plug.drainPendingContext(CONV_ID, { pendingContextDir: dir }), '');
+
+  // 2) PreToolUse allow with additionalContext stashes cleanly and returns schema-valid { decision: 'allow' }.
+  const allowed = plug.fromNodeOutput(
+    'PreToolUse',
+    { hookSpecificOutput: { permissionDecision: 'allow', additionalContext: 'Mid-turn memo from PreToolUse' } },
+    { conversationId: CONV_ID },
+    { pendingContextDir: dir },
+  );
+  assert.deepEqual(allowed, { decision: 'allow' });
+
+  // 3) PreInvocation invocationNum: 1 drains and injects stashed PreToolUse context!
+  const drainedOnFollowUp = plug.fromNodeOutput(
+    'PreInvocation',
+    { hookSpecificOutput: { additionalContext: 'Turn-0 bootstrap that should not repeat' } },
+    { conversationId: CONV_ID, invocationNum: 1 },
+    { pendingContextDir: dir },
+  );
+  assert.deepEqual(drainedOnFollowUp, {
+    injectSteps: [{ systemMessage: { systemMessage: 'Mid-turn memo from PreToolUse' } }],
+  });
+
+  // 4) Subsequent PreInvocation invocationNum: 1 with no stashed context and no midTurn flag returns {}.
+  const emptyFollowUp = plug.fromNodeOutput(
+    'PreInvocation',
+    { hookSpecificOutput: { additionalContext: 'Turn-0 bootstrap that should not repeat' } },
+    { conversationId: CONV_ID, invocationNum: 1 },
+    { pendingContextDir: dir },
+  );
+  assert.deepEqual(emptyFollowUp, {});
+
+  // 5) Explicit midTurn: true on PreInvocation invocationNum: 2 injects mid-turn context.
+  const explicitMidTurn = plug.fromNodeOutput(
+    'PreInvocation',
+    { midTurn: true, additionalContext: 'Direct mid-turn alert' },
+    { conversationId: CONV_ID, invocationNum: 2 },
+    { pendingContextDir: dir },
+  );
+  assert.deepEqual(explicitMidTurn, {
+    injectSteps: [{ systemMessage: { systemMessage: 'Direct mid-turn alert' } }],
+  });
+
+  // 6) PreInvocation invocationNum: 0 merges stashed PreToolUse context with Central additionalContext via artifactDirectoryPath.
+  const artDir = path.join(dir, 'artifacts');
+  fs.mkdirSync(artDir, { recursive: true });
+  plug.fromNodeOutput(
+    'PreToolUse',
+    { additionalContext: 'Stashed before turn 0' },
+    { conversationId: CONV_ID, artifactDirectoryPath: artDir },
+  );
+  const mergedTurn0 = plug.fromNodeOutput(
+    'PreInvocation',
+    { hookSpecificOutput: { additionalContext: 'Central turn-0 context' } },
+    { conversationId: CONV_ID, invocationNum: 0, artifactDirectoryPath: artDir },
+  );
+  assert.deepEqual(mergedTurn0, {
+    injectSteps: [{ systemMessage: { systemMessage: 'Stashed before turn 0\n\nCentral turn-0 context' } }],
+  });
+});

@@ -6,6 +6,7 @@
 const os = require('node:os');
 const path = require('node:path');
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const BUSY_EXIT_CODE = 4;
 
 function hooksDirOf({ homeDir = os.homedir(), env = process.env } = {}) {
   return env.NLC_DESKTOP_HOOKS_DIR || path.join(homeDir, '.codex', 'hooks');
@@ -17,7 +18,15 @@ async function wake({ packet, hooksDir = hooksDirOf() } = {}) {
   let ingress;
   try { ingress = require(path.join(hooksDir, 'nlc-agentmail-desktop-ingress.cjs')); } catch { throw refuse('This computer has no desktop ingress to wake the worker with.'); }
   try { return await ingress.launchHeadless({ taskId: packet.agentId, agentId: packet.agentId, placement: 'cli' }, packet.message); }
-  catch (error) { if (error && error.notSubmitted === undefined) error.notSubmitted = false; throw error; }
+  catch (error) {
+    if (error && error.code === 'NATIVE_WRITER_BUSY') {
+      error.notSubmitted = true;
+      error.busy = true;
+    } else if (error && error.notSubmitted === undefined) {
+      error.notSubmitted = false;
+    }
+    throw error;
+  }
 }
 
 async function main() {
@@ -26,8 +35,14 @@ async function main() {
   let packet;
   try { packet = JSON.parse(text); } catch { process.stderr.write('The wake packet is not JSON.\n'); process.exit(2); }
   try { await wake({ packet }); process.exit(0); }
-  catch (error) { process.stderr.write(String(error && error.message || error).slice(0, 400) + '\n'); process.exit(error && error.notSubmitted === false ? 3 : 1); }
+  catch (error) {
+    const isBusy = Boolean(error && (error.code === 'NATIVE_WRITER_BUSY' || error.busy === true));
+    let message = String(error && error.message || error);
+    if (isBusy && !/\bNATIVE_WRITER_BUSY\b/.test(message)) message = 'NATIVE_WRITER_BUSY: ' + message;
+    process.stderr.write(message.slice(0, 400) + '\n');
+    process.exit(isBusy ? BUSY_EXIT_CODE : (error && error.notSubmitted === false ? 3 : 1));
+  }
 }
 
-module.exports = { wake, hooksDirOf };
+module.exports = { wake, hooksDirOf, BUSY_EXIT_CODE };
 if (require.main === module) main();
