@@ -1,5 +1,5 @@
 'use strict';
-// BUIL-2026-12-30-56: Verify NLC Node defaults local desktop transcription (captions_from_audio)
+// Verify NLC Node defaults local desktop transcription (captions_from_audio)
 // and offline/fallback /v1/voice/transcribe to official Apache-2.0 Telegram TinyASR
 // (bilingual zh.tzf.gz default + tinylid routing to en-ru-uk & id-ms + Silero VAD + NLC/Singlish biasing),
 // while preserving paired NLC server relay (for OpenAI subscription on awake commands) and whisper fallback.
