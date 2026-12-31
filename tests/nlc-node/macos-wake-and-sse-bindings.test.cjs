@@ -80,6 +80,7 @@ test('carrier-receiver-node clears attemptedAt on !hadAttempt && notSubmitted:tr
   const root = tmpDir(t, 'nlc-rebind-retry-');
   let currentSession = S1;
   let attempts = 0;
+  let submittedS2 = false;
   const row = makeRow(2);
   const marker = markerFor(AGENT, row.filename, row.digest);
 
@@ -99,9 +100,10 @@ test('carrier-receiver-node clears attemptedAt on !hadAttempt && notSubmitted:tr
       if (binding.sessionId === S1) {
         throw Object.assign(new Error('dead session S1'), { notSubmitted: true });
       }
+      submittedS2 = true;
       return { sessionId: S2, nativeSessionId: S2 };
     },
-    observe: async ({ binding }) => (binding.sessionId === S2 ? { agentId: AGENT, filename: row.filename, digest: row.digest, marker, receivedAt: new Date().toISOString() } : null),
+    observe: async ({ binding }) => (submittedS2 && binding.sessionId === S2 ? { agentId: AGENT, filename: row.filename, digest: row.digest, marker, receivedAt: new Date().toISOString() } : null),
     resolveNaturalIdentity: async () => null,
   });
 
@@ -248,6 +250,7 @@ test('doorbell.loadShared detects same-size UUID atomic rename (via stat.ino) an
   const row = makeRow(12);
   const marker = markerFor(AGENT, row.filename, row.digest);
   let observedBinding = null;
+  let submittedHeal = false;
   const node = createNodeInstallation({
     root: path.join(root, 'node'),
     credential: {},
@@ -259,8 +262,9 @@ test('doorbell.loadShared detects same-size UUID atomic rename (via stat.ino) an
       received: async () => {},
     },
     directory: () => [{ agentId: AGENT, sessionId: S1, runtime: 'claude', nativeSessionId: S1, nativeTranscriptPath: rf1 }],
-    submit: async () => ({ sessionId: S2, nativeSessionId: S2, nativeTranscriptPath: rf2 }),
+    submit: async () => { submittedHeal = true; return { sessionId: S2, nativeSessionId: S2, nativeTranscriptPath: rf2 }; },
     observe: async ({ binding }) => {
+      if (!submittedHeal) return null;
       observedBinding = binding;
       return { agentId: AGENT, filename: row.filename, digest: row.digest, marker, receivedAt: new Date().toISOString() };
     },

@@ -730,3 +730,285 @@ test('Boundary F: single unambiguous live Claude Desktop session maps connection
   assert.equal(listedExplicit[0].agentId, CONN_AGENT);
   assert.equal(listedExplicit[0].sessionId, SESSION_B, 'explicit connection-<sourceId> binding must win');
 });
+
+// Boundary G: replayed already-accepted AgentMail/Memo/suppressed rows re-ACK Central without re-ringing the doorbell,
+// including after signed.json eviction, transient 5xx ACK retry, and delivery.json terminal compaction.
+test('Boundary G: replayed already-accepted rows re-ACK Central without double-ringing (in-state, evicted, 5xx retry, suppressed, memo, and compacted delivery.json)', async (t) => {
+  const { createNodeInstallation } = require('../../lib/carrier-receiver-node.cjs');
+  const { createOwner } = require('../../lib/carrier-receiver-owner.cjs');
+
+  // G1: Replayed accepted AgentMail row still in delivery.json -> re-ACKs Central, 0 extra doorbell rings, clears reackOnly.
+  const base1 = tmpDir(t, 'nlc-reack-g1-');
+  const plugsDir = path.join(base1, 'plugs');
+  fs.mkdirSync(plugsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(plugsDir, 'mockrt-plug.cjs'),
+    'module.exports = { desktop: { receivedInput: (row, marker) => typeof row.text === "string" && row.text.includes(marker) } };',
+  );
+  const receipt1 = path.join(base1, 'receipt1.jsonl');
+  fs.writeFileSync(receipt1, '');
+  const stateRoot1 = path.join(base1, 'state');
+  const bell1 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt1, registeredAt: '2026-12-26T10:00:00.000Z' }];
+
+  const row1 = makeRow(71, { recipientId: AGENT_LIVE, cursor: 'cur-71' });
+  const row1Replay = { ...row1, eventId: 'ev-71-replay', cursor: 'cur-72' };
+  const marker1 = markerFor(row1.recipientId, row1.filename, row1.digest);
+  const rings1 = [];
+  let emitReplayPage = null;
+  const acks1 = [];
+  const provider1 = {
+    admit: () => true,
+    admitNotification: () => true,
+    catchUp: async ({ cursor }) => ({ events: [], cursor: cursor || 'cur-70', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }),
+    stream: async function* ({ signal }) {
+      yield { events: [row1], cursor: 'cur-71' };
+      await new Promise((resolve) => {
+        emitReplayPage = resolve;
+        if (signal?.aborted) resolve();
+        else signal?.addEventListener('abort', resolve, { once: true });
+      });
+      if (signal?.aborted) return;
+      yield { events: [row1Replay], cursor: 'cur-72' };
+      await new Promise((resolve) => {
+        if (signal?.aborted) return resolve();
+        signal?.addEventListener('abort', resolve, { once: true });
+      });
+    },
+    content: async (r) => ({ recipientId: r.recipientId, filename: r.filename, digest: r.digest, marker: markerFor(r.recipientId, r.filename, r.digest), prompt: 'hello ' + markerFor(r.recipientId, r.filename, r.digest) }),
+    deliveryAck: async (payload) => { acks1.push(payload); return { ok: true }; },
+    received: async (payload) => { acks1.push(payload); return { ok: true }; },
+    deliveryNack: async () => ({ ok: true }),
+    blocked: async () => ({ ok: true }),
+  };
+
+  const mail1 = createNodeMail({
+    stateRoot: stateRoot1,
+    credential: {},
+    provider: provider1,
+    plugsDirs: [plugsDir],
+    watchDebounceMs: 10,
+    receiverOptions: { retryMs: 25 },
+    doorbell: {
+      list: () => bell1,
+      listCached: () => bell1,
+      ring: async (packet) => {
+        rings1.push(packet);
+        fs.appendFileSync(receipt1, JSON.stringify({ timestamp: '2026-12-26T12:10:00.000Z', text: packet.message }) + '\n');
+        return { ok: true };
+      },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail1.stop().catch(() => {}));
+
+  mail1.start();
+  assert.equal(await waitFor(() => acks1.length >= 1), true, 'initial delivery must ACK');
+  assert.equal(rings1.length, 1);
+
+  emitReplayPage();
+  assert.equal(await waitFor(() => acks1.length >= 2), true, 'replayed already-accepted row must re-ACK Central');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(rings1.length, 1, 'replayed already-accepted row must NEVER ring doorbell a second time');
+  assert.equal(acks1[1].marker, marker1);
+  assert.equal(acks1[1].sessionId, SESSION_1);
+  assert.equal(acks1[1].runtime, 'mockrt');
+  const settled1 = mail1.installation.state.getEntry(identity(row1));
+  assert.equal(settled1.status, 'accepted');
+  assert.equal(settled1.reackOnly, undefined, 'reackOnly must be cleared after re-ACK settles');
+
+  // G2 + G3: Evicted signed.json + content 404 + transient 500 on first ACK -> retries without re-staging, 0 NACKs, 0 rings!
+  const base2 = tmpDir(t, 'nlc-reack-g2-');
+  const stateRoot2 = path.join(base2, 'state');
+  const receipt2 = path.join(base2, 'receipt2.jsonl');
+  fs.writeFileSync(receipt2, '');
+  const row2 = makeRow(72, { recipientId: AGENT_LIVE, cursor: 'cur-80' });
+  const row2Replay = { ...row2, eventId: 'ev-72-replay', cursor: 'cur-81' };
+  const marker2 = markerFor(row2.recipientId, row2.filename, row2.digest);
+  const settledAt2 = Date.now() - 60_000;
+  const deliveryFile2 = path.join(stateRoot2, 'mail', 'delivery.json');
+  const st2 = createState(deliveryFile2, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  st2.save({
+    ...st2.load(),
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-80',
+    rows: {
+      [identity(row2)]: {
+        row: row2,
+        status: 'accepted',
+        attemptedAt: settledAt2 - 5000,
+        settledAt: settledAt2,
+        nativeBinding: { agentId: AGENT_LIVE, sessionId: SESSION_1, runtime: 'mockrt', nativeSessionId: SESSION_1, nativeTranscriptPath: receipt2 },
+      },
+    },
+  });
+
+  let ackAttempts2 = 0;
+  const acks2 = [];
+  const nacks2 = [];
+  const rings2 = [];
+  const provider2 = {
+    admit: () => true,
+    admitNotification: () => true,
+    catchUp: async ({ cursor }) => (cursor === 'cur-80'
+      ? { events: [row2Replay], cursor: 'cur-81', hasMore: false, mailReconcile: { hasMore: false, cursor: null } }
+      : { events: [], cursor, hasMore: false, mailReconcile: { hasMore: false, cursor: null } }),
+    stream: async function* ({ signal }) {
+      await new Promise((resolve) => {
+        if (signal?.aborted) return resolve();
+        signal?.addEventListener('abort', resolve, { once: true });
+      });
+    },
+    content: async () => { throw Object.assign(new Error('content gone'), { status: 404 }); },
+    deliveryAck: async (payload) => {
+      ackAttempts2++;
+      if (ackAttempts2 === 1) throw Object.assign(new Error('Central 503'), { status: 503, transient: true });
+      acks2.push(payload);
+      return { ok: true };
+    },
+    received: async (payload) => { acks2.push(payload); return { ok: true }; },
+    deliveryNack: async (payload) => { nacks2.push(payload); return { ok: true }; },
+    blocked: async () => ({ ok: true }),
+  };
+  const bell2 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', receiptFile: receipt2, registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const mail2 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    provider: provider2,
+    plugsDirs: [plugsDir],
+    blockedStallMs: 10,
+    receiverOptions: { retryMs: 25 },
+    doorbell: {
+      list: () => bell2,
+      listCached: () => bell2,
+      ring: async (p) => { rings2.push(p); return { ok: true }; },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail2.stop().catch(() => {}));
+
+  mail2.start();
+  assert.equal(await waitFor(() => acks2.length >= 1, 2500), true, 'evicted accepted row must fallback-ACK and retry past 503');
+  assert.equal(ackAttempts2, 2);
+  assert.equal(rings2.length, 0, 'must NEVER re-ring doorbell on reackOnly replay or retry');
+  assert.equal(nacks2.length, 0, 'must NEVER emit false delivery-nack on reackOnly replay');
+  assert.equal(acks2[0].marker, marker2);
+  assert.equal(acks2[0].receivedAt, new Date(settledAt2).toISOString());
+  assert.equal(acks2[0].sessionId, SESSION_1);
+  assert.equal(acks2[0].runtime, 'mockrt');
+  const settled2 = mail2.installation.state.getEntry(identity(row2));
+  assert.equal(settled2.status, 'accepted');
+  assert.equal(settled2.reackOnly, undefined);
+
+  // G4: Suppressed accepted row + accepted Memo row + reackOnly never re-stages on 'absent'.
+  const base4 = tmpDir(t, 'nlc-reack-g4-');
+  const rowSup = makeRow(74, { recipientId: AGENT_LIVE, cursor: 'cur-90' });
+  const rowMemo = makeRow(75, { recipientId: AGENT_LIVE, mode: 'memo', cursor: 'cur-90' });
+  const received4 = [];
+  const acks4 = [];
+  let submitCalls4 = 0;
+  const node4 = createNodeInstallation({
+    root: base4,
+    credential: {},
+    provider: {
+      admit: () => true,
+      admitNotification: () => true,
+      stream: async function* () { await new Promise(() => {}); },
+      catchUp: async ({ cursor }) => ({ events: [], cursor: cursor || 'cur-90', hasMore: false }),
+      content: async (r) => ({ recipientId: r.recipientId, filename: r.filename, digest: r.digest, marker: markerFor(r.recipientId, r.filename, r.digest), prompt: 'memo body' }),
+      deliveryAck: async (p) => { acks4.push(p); return { ok: true }; },
+      received: async (p) => { received4.push(p); return { ok: true }; },
+    },
+    directory: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, runtime: 'claude', mailCapabilities: ['agentmail', 'memo'] }],
+    submit: async () => { submitCalls4++; return { sessionId: SESSION_1 }; },
+    observe: async () => null,
+    resolveNaturalIdentity: async () => null,
+  });
+  t.after(() => node4.stop().catch(() => {}));
+
+  const settledAt4 = Date.now() - 60_000;
+  node4.installation.state.save({
+    ...node4.installation.state.load(),
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-90',
+    rows: {
+      [identity(rowSup)]: { row: rowSup, status: 'accepted', settledAt: settledAt4, suppressionReason: 'automatic-notice-suppressed' },
+      [identity(rowMemo)]: { row: rowMemo, status: 'accepted', settledAt: settledAt4, nativeBinding: { agentId: AGENT_LIVE, sessionId: SESSION_1, runtime: 'claude' } },
+    },
+  });
+  await node4.installation.receiver.ingest({
+    events: [
+      { ...rowSup, eventId: 'ev-74-r', cursor: 'cur-91' },
+      { ...rowMemo, eventId: 'ev-75-r', cursor: 'cur-91' },
+    ],
+    cursor: 'cur-91',
+  });
+  await node4.installation.receiver.drain();
+  await node4.installation.receiver.drain();
+  assert.equal(submitCalls4, 0, 'suppressed and memo replays must NEVER call submit');
+  assert.equal(received4.length, 1, 'suppressed row must re-post provider.received with suppressed reason');
+  assert.equal(received4[0].suppressed, 'automatic-notice-suppressed');
+  assert.equal(received4[0].receivedAt, new Date(settledAt4).toISOString());
+  assert.equal(acks4.length, 1, 'accepted memo replay must re-ACK with surfaced-memo state');
+  assert.equal(acks4[0].state, 'surfaced-memo');
+  assert.equal(node4.installation.state.getEntry(identity(rowSup)).status, 'accepted');
+  assert.equal(node4.installation.state.getEntry(identity(rowSup)).reackOnly, undefined);
+  assert.equal(node4.installation.state.getEntry(identity(rowMemo)).status, 'accepted');
+  assert.equal(node4.installation.state.getEntry(identity(rowMemo)).reackOnly, undefined);
+
+  // Direct owner guard: reackOnly row whose reconcile returns 'absent' MUST NOT re-stage!
+  let memState = { owner: 'push', generation: 1, cursor: 'c0', rows: { [identity(row1)]: { row: row1, status: 'accepted', settledAt: settledAt4 } }, _revision: 0 };
+  const ownerGuard = createOwner({
+    load: () => memState,
+    save: async (next) => { memState = { ...next, _revision: memState._revision + 1 }; },
+    admit: () => true,
+    deliver: async () => { throw new Error('must never deliver'); },
+    reconcile: async () => ({ status: 'absent' }),
+    stageMemo: async () => {},
+  });
+  await ownerGuard.stage({ events: [row1Replay], cursor: 'c1' });
+  assert.equal(memState.rows[identity(row1)].status, 'uncertain');
+  assert.equal(memState.rows[identity(row1)].reackOnly, true);
+  await ownerGuard.drain(AGENT_LIVE, 'push', 1, row1Replay);
+  assert.equal(memState.rows[identity(row1)].status, 'uncertain', 'reackOnly row must NEVER re-stage on absent');
+  assert.equal(memState.rows[identity(row1)].reackOnly, true);
+
+  // G5: Compacted delivery.json (>200 terminal rows pruned) while signed.json still has marker -> dispatch re-ACKs before submit with 0 doorbell rings!
+  const base5 = tmpDir(t, 'nlc-reack-g5-');
+  const stateRoot5 = path.join(base5, 'state');
+  const mailDir5 = path.join(stateRoot5, 'mail');
+  fs.mkdirSync(mailDir5, { recursive: true });
+  const row5 = makeRow(76, { recipientId: AGENT_LIVE, cursor: 'cur-95' });
+  const marker5 = markerFor(row5.recipientId, row5.filename, row5.digest);
+  fs.writeFileSync(path.join(mailDir5, 'signed.json'), JSON.stringify({
+    pending: {},
+    signed: {
+      [marker5]: { agentId: AGENT_LIVE, at: '2026-12-26T11:55:00.000Z', port: 'record-file', plug: 'mockrt', sessionId: SESSION_1 },
+    },
+  }));
+  const rings5 = [];
+  const fx5 = makeFakeProvider({
+    catchUpPages: [],
+    streamPages: [{ events: [row5], cursor: 'cur-95' }],
+  });
+  const bell5 = [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'mockrt', registeredAt: '2026-12-26T10:00:00.000Z' }];
+  const mail5 = createNodeMail({
+    stateRoot: stateRoot5,
+    credential: {},
+    provider: fx5.provider,
+    doorbell: {
+      list: () => bell5,
+      listCached: () => bell5,
+      ring: async (p) => { rings5.push(p); return { ok: true }; },
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail5.stop().catch(() => {}));
+
+  mail5.start();
+  assert.equal(await waitFor(() => fx5.acks.some((a) => a.marker === marker5), 2500), true, 'compacted row present in signed.json must re-ACK immediately');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(rings5.length, 0, 'compacted row already in signed.json must NEVER ring doorbell again');
+  assert.equal(mail5.installation.state.getEntry(identity(row5)).status, 'accepted');
+});

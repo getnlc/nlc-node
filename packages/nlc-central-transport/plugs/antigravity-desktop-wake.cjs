@@ -6,6 +6,7 @@
 // busy one). It has no requires beyond Node's own, so the plug can write it to disk for a real node program to run. It exits 0 only when the app accepted
 // the message; any other exit means nothing was submitted.
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
@@ -460,6 +461,185 @@ function discoverLiveLanguageServerPids({ homeDir, env, isAlive = pidAlive }) {
   return [...pids];
 }
 
+function classifyTrajectoryStatus(status) {
+  if (status === 1 || status === 2) return 'busy';
+  if (status === 3 || status === 5) return 'idle';
+  if (typeof status !== 'string') return null;
+  const norm = status.trim().toUpperCase();
+  if (!norm) return null;
+  if (norm === 'BUSY') return 'busy';
+  if (norm === 'IDLE') return 'idle';
+  if (
+    norm === 'CASCADE_RUN_STATUS_RUNNING' ||
+    /RUNNING|GENERATING|IN_PROGRESS|PENDING|EXECUTING/.test(norm)
+  ) {
+    return 'busy';
+  }
+  if (
+    norm === 'CASCADE_RUN_STATUS_IDLE' ||
+    norm === 'CASCADE_RUN_STATUS_COMPLETED' ||
+    norm === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' ||
+    norm === 'CASCADE_RUN_STATUS_CANCELLED' ||
+    norm === 'CASCADE_RUN_STATUS_ERROR' ||
+    /IDLE|COMPLETED|WAITING_FOR_USER|CANCELLED|CANCELED|ERROR|FAILED|DONE/.test(norm)
+  ) {
+    return 'idle';
+  }
+  return null;
+}
+
+function discoverLiveRpcHubs({ homeDir = os.homedir(), env = process.env, isAlive = pidAlive } = {}) {
+  const dir = daemonDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const live = [];
+  for (const name of names) {
+    if (!/^hub_.*\.json$/i.test(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const h = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const pid = Number(h && h.pid);
+      const httpPort = Number(h && h.httpPort);
+      const csrfToken = typeof (h && h.csrfToken) === 'string' ? h.csrfToken.trim() : '';
+      if (!Number.isSafeInteger(pid) || pid <= 0 || !isAlive(pid)) continue;
+      if (!Number.isSafeInteger(httpPort) || httpPort <= 0 || httpPort > 65535) continue;
+      if (!csrfToken) continue;
+      let mtimeMs = 0;
+      try { mtimeMs = fs.statSync(full).mtimeMs || 0; } catch { /* ignore */ }
+      live.push({ hub: { ...h, pid, httpPort, csrfToken }, mtimeMs, name });
+    } catch { /* skip stale or malformed hub file */ }
+  }
+  // Oldest first so merging into a Map lets the newest live hub win on duplicate conversation IDs.
+  live.sort((a, b) => (a.mtimeMs - b.mtimeMs) || a.name.localeCompare(b.name));
+  return live;
+}
+
+const RPC_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+function postGetAllCascadeTrajectories(hub, rpcTimeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const effectiveTimeout = Number.isFinite(rpcTimeoutMs) && rpcTimeoutMs > 0 ? Math.floor(rpcTimeoutMs) : 1500;
+    const payload = '{}';
+    let settled = false;
+    let timer = null;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(val);
+    };
+    let req;
+    try {
+      req = http.request({
+        hostname: '127.0.0.1',
+        port: hub.httpPort,
+        path: '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(payload)),
+          'connect-protocol-version': '1',
+          'x-codeium-csrf-token': hub.csrfToken,
+        },
+      }, (res) => {
+        if (!res || res.statusCode < 200 || res.statusCode >= 300) {
+          try { res && res.resume(); } catch { /* ignore */ }
+          finish(null);
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > RPC_MAX_RESPONSE_BYTES) {
+            try { res.destroy(); } catch { /* ignore */ }
+            finish(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            finish(parsed && typeof parsed === 'object' ? parsed : null);
+          } catch {
+            finish(null);
+          }
+        });
+        res.on('error', () => finish(null));
+      });
+    } catch {
+      finish(null);
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      try { req.destroy(); } catch { /* ignore */ }
+      finish(null);
+    }, effectiveTimeout);
+    if (typeof timer.unref === 'function') timer.unref();
+    req.on('error', () => finish(null));
+    req.on('close', () => finish(null));
+    try {
+      req.end(payload);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function mergeTrajectorySummariesInto(target, raw) {
+  if (!raw) return;
+  if (raw instanceof Map) {
+    for (const [convId, val] of raw.entries()) {
+      if (typeof convId !== 'string' || !convId) continue;
+      const status = (val && typeof val === 'object') ? val.status : val;
+      const state = classifyTrajectoryStatus(status);
+      if (state) target.set(convId, state);
+    }
+    return;
+  }
+  if (typeof raw !== 'object') return;
+  const summaries = (raw.trajectorySummaries && typeof raw.trajectorySummaries === 'object' && !Array.isArray(raw.trajectorySummaries))
+    ? raw.trajectorySummaries
+    : raw;
+  for (const [convId, val] of Object.entries(summaries)) {
+    if (typeof convId !== 'string' || !convId) continue;
+    const status = (val && typeof val === 'object') ? val.status : val;
+    const state = classifyTrajectoryStatus(status);
+    if (state) target.set(convId, state);
+  }
+}
+
+async function queryCascadeTrajectoryStatuses({
+  homeDir = os.homedir(),
+  env = process.env,
+  isAlive = pidAlive,
+  rpcTimeoutMs = 1500,
+  queryTrajectories = null,
+} = {}) {
+  const merged = new Map();
+  const liveHubs = discoverLiveRpcHubs({ homeDir, env, isAlive });
+  if (typeof queryTrajectories === 'function') {
+    try {
+      const raw = await queryTrajectories({ hubs: liveHubs.map((item) => item.hub), homeDir, env });
+      mergeTrajectorySummariesInto(merged, raw);
+    } catch { /* fall back gracefully */ }
+    return merged;
+  }
+  if (!liveHubs.length) return merged;
+  const responses = await Promise.all(liveHubs.map((item) => postGetAllCascadeTrajectories(item.hub, rpcTimeoutMs)));
+  for (const body of responses) {
+    if (body && typeof body === 'object' && body.trajectorySummaries && typeof body.trajectorySummaries === 'object') {
+      mergeTrajectorySummariesInto(merged, body.trajectorySummaries);
+    }
+  }
+  return merged;
+}
+
 function readLatestStepsStatGated(dbPath) {
   const dbStat = statSafe(dbPath);
   if (!dbStat || !dbStat.isFile()) {
@@ -759,7 +939,7 @@ function matchLanguageServerChildren(lsPids, openToolCall, processes) {
   return candidates;
 }
 
-function inspectSessions({
+async function inspectSessions({
   homeDir = os.homedir(),
   env = process.env,
   platform = process.platform,
@@ -768,9 +948,12 @@ function inspectSessions({
   getProcesses = null,
   now = Date.now,
   isAlive = pidAlive,
+  rpcTimeoutMs = 1500,
+  queryTrajectories = null,
 } = {}) {
   const nowMs = now();
   const lsPids = discoverLiveLanguageServerPids({ homeDir, env, isAlive });
+  const rpcStatuses = await queryCascadeTrajectoryStatuses({ homeDir, env, isAlive, rpcTimeoutMs, queryTrajectories });
   const convDir = conversationsDir({ homeDir, env });
   let names = [];
   try { names = fs.readdirSync(convDir); } catch { return []; }
@@ -791,14 +974,29 @@ function inspectSessions({
     const convId = name.slice(0, -3);
     if (!UUID.test(convId)) continue;
     const dbPath = path.join(convDir, name);
+    const rpcState = rpcStatuses.get(convId) || null;
     const activityMs = conversationActivityMs(dbPath);
-    if (activityMs > 0 && nowMs - activityMs > INSPECT_RECENT_DB_MS) continue;
+    if (rpcState !== 'busy' && activityMs > 0 && nowMs - activityMs > INSPECT_RECENT_DB_MS) continue;
 
     const dbInfo = readLatestStepsStatGated(dbPath);
-    if (!dbInfo) continue;
-    const latestStep = dbInfo.latestSteps[0] || null;
-    const isIdle = !latestStep || latestStep.status === 3 || latestStep.status === 5 || latestStep.status === 8;
-    const isBusy = Boolean(latestStep && latestStep.status === 2);
+    if (!dbInfo && !rpcState) continue;
+    const latestSteps = dbInfo && Array.isArray(dbInfo.latestSteps) ? dbInfo.latestSteps : [];
+    const latestStep = latestSteps[0] || null;
+    const sqliteBusy = Boolean(latestSteps.some((s) => s && (s.status === 1 || s.status === 2)));
+    const sqliteIdle = !sqliteBusy && (!latestStep || latestStep.status === 3 || latestStep.status === 5 || latestStep.status === 8);
+    let isBusy;
+    let isIdle;
+    if (rpcState === 'busy') {
+      isBusy = true;
+      isIdle = false;
+    } else if (rpcState === 'idle') {
+      isBusy = false;
+      isIdle = true;
+    } else {
+      isBusy = sqliteBusy;
+      isIdle = sqliteIdle;
+    }
+    const dbActivityMs = dbInfo ? dbInfo.activityMs : activityMs;
 
     const transcriptPath = path.join(brainDir({ homeDir, env }), convId, '.system_generated', 'logs', 'transcript.jsonl');
     const transcript = parseAntigravityTranscript(transcriptPath, platform, convId);
@@ -812,9 +1010,9 @@ function inspectSessions({
     }
 
     let openToolCall = null;
-    if (latestStep && latestStep.stepType === 132 && latestStep.status === 2) {
+    if (latestStep && latestStep.stepType === 132 && (latestStep.status === 1 || latestStep.status === 2)) {
       const lastTc = transcript && transcript.lastToolCall;
-      const startedAt = (lastTc && lastTc.timestamp) || (transcript && transcript.lastTimestampMs) || dbInfo.activityMs || nowMs;
+      const startedAt = (lastTc && lastTc.timestamp) || (transcript && transcript.lastTimestampMs) || dbActivityMs || nowMs;
       openToolCall = {
         name: (lastTc && lastTc.name) || 'run_command',
         argsSignature: (lastTc && lastTc.argsSignature) || '',
@@ -829,7 +1027,7 @@ function inspectSessions({
       isIdle,
       isBusy,
       latestStep,
-      dbActivityMs: dbInfo.activityMs,
+      dbActivityMs,
       transcript,
       openToolCall,
     });
@@ -885,6 +1083,7 @@ function inspectSessions({
       subagentId: isSubagent ? convId : null,
       isSubagent,
       sessionAlive: lsPids.length > 0,
+      sessionStatus: info.isBusy ? 'busy' : (info.isIdle ? 'idle' : null),
       isIdle: info.isIdle,
       isBusy: info.isBusy,
       waitingOnActiveChildSubagent,
@@ -1191,6 +1390,8 @@ module.exports = {
   daemonDir,
   brainDir,
   credentialFile,
+  classifyTrajectoryStatus,
+  queryCascadeTrajectoryStatuses,
   inspectSessions,
   _getReceiptOpenCount,
   _clearReceiptCache,

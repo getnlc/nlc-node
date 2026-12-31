@@ -778,3 +778,250 @@ test('staged doorbell/antigravity-desktop-wake.cjs runs as a child process witho
     (e) => e.notSubmitted === false && e.code === 'ANTIGRAVITY_TIMEOUT'
   );
 });
+
+test('classifyTrajectoryStatus and queryCascadeTrajectoryStatuses query live hubs with csrfToken, skip hubs without csrfToken, and newest hub wins', async (t) => {
+  const http = require('node:http');
+  assert.equal(typeof wakeModule.classifyTrajectoryStatus, 'function');
+  assert.equal(typeof wakeModule.queryCascadeTrajectoryStatuses, 'function');
+
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_RUNNING'), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_GENERATING'), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_IN_PROGRESS'), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_PENDING'), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_EXECUTING'), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus(1), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus(2), 'busy');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_IDLE'), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_COMPLETED'), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_WAITING_FOR_USER'), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_CANCELLED'), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_ERROR'), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus(3), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus(5), 'idle');
+  assert.equal(wakeModule.classifyTrajectoryStatus('CASCADE_RUN_STATUS_UNSPECIFIED'), null);
+  assert.equal(wakeModule.classifyTrajectoryStatus(null), null);
+
+  const dir = home(t);
+  const daemonDir = path.join(dir, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(daemonDir, { recursive: true });
+
+  const oldReqs = [];
+  const oldServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      oldReqs.push({ method: req.method, url: req.url, headers: req.headers, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        trajectorySummaries: {
+          [A]: { status: 'CASCADE_RUN_STATUS_IDLE' },
+          [B]: { status: 'CASCADE_RUN_STATUS_RUNNING' },
+        },
+      }));
+    });
+  });
+  const newReqs = [];
+  const newServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      newReqs.push({ method: req.method, url: req.url, headers: req.headers, body });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        trajectorySummaries: {
+          [A]: { status: 'CASCADE_RUN_STATUS_RUNNING' },
+          [C]: { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, hasRunningSubagents: true },
+        },
+      }));
+    });
+  });
+  let noCsrfHits = 0;
+  const noCsrfServer = http.createServer((req, res) => {
+    noCsrfHits++;
+    res.writeHead(200);
+    res.end('{}');
+  });
+
+  await Promise.all([
+    new Promise((r) => oldServer.listen(0, '127.0.0.1', r)),
+    new Promise((r) => newServer.listen(0, '127.0.0.1', r)),
+    new Promise((r) => noCsrfServer.listen(0, '127.0.0.1', r)),
+  ]);
+  t.after(async () => {
+    oldServer.closeAllConnections?.();
+    newServer.closeAllConnections?.();
+    noCsrfServer.closeAllConnections?.();
+    await Promise.all([
+      new Promise((r) => oldServer.close(r)),
+      new Promise((r) => newServer.close(r)),
+      new Promise((r) => noCsrfServer.close(r)),
+    ]);
+  });
+
+  const oldFile = path.join(daemonDir, 'hub_1001.json');
+  const newFile = path.join(daemonDir, 'hub_1002.json');
+  const noCsrfFile = path.join(daemonDir, 'hub_1003.json');
+  const deadFile = path.join(daemonDir, 'hub_1004.json');
+  fs.writeFileSync(oldFile, JSON.stringify({ pid: 2001, httpPort: oldServer.address().port, httpsPort: 0, csrfToken: 'tok-old' }));
+  fs.writeFileSync(newFile, JSON.stringify({ pid: 2002, httpPort: newServer.address().port, httpsPort: 0, csrfToken: 'tok-new' }));
+  fs.writeFileSync(noCsrfFile, JSON.stringify({ pid: 2003, httpPort: noCsrfServer.address().port, httpsPort: 0 }));
+  fs.writeFileSync(deadFile, JSON.stringify({ pid: 999999, httpPort: oldServer.address().port, httpsPort: 0, csrfToken: 'tok-dead' }));
+  fs.utimesSync(oldFile, new Date('2026-12-20T01:00:00.000Z'), new Date('2026-12-20T01:00:00.000Z'));
+  fs.utimesSync(newFile, new Date('2026-12-20T02:00:00.000Z'), new Date('2026-12-20T02:00:00.000Z'));
+
+  const statuses = await wakeModule.queryCascadeTrajectoryStatuses({
+    homeDir: dir,
+    env: {},
+    isAlive: (pid) => pid === 2001 || pid === 2002 || pid === 2003,
+  });
+  assert.equal(noCsrfHits, 0, 'hubs without csrfToken must be skipped with 0 network calls');
+  assert.equal(oldReqs.length, 1);
+  assert.equal(newReqs.length, 1);
+  assert.equal(newReqs[0].method, 'POST');
+  assert.equal(newReqs[0].url, '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories');
+  assert.equal(newReqs[0].headers['content-type'], 'application/json');
+  assert.equal(newReqs[0].headers['connect-protocol-version'], '1');
+  assert.equal(newReqs[0].headers['x-codeium-csrf-token'], 'tok-new');
+  assert.equal(newReqs[0].body, '{}');
+
+  assert.equal(statuses.get(A), 'busy', 'newest hub RUNNING must override older hub IDLE');
+  assert.equal(statuses.get(B), 'busy', 'entries from older live hub are merged');
+  assert.equal(statuses.get(C), 'idle', 'CASCADE_RUN_STATUS_IDLE with notFullyIdle/hasRunningSubagents must stay idle');
+});
+
+test('inspectSessions uses GetAllCascadeTrajectories RPC (even with status 3/8 or empty db), falls back to SQLite tail status 1|2 on RPC failure/timeout, and wires desktop-agents inspectSessionState', async (t) => {
+  const http = require('node:http');
+  const { DatabaseSync } = require('node:sqlite');
+  const { createDoorbell } = require('../../lib/nlc-node/doorbell.cjs');
+  wakeModule._clearInspectCache();
+
+  const dir = home(t);
+  const stateRoot = path.join(dir, 'state');
+  const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
+  const daemonDir = path.join(dir, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(daemonDir, { recursive: true });
+
+  const makeStepsDb = (convId, steps) => {
+    const dbPath = path.join(convDir, convId + '.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0);');
+      const ins = db.prepare('INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)');
+      for (const s of steps) ins.run(s.idx, s.step_type, s.status);
+    } finally {
+      db.close();
+    }
+    return dbPath;
+  };
+
+  // A: SQLite shows status=3 (completed last step) but RPC reports RUNNING -> MUST be busy!
+  makeStepsDb(A, [{ idx: 1, step_type: 101, status: 3 }, { idx: 2, step_type: 15, status: 3 }]);
+  // B: Freshly created empty 0-byte .db (unreadable by SQLite) while RPC reports RUNNING -> MUST still be busy!
+  fs.writeFileSync(path.join(convDir, B + '.db'), '');
+  // C: SQLite has status=2, but RPC reports CASCADE_RUN_STATUS_IDLE (with hasRunningSubagents) -> MUST be idle!
+  makeStepsDb(C, [{ idx: 1, step_type: 132, status: 2 }]);
+
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        trajectorySummaries: {
+          [A]: { status: 'CASCADE_RUN_STATUS_RUNNING' },
+          [B]: { status: 'CASCADE_RUN_STATUS_RUNNING' },
+          [C]: { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: true, hasRunningSubagents: true },
+        },
+      }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+  });
+
+  const P1 = '00000000-0000-7000-8000-000000000015';
+  agentRecords(dir, {
+    [P1]: { id: P1, name: 'Running Worker', runtime: 'antigravity', linkedSessionId: A, updatedAt: '2026-12-20T00:00:00.000Z' },
+  });
+  fs.writeFileSync(path.join(daemonDir, 'hub_55000.json'), JSON.stringify({ pid: process.pid, httpPort: server.address().port, httpsPort: 0, csrfToken: 'tok-live' }));
+
+  const rows = await wakeModule.inspectSessions({ homeDir: dir, env: {} });
+  const rowA = rows.find((r) => r.sessionId === A);
+  const rowB = rows.find((r) => r.sessionId === B);
+  const rowC = rows.find((r) => r.sessionId === C);
+  assert.ok(rowA, 'conversation A must be inspected');
+  assert.equal(rowA.isBusy, true);
+  assert.equal(rowA.isIdle, false);
+  assert.equal(rowA.sessionStatus, 'busy');
+  assert.ok(rowB, 'fresh 0-byte .db conversation B must still be inspected when RPC says RUNNING');
+  assert.equal(rowB.isBusy, true);
+  assert.equal(rowB.isIdle, false);
+  assert.equal(rowB.sessionStatus, 'busy');
+  assert.ok(rowC, 'conversation C must be inspected');
+  assert.equal(rowC.isBusy, false);
+  assert.equal(rowC.isIdle, true);
+  assert.equal(rowC.sessionStatus, 'idle');
+
+  // Verify desktop-agents.cjs inspectSessionState -> antigravity-plug driver.inspect returns busy (not false inspect=idle).
+  const doorbell = createDoorbell({ stateRoot });
+  const sync = createDesktopAgentSync({ doorbell, homeDir: dir, env: { PATH: path.dirname(process.execPath) }, plugsDirs: [PLUGS], stateRoot, windowMs: 0 });
+  const inspectedA = await sync.inspectSessionState({ agentId: P1, sessionId: A, plug: 'antigravity' });
+  assert.deepEqual(inspectedA, { alive: true, busy: true, idle: false });
+
+  // Now test RPC timeout / error fallback to SQLite tail (status 1 or 2 in latest 3 steps ONLY, ignoring historical orphaned status=2).
+  wakeModule._clearInspectCache();
+  const dir2 = home(t);
+  const convDir2 = path.join(dir2, '.gemini', 'antigravity', 'conversations');
+  const daemonDir2 = path.join(dir2, '.gemini', 'antigravity', 'daemon');
+  fs.mkdirSync(convDir2, { recursive: true });
+  fs.mkdirSync(daemonDir2, { recursive: true });
+
+  const makeStepsDb2 = (convId, steps) => {
+    const dbPath = path.join(convDir2, convId + '.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0);');
+      const ins = db.prepare('INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)');
+      for (const s of steps) ins.run(s.idx, s.step_type, s.status);
+    } finally {
+      db.close();
+    }
+  };
+  // A: status=1 pending tool call (step_type 132) -> busy + openToolCall!
+  makeStepsDb2(A, [{ idx: 1, step_type: 101, status: 3 }, { idx: 2, step_type: 132, status: 1 }]);
+  // B: tail has status=2 at idx 2 followed by status=8 at idx 3 -> busy via SQLite tail!
+  makeStepsDb2(B, [{ idx: 1, step_type: 101, status: 3 }, { idx: 2, step_type: 132, status: 2 }, { idx: 3, step_type: 15, status: 8 }]);
+  // C: old orphaned status=2 at idx 1 followed by 3 completed steps (idx 2, 3, 4 status=3) -> MUST be idle (tail-only scan)!
+  makeStepsDb2(C, [
+    { idx: 1, step_type: 132, status: 2 },
+    { idx: 2, step_type: 15, status: 3 },
+    { idx: 3, step_type: 101, status: 3 },
+    { idx: 4, step_type: 15, status: 3 },
+  ]);
+
+  // Hung hub server to prove bounded rpcTimeoutMs aborts cleanly and falls back to SQLite.
+  const hungServer = http.createServer(() => { /* intentionally never responds */ });
+  await new Promise((r) => hungServer.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    hungServer.closeAllConnections?.();
+    await new Promise((r) => hungServer.close(r));
+  });
+  fs.writeFileSync(path.join(daemonDir2, 'hub_55001.json'), JSON.stringify({ pid: process.pid, httpPort: hungServer.address().port, httpsPort: 0, csrfToken: 'tok-hung' }));
+
+  const fallbackRows = await wakeModule.inspectSessions({ homeDir: dir2, env: {}, rpcTimeoutMs: 60 });
+  const fbA = fallbackRows.find((r) => r.sessionId === A);
+  const fbB = fallbackRows.find((r) => r.sessionId === B);
+  const fbC = fallbackRows.find((r) => r.sessionId === C);
+  assert.equal(fbA.isBusy, true);
+  assert.equal(fbA.isIdle, false);
+  assert.equal(fbA.sessionStatus, 'busy');
+  assert.ok(fbA.openToolCall, 'step_type 132 with status 1 must populate openToolCall');
+  assert.equal(fbB.isBusy, true);
+  assert.equal(fbB.isIdle, false);
+  assert.equal(fbB.sessionStatus, 'busy');
+  assert.equal(fbC.isBusy, false, 'historical orphaned status=2 outside latest 3 steps must NOT mark idle DB busy');
+  assert.equal(fbC.isIdle, true);
+  assert.equal(fbC.sessionStatus, 'idle');
+});
