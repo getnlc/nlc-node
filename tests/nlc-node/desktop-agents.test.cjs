@@ -158,8 +158,26 @@ test('doorbell.register accepts mixed-case Windows env var names and still rejec
         plug: 'fake',
         env: { [badName]: 'val' },
       }),
-      /Doorbell env must be an object of NAME: text pairs/,
+      (err) => err && err.status === 400 && /Doorbell env must be an object of NAME: text pairs/.test(err.message),
       `invalid env name ${JSON.stringify(badName)} must be rejected`,
+    );
+  }
+
+  for (const badEnv of [
+    JSON.parse('{"__proto__":"val"}'),
+    { constructor: 'val' },
+    { prototype: 'val' },
+    { toString: 'val' },
+  ]) {
+    assert.throws(
+      () => doorbell.register({
+        agentId: B,
+        command: process.execPath,
+        plug: 'fake',
+        env: badEnv,
+      }),
+      (err) => err && err.status === 400 && /Doorbell env must be an object of NAME: text pairs/.test(err.message),
+      `prototype-polluting / Object.prototype env key ${JSON.stringify(Object.keys(badEnv))} must be rejected with 400`,
     );
   }
 });
@@ -260,4 +278,49 @@ test('createDesktopAgentSync surfaces doorbell.register failures via onRegisterE
   ]));
   sync.sync();
   assert.deepEqual(sync.registrationErrors(), [], 'registrationErrors must clear when agent is no longer listed by succeeded plug');
+
+  // 6) Failing under a different plug with the SAME error message still logs visibly, and registerSelf() clears the error immediately.
+  const altSpecFile = path.join(base, 'alt-spec.json');
+  const altPlugFile = path.join(plugs, 'alt-plug.cjs');
+  fs.writeFileSync(
+    altPlugFile,
+    'const fs=require("node:fs");module.exports={desktop:{agents:()=>JSON.parse(fs.readFileSync(' + JSON.stringify(altSpecFile) + ',"utf8"))}};',
+  );
+  fs.writeFileSync(specFile, JSON.stringify([
+    { agentId: B, sessionId: 's-b', command: process.execPath, env: { '1BAD': 'x' }, updatedAt: 100 },
+  ]));
+  fs.writeFileSync(altSpecFile, JSON.stringify([]));
+  const logsBeforePlugSwitch = logged.length;
+  fakeNow = 31000;
+  sync.sync();
+  assert.equal(logged.length, logsBeforePlugSwitch + 1);
+  assert.equal(sync.registrationErrors()[0].plug, 'flaky');
+
+  // Switch B to fail under alt-plug with the exact same error message -> must log again because plug changed.
+  fs.writeFileSync(specFile, JSON.stringify([]));
+  fs.writeFileSync(altSpecFile, JSON.stringify([
+    { agentId: B, sessionId: 's-b', command: process.execPath, env: { '1BAD': 'x' }, updatedAt: 200 },
+  ]));
+  fakeNow = 36000;
+  sync.sync();
+  assert.equal(logged.length, logsBeforePlugSwitch + 2, 'same error message under a different plug must emit a new console.error warning');
+  assert.equal(sync.registrationErrors()[0].plug, 'alt');
+
+  // Self-registering B clears its registrationError immediately (before any subsequent sync).
+  sync.registerSelf({ agentId: B, runtime: 'custom', chatAnchor: 'chat-b', mode: 'stream' });
+  assert.deepEqual(sync.registrationErrors(), [], 'registerSelf must clear stale registrationErrors for that agentId');
+
+  // 7) Removing a plug file from plugsDirs clears its stale registrationErrors on the next sync().
+  fs.writeFileSync(altSpecFile, JSON.stringify([
+    { agentId: A, sessionId: 's-a', command: process.execPath, env: { '1BAD': 'x' } },
+  ]));
+  fakeNow = 41000;
+  sync.sync();
+  assert.equal(sync.registrationErrors().length, 1);
+  assert.equal(sync.registrationErrors()[0].agentId, A);
+  assert.equal(sync.registrationErrors()[0].plug, 'alt');
+  fs.unlinkSync(altPlugFile);
+  fakeNow = 46000;
+  sync.sync();
+  assert.deepEqual(sync.registrationErrors(), [], 'removing a plug must clear its stale registrationErrors on sync');
 });

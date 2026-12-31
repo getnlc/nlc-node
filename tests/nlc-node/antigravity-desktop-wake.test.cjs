@@ -1036,6 +1036,12 @@ test('Windows antigravity-plug with ProgramFiles env registers all discovered ag
   fs.mkdirSync(path.dirname(lsBin), { recursive: true });
   fs.writeFileSync(lsBin, 'fake-ls-binary');
 
+  // Create a portable fake node.exe under <ProgramFiles>\nodejs so this test never depends on host OS process.execPath.
+  const nodeDir = path.join(pfDir, 'nodejs');
+  fs.mkdirSync(nodeDir, { recursive: true });
+  const fakeNodeExe = path.join(nodeDir, 'node.exe');
+  fs.writeFileSync(fakeNodeExe, 'fake-node');
+
   // Seed two switched-on Antigravity agents with conversation DBs.
   const convDir = path.join(dir, '.gemini', 'antigravity', 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
@@ -1045,7 +1051,8 @@ test('Windows antigravity-plug with ProgramFiles env registers all discovered ag
 
   // 1) End-to-end Windows env with mixed-case ProgramFiles + SystemRoot -> antigravity-plug -> createDesktopAgentSync -> real createDoorbell.
   const winEnv = {
-    PATH: path.dirname(process.execPath),
+    PATH: nodeDir,
+    NLC_WAKE_NODE_PLACES: '',
     ProgramFiles: pfDir,
     SystemRoot: 'C:\\Windows',
     LOCALAPPDATA: localAppData,
@@ -1072,10 +1079,6 @@ test('Windows antigravity-plug with ProgramFiles env registers all discovered ag
 
   // 2) Verify antigravity-plug desktopAgents propagates ProgramFiles / PROGRAMFILES into wakeEnv cleanly,
   //    and findWakeRunner finds node.exe under PROGRAMFILES\nodejs when PATH is empty.
-  const nodeDir = path.join(pfDir, 'nodejs');
-  fs.mkdirSync(nodeDir, { recursive: true });
-  const fakeNodeExe = path.join(nodeDir, 'node.exe');
-  fs.writeFileSync(fakeNodeExe, 'fake-node');
   const rowsFromUpper = plug.desktop.agents({
     homeDir: dir,
     platform: 'win32',
