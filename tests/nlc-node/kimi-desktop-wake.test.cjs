@@ -86,9 +86,9 @@ test('the plug offers each switched-on Kimi worker with mailCapabilities ["agent
   assert.ok(fs.existsSync(rows[0].args[0]) && rows[0].args[0].startsWith(stateRoot));
 });
 
-test('the plug declares no desktop place, config root, installer, or attach hook', () => {
+test('the plug declares desktop places, config root, and Central MCP setup with no attach hook', () => {
   assert.equal(typeof plug.desktop.agents, 'function');
-  for (const name of ['places', 'configRoot', 'installerArgs']) assert.equal(plug.desktop[name], undefined);
+  for (const name of ['places', 'configRoot', 'installerArgs', 'ensureCentralMcp']) assert.equal(typeof plug.desktop[name], 'function');
   assert.equal(plug.attach, undefined);
 });
 

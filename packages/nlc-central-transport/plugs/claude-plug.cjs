@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, registerDoorbell, ringDoorbell } = require('./plug-client.cjs');
-const { upsertJsonMcpServer, removeJsonMcpServer } = require('./mcp-config-util.cjs');
+const { upsertJsonMcpServer, removeJsonMcpServer, installCentralMcpFiles } = require('./mcp-config-util.cjs');
 const { createRuntimeDriver, normalizeInspectResult, readTranscriptTailLines } = require('./runtime-driver-contract.cjs');
 const { discoverInstallationCredentialFiles } = require('./profile-discovery.cjs');
 
@@ -396,6 +396,7 @@ const driver = createRuntimeDriver({
 
 // how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
+  label: 'Claude Code',
   driver,
   // Imported registrations are lookup hints only. A sibling plug may not replace this runtime.
   receivedInput: claudeReceivedInput,
@@ -411,6 +412,81 @@ const desktop = Object.freeze({
   },
   configRoot({ homeDir, env }) { return env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'); },
   installerArgs(where) { return []; },
+  ensureCentralMcp({ setup, homeDir = os.homedir(), platform = process.platform, env = process.env, stateRoot = '', nodeDir = path.dirname(process.execPath), runner = null, gapFillOnly = false } = {}) {
+    const root = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
+    const targetFiles = [path.join(root, '.claude.json')];
+    const homeClaudeJson = path.join(homeDir, '.claude.json');
+    if (!env.CLAUDE_CONFIG_DIR && path.resolve(homeClaudeJson) !== path.resolve(targetFiles[0])) {
+      targetFiles.push(homeClaudeJson);
+    }
+    return installCentralMcpFiles({
+      runtime: 'claude',
+      configRoot: root,
+      targetFiles,
+      setup,
+      includeType: true,
+      stateRoot,
+      nodeDir,
+      platform,
+      runner,
+      createDir: true,
+      gapFillOnly,
+    });
+  },
+  companions: Object.freeze([
+    Object.freeze({
+      name: 'claude-desktop',
+      label: 'Claude Desktop',
+      places({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+        const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+        const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+        const existing = findClaudeDesktopConfigDirs({ homeDir, platform, env });
+        const defaults = platform === 'darwin'
+          ? [path.join(homeDir, 'Library', 'Application Support', 'Claude'), '/Applications/Claude.app', path.join(homeDir, 'Applications', 'Claude.app')]
+          : platform === 'win32'
+            ? [path.join(roaming, 'Claude'), path.join(local, 'AnthropicClaude'), path.join(local, 'Programs', 'Claude')]
+            : [path.join(env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'Claude')];
+        return [...new Set([...existing, ...defaults])];
+      },
+      configRoot({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+        if (typeof env.NLC_CLAUDE_DESKTOP_CONFIG_DIR === 'string' && env.NLC_CLAUDE_DESKTOP_CONFIG_DIR.trim()) {
+          return env.NLC_CLAUDE_DESKTOP_CONFIG_DIR.trim();
+        }
+        const existing = findClaudeDesktopConfigDirs({ homeDir, platform, env });
+        if (existing.length) return existing[0];
+        if (platform === 'win32') return path.join(env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'Claude');
+        if (platform === 'darwin') return path.join(homeDir, 'Library', 'Application Support', 'Claude');
+        return path.join(env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'Claude');
+      },
+      installerArgs() { return []; },
+      ensureCentralMcp({ setup, homeDir = os.homedir(), platform = process.platform, env = process.env, stateRoot = '', nodeDir = path.dirname(process.execPath), runner = null, gapFillOnly = false } = {}) {
+        const explicit = typeof env.NLC_CLAUDE_DESKTOP_CONFIG_DIR === 'string' && env.NLC_CLAUDE_DESKTOP_CONFIG_DIR.trim()
+          ? env.NLC_CLAUDE_DESKTOP_CONFIG_DIR.trim()
+          : '';
+        const existing = findClaudeDesktopConfigDirs({ homeDir, platform, env });
+        const fallbackDir = platform === 'win32'
+          ? path.join(env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'Claude')
+          : platform === 'darwin'
+            ? path.join(homeDir, 'Library', 'Application Support', 'Claude')
+            : path.join(env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'Claude');
+        const root = explicit || existing[0] || fallbackDir;
+        const dirs = explicit ? [root] : (existing.length ? existing : [root]);
+        return installCentralMcpFiles({
+          runtime: 'claude-desktop',
+          configRoot: root,
+          targetFiles: dirs.map((dir) => path.join(dir, 'claude_desktop_config.json')),
+          setup,
+          includeType: false,
+          stateRoot,
+          nodeDir,
+          platform,
+          runner,
+          createDir: true,
+          gapFillOnly,
+        });
+      },
+    }),
+  ]),
   // the Claude desktop agents this computer can wake, each with the command the Doorbell runs to wake it: a real node program
   // running claude-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no agent is offered.
   agents({ homeDir, env, platform, programDir, stateRoot }) { return desktopAgents({ homeDir, env, platform, programDir, stateRoot }); },

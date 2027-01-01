@@ -1,14 +1,14 @@
 'use strict';
 
-// External Kimi runtime plug for NLC Node's Doorbell.
+// External Kimi runtime plug for NLC Node's Doorbell and automatic Central MCP setup.
 // Lists the Kimi conversations this computer has switched on (desktop.agents) with mailCapabilities: ['agentmail'] (no memo,
-// because Kimi has no natural hook in Node). Declares no desktop place, config root, installer, or attach hook: Node never
-// connects Central to a Kimi app by itself.
+// because Kimi has no natural hook in Node) and configures Kimi's Central MCP server non-destructively when present.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { ringDoorbell } = require('./plug-client.cjs');
+const { installCentralMcpFiles } = require('./mcp-config-util.cjs');
 const { createRuntimeDriver, normalizeInspectResult, readTranscriptTailLines } = require('./runtime-driver-contract.cjs');
 
 function findNodeProgram({ env = process.env, platform = process.platform } = {}) {
@@ -185,8 +185,114 @@ const driver = createRuntimeDriver({
   completeWake: kimiCompleteWake,
 });
 
+function kimiConfigRoot({ homeDir = os.homedir(), env = process.env } = {}) {
+  if (typeof env.KIMI_HOME === 'string' && env.KIMI_HOME.trim()) return env.KIMI_HOME.trim();
+  return path.join(homeDir, '.kimi');
+}
+
+function kimiPlaces({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+  const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+  const places = [
+    kimiConfigRoot({ homeDir, env }),
+    path.join(homeDir, '.kimi-code'),
+  ];
+  if (platform === 'darwin') {
+    places.push('/Applications/Kimi.app', path.join(homeDir, 'Applications', 'Kimi.app'), path.join(homeDir, 'Library', 'Application Support', 'Kimi'));
+  } else if (platform === 'win32') {
+    places.push(path.join(local, 'Programs', 'Kimi'), path.join(roaming, 'Kimi'));
+  }
+  return [...new Set(places)];
+}
+
+function ensureCentralMcp({ setup, homeDir = os.homedir(), platform = process.platform, env = process.env, stateRoot = '', nodeDir = path.dirname(process.execPath), runner = null, gapFillOnly = false } = {}) {
+  const root = kimiConfigRoot({ homeDir, env });
+  const kimiCodeDir = path.join(homeDir, '.kimi-code');
+  const targetFiles = [path.join(kimiCodeDir, 'mcp.json')];
+  if (fs.existsSync(root) && path.resolve(root) !== path.resolve(kimiCodeDir)) {
+    targetFiles.push(path.join(root, 'mcp.json'));
+  }
+  return installCentralMcpFiles({
+    runtime: 'kimi',
+    configRoot: root,
+    targetFiles,
+    setup,
+    includeType: false,
+    stateRoot,
+    nodeDir,
+    platform,
+    runner,
+    createDir: true,
+    gapFillOnly,
+  });
+}
+
+function detectWakeConflicts({ homeDir = os.homedir(), env = process.env, activeAgents = [] } = {}) {
+  const wakeMod = require('./kimi-desktop-wake.cjs');
+  const dir = wakeMod.bindingsDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const activeByAgent = new Map();
+  for (const row of Array.isArray(activeAgents) ? activeAgents : []) {
+    if (row && typeof row.agentId === 'string' && typeof row.sessionId === 'string' && row.sessionId) {
+      activeByAgent.set(row.agentId, row.sessionId);
+    }
+  }
+  const conflicts = [];
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue;
+    let binding;
+    try { binding = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
+    if (!binding || binding.enabled !== true || typeof binding.agentId !== 'string' || typeof binding.conversationId !== 'string') continue;
+    const currentSession = activeByAgent.get(binding.agentId);
+    if (currentSession && currentSession !== binding.conversationId) {
+      conflicts.push({
+        kind: 'legacy_binding',
+        plug: 'kimi',
+        runtimeLabel: 'Kimi',
+        agentId: binding.agentId,
+        agentName: typeof binding.name === 'string' && binding.name.trim() ? binding.name.trim() : binding.agentId,
+        holderSessionId: binding.conversationId,
+        activeSessionId: currentSession,
+        filePath: path.join(dir, name),
+      });
+    }
+  }
+  return conflicts;
+}
+
+function reconcileWakeConflict({ homeDir = os.homedir(), env = process.env, agentId, sessionId } = {}) {
+  if (!agentId || !sessionId) return { ok: false, changed: false };
+  const wakeMod = require('./kimi-desktop-wake.cjs');
+  const dir = wakeMod.bindingsDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return { ok: true, changed: false }; }
+  let changed = false;
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue;
+    const filePath = path.join(dir, name);
+    let binding;
+    try { binding = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { continue; }
+    if (!binding || binding.enabled !== true || binding.agentId !== agentId) continue;
+    if (binding.conversationId === sessionId) continue;
+    const next = { ...binding, enabled: false, disabledAt: new Date().toISOString(), disabledReason: 'wake_switched' };
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    changed = true;
+  }
+  return { ok: true, changed };
+}
+
 const desktop = Object.freeze({
+  label: 'Kimi',
   driver,
+  places: kimiPlaces,
+  configRoot: kimiConfigRoot,
+  installerArgs() { return []; },
+  ensureCentralMcp,
+  detectWakeConflicts,
+  reconcileWakeConflict,
   receivedInput: kimiReceivedInput,
   completeWake: kimiCompleteWake,
   async resolveRegistrations({homeDir,env,id}) {

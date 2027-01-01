@@ -1,15 +1,14 @@
 'use strict';
 
 // External Antigravity runtime plug for NLC Node's six fixed ports:
-// maps Antigravity's native hook events <-> Node's five hook ports and lists the Antigravity workers the Doorbell can wake (desktop.agents).
-// It declares no desktop place, config root or installer: Node never connects Central to an Antigravity app by itself, it only offers the workers
-// this computer has switched on, so Central holds a mail capability for them.
+// maps Antigravity's native hook events <-> Node's five hook ports, auto-configures NLC Central MCP
+// non-destructively when Antigravity is present, and lists the Antigravity workers the Doorbell can wake (desktop.agents).
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { deliverPort, ringDoorbell } = require('./plug-client.cjs');
-const { upsertJsonMcpServer, removeJsonMcpServer } = require('./mcp-config-util.cjs');
+const { upsertJsonMcpServer, removeJsonMcpServer, installCentralMcpFiles } = require('./mcp-config-util.cjs');
 const { createRuntimeDriver, normalizeInspectResult } = require('./runtime-driver-contract.cjs');
 const { discoverInstallationCredentialFiles } = require('./profile-discovery.cjs');
 
@@ -356,8 +355,115 @@ const driver = createRuntimeDriver({
   completeWake: antigravityCompleteWake,
 });
 
+function antigravityConfigRoot({ homeDir = os.homedir(), env = process.env } = {}) {
+  if (typeof env.NLC_ANTIGRAVITY_CONFIG_DIR === 'string' && env.NLC_ANTIGRAVITY_CONFIG_DIR.trim()) {
+    return env.NLC_ANTIGRAVITY_CONFIG_DIR.trim();
+  }
+  if (typeof env.GEMINI_CONFIG_DIR === 'string' && env.GEMINI_CONFIG_DIR.trim()) {
+    return env.GEMINI_CONFIG_DIR.trim();
+  }
+  return path.join(homeDir, '.gemini', 'config');
+}
+
+function antigravityPlaces({ homeDir = os.homedir(), platform = process.platform, env = process.env } = {}) {
+  const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+  const roaming = env.APPDATA || path.join(homeDir, 'AppData', 'Roaming');
+  const places = [
+    antigravityConfigRoot({ homeDir, env }),
+    path.join(homeDir, '.gemini', 'antigravity'),
+  ];
+  if (platform === 'darwin') {
+    places.push('/Applications/Antigravity.app', path.join(homeDir, 'Applications', 'Antigravity.app'));
+  } else if (platform === 'win32') {
+    places.push(path.join(local, 'Programs', 'Antigravity'), path.join(roaming, 'Antigravity'));
+  }
+  return [...new Set(places)];
+}
+
+function ensureCentralMcp({ setup, homeDir = os.homedir(), platform = process.platform, env = process.env, stateRoot = '', nodeDir = path.dirname(process.execPath), runner = null, gapFillOnly = false } = {}) {
+  const root = antigravityConfigRoot({ homeDir, env });
+  const targetFiles = [path.join(root, 'mcp_config.json')];
+  return installCentralMcpFiles({
+    runtime: 'antigravity',
+    configRoot: root,
+    targetFiles,
+    setup,
+    includeType: false,
+    stateRoot,
+    nodeDir,
+    platform,
+    runner,
+    createDir: true,
+    gapFillOnly,
+  });
+}
+
+function detectWakeConflicts({ homeDir = os.homedir(), env = process.env, activeAgents = [] } = {}) {
+  const wakeMod = require('./antigravity-desktop-wake.cjs');
+  const dir = wakeMod.bindingsDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const activeByAgent = new Map();
+  for (const row of Array.isArray(activeAgents) ? activeAgents : []) {
+    if (row && typeof row.agentId === 'string' && typeof row.sessionId === 'string' && row.sessionId) {
+      activeByAgent.set(row.agentId, row.sessionId);
+    }
+  }
+  const conflicts = [];
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue;
+    let binding;
+    try { binding = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { continue; }
+    if (!binding || binding.enabled !== true || typeof binding.agentId !== 'string' || typeof binding.conversationId !== 'string') continue;
+    const currentSession = activeByAgent.get(binding.agentId);
+    if (currentSession && currentSession !== binding.conversationId) {
+      conflicts.push({
+        kind: 'legacy_binding',
+        plug: 'antigravity',
+        runtimeLabel: 'Antigravity',
+        agentId: binding.agentId,
+        agentName: typeof binding.name === 'string' && binding.name.trim() ? binding.name.trim() : binding.agentId,
+        holderSessionId: binding.conversationId,
+        activeSessionId: currentSession,
+        filePath: path.join(dir, name),
+      });
+    }
+  }
+  return conflicts;
+}
+
+function reconcileWakeConflict({ homeDir = os.homedir(), env = process.env, agentId, sessionId } = {}) {
+  if (!agentId || !sessionId) return { ok: false, changed: false };
+  const wakeMod = require('./antigravity-desktop-wake.cjs');
+  const dir = wakeMod.bindingsDir({ homeDir, env });
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return { ok: true, changed: false }; }
+  let changed = false;
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue;
+    const filePath = path.join(dir, name);
+    let binding;
+    try { binding = JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { continue; }
+    if (!binding || binding.enabled !== true || binding.agentId !== agentId) continue;
+    if (binding.conversationId === sessionId) continue;
+    const next = { ...binding, enabled: false, disabledAt: new Date().toISOString(), disabledReason: 'wake_switched' };
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    changed = true;
+  }
+  return { ok: true, changed };
+}
+
 const desktop = Object.freeze({
+  label: 'Antigravity',
   driver,
+  places: antigravityPlaces,
+  configRoot: antigravityConfigRoot,
+  installerArgs() { return []; },
+  ensureCentralMcp,
+  detectWakeConflicts,
+  reconcileWakeConflict,
   agents({ homeDir, env, platform, programDir, stateRoot }) { return desktopAgents({ homeDir, env, platform, programDir, stateRoot }); },
   claimsWake(name) { return require('./antigravity-desktop-wake.cjs').isAntigravityFamilyRuntime(name); },
   applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./antigravity-desktop-wake.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },

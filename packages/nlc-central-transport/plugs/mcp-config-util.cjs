@@ -351,6 +351,248 @@ function removeTomlMcpServer({ filePath, serverName = 'nlc-opensky', stateRoot =
   return { ok: true, changed: true, filePath };
 }
 
+function originOfUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    return new URL(value.trim()).origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isMaintainedRunnerMcpEntry(entry) {
+  if (!isPlainObject(entry)) return false;
+  const envObj = isPlainObject(entry.env) ? entry.env : {};
+  if (envObj.NLC_CENTRAL_TRANSPORT_MODE === 'mcp') return true;
+  const args = Array.isArray(entry.args) ? entry.args.map(String).join(' ') : '';
+  return /managed-runtime[\\/]+entry\b/i.test(args) || args.includes('NLC_CENTRAL_TRANSPORT_MODE');
+}
+
+function isManagedCentralStdioEntry(entry) {
+  if (!isPlainObject(entry)) return false;
+  if (isMaintainedRunnerMcpEntry(entry)) return true;
+  const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+  const joinedArgs = args.join(' ');
+  const envObj = isPlainObject(entry.env) ? entry.env : {};
+  if (typeof envObj.NLC_CENTRAL_CREDENTIAL_FILE === 'string' && envObj.NLC_CENTRAL_CREDENTIAL_FILE) return true;
+  if (typeof envObj.NLC_CENTRAL_RUNTIME_EXCHANGE_URL === 'string' && envObj.NLC_CENTRAL_RUNTIME_EXCHANGE_URL) return true;
+  if (typeof envObj.NLC_CENTRAL_CONFIG_ROOT === 'string' && envObj.NLC_CENTRAL_CONFIG_ROOT) return true;
+  if (/(?:^|[\\/])mcp\.cjs\b/i.test(joinedArgs) || joinedArgs.includes('nlc-central-v2') || joinedArgs.includes('nlc-central-transport')) return true;
+  return false;
+}
+
+function isForeignCentralMcpEntry(existing, expectedUrl = '') {
+  if (existing === undefined || existing === null) return false;
+  if (!isPlainObject(existing)) return true;
+  const wantOrigin = originOfUrl(expectedUrl);
+  const existingUrl = (isPlainObject(existing.env) && typeof existing.env.NLC_CENTRAL_RUNTIME_EXCHANGE_URL === 'string' && existing.env.NLC_CENTRAL_RUNTIME_EXCHANGE_URL)
+    || (typeof existing.url === 'string' ? existing.url : '');
+  const haveOrigin = originOfUrl(existingUrl);
+  if (haveOrigin && wantOrigin && haveOrigin !== wantOrigin) return true;
+  if (isManagedCentralStdioEntry(existing)) return false;
+  if (haveOrigin && wantOrigin && haveOrigin === wantOrigin) return false;
+  return true;
+}
+
+function ensureCentralStdioMcp({ filePath, serverName = 'nlc-central', entry, expectedUrl = '', stateRoot = '', createDir = false, gapFillOnly = false } = {}) {
+  if (!filePath || !serverName || !isPlainObject(entry)) {
+    return { ok: false, skipped: true, changed: false, reason: 'invalid_arguments', filePath: filePath || '' };
+  }
+  const parentDir = path.dirname(filePath);
+  if (!fs.existsSync(parentDir)) {
+    if (!createDir) {
+      return { ok: true, skipped: true, changed: false, reason: 'parent_missing', filePath };
+    }
+    fs.mkdirSync(parentDir, { recursive: true });
+  }
+
+  let existed = false;
+  let config = {};
+  if (fs.existsSync(filePath)) {
+    existed = true;
+    try {
+      const cleaned = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      config = cleaned.trim() ? JSON.parse(cleaned) : {};
+    } catch {
+      return { ok: false, skipped: true, changed: false, reason: 'invalid_json', filePath };
+    }
+    if (!isPlainObject(config)) {
+      return { ok: false, skipped: true, changed: false, reason: 'invalid_json', filePath };
+    }
+    if (config.mcpServers !== undefined && !isPlainObject(config.mcpServers)) {
+      return { ok: false, skipped: true, changed: false, reason: 'invalid_mcp_servers', filePath };
+    }
+  }
+
+  const currentServers = isPlainObject(config.mcpServers) ? config.mcpServers : {};
+  const priorEntry = Object.prototype.hasOwnProperty.call(currentServers, serverName) ? currentServers[serverName] : undefined;
+  if (priorEntry !== undefined) {
+    if (util.isDeepStrictEqual(priorEntry, entry)) {
+      return { ok: true, changed: false, filePath };
+    }
+    if (isForeignCentralMcpEntry(priorEntry, expectedUrl)) {
+      return { ok: false, keptForeign: true, changed: false, reason: 'foreign_central_mcp', filePath };
+    }
+    if (isMaintainedRunnerMcpEntry(priorEntry) || gapFillOnly) {
+      return { ok: true, changed: false, preservedMaintained: isMaintainedRunnerMcpEntry(priorEntry), filePath };
+    }
+  }
+
+  snapshotBeforeWrite(stateRoot, filePath, {
+    format: 'json',
+    existed,
+    serverName,
+    priorEntry: priorEntry === undefined ? null : priorEntry,
+  });
+
+  const next = {
+    ...config,
+    mcpServers: {
+      ...currentServers,
+      [serverName]: entry,
+    },
+  };
+  writeFileAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+  return { ok: true, changed: true, filePath };
+}
+
+function readJsonQuiet(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeCentralCredentialIfSafe({ configRoot, setup } = {}) {
+  if (!configRoot || !isPlainObject(setup)) {
+    return { ok: false, reason: 'invalid_setup', credentialPath: '' };
+  }
+  const token = setup.installationToken || setup.runtimeInstallationToken;
+  const digest = setup.localPrincipalDigest;
+  const exchangeUrl = setup.runtimeExchangeUrl;
+  if (typeof token !== 'string' || !token || typeof digest !== 'string' || !/^[a-f0-9]{64}$/i.test(digest) || typeof exchangeUrl !== 'string' || !exchangeUrl) {
+    return { ok: false, reason: 'incomplete_setup', credentialPath: '' };
+  }
+  const credentialPath = path.join(configRoot, 'nlc-central-v2', 'credentials', 'nlc-central-installation.json');
+  const prior = readJsonQuiet(credentialPath);
+  if (isPlainObject(prior)) {
+    const samePrincipal = prior.localPrincipalDigest === digest && prior.runtimeExchangeUrl === exchangeUrl;
+    const sameToken = (prior.runtimeInstallationToken || prior.installationToken) === token;
+    const sameSource = Boolean(setup.sourceId) && prior.sourceId === setup.sourceId;
+    if (!samePrincipal || (!sameToken && !sameSource)) {
+      return { ok: false, keptForeign: true, changed: false, reason: 'foreign_credential', credentialPath };
+    }
+    if (samePrincipal && sameToken) {
+      return { ok: true, changed: false, credentialPath };
+    }
+  }
+  const next = {
+    ...(isPlainObject(prior) ? prior : {}),
+    runtimeInstallationToken: token,
+    installationToken: token,
+    localPrincipalDigest: digest,
+    runtimeExchangeUrl: exchangeUrl,
+    ...(typeof setup.sourceId === 'string' && setup.sourceId ? { sourceId: setup.sourceId } : {}),
+    ...(typeof setup.runtime === 'string' && setup.runtime ? { runtime: setup.runtime } : {}),
+  };
+  fs.mkdirSync(path.dirname(credentialPath), { recursive: true, mode: 0o700 });
+  writeFileAtomic(credentialPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  return { ok: true, changed: true, credentialPath };
+}
+
+function resolveCentralMcpLaunch({ configRoot = '', nodeDir = path.dirname(process.execPath), platform = process.platform, runner = null } = {}) {
+  const exeName = platform === 'win32' ? 'node.exe' : 'node';
+  const scriptCandidates = [];
+  if (configRoot) {
+    const managed = path.join(configRoot, 'nlc-central-v2', 'data', 'nlc-central-runner', 'managed-runtime');
+    for (const marker of ['ready.txt', 'previous-ready.txt']) {
+      try {
+        const fields = fs.readFileSync(path.join(managed, marker), 'utf8').trim().split(/\s+/);
+        if (fields.length === 3) {
+          const pkgMcp = path.join(managed, fields[1], 'node_modules', 'nlc-central-transport', 'bin', 'mcp.cjs');
+          const rtNode = path.join(managed, fields[0], platform === 'win32' ? 'node.exe' : path.join('bin', 'node'));
+          if (fs.existsSync(pkgMcp) && fs.existsSync(rtNode)) {
+            return { command: rtNode, mcpScript: pkgMcp };
+          }
+          if (fs.existsSync(pkgMcp)) scriptCandidates.push(pkgMcp);
+        }
+      } catch { /* absent */ }
+    }
+  }
+  if (platform === 'darwin') {
+    scriptCandidates.push(path.join(nodeDir, '..', 'Resources', 'central-transport', 'bin', 'mcp.cjs'));
+  }
+  scriptCandidates.push(
+    path.join(nodeDir, 'central-transport', 'bin', 'mcp.cjs'),
+    path.resolve(__dirname, '..', 'bin', 'mcp.cjs'),
+  );
+  const mcpScript = scriptCandidates.find((file) => {
+    try { return fs.existsSync(file); } catch { return false; }
+  }) || scriptCandidates[0];
+  const shippedNode = path.join(nodeDir, 'central-runtime', exeName);
+  let command = '';
+  if (fs.existsSync(shippedNode)) command = shippedNode;
+  else if (runner && typeof runner.file === 'string' && runner.file && (!Array.isArray(runner.prefix) || runner.prefix.length === 0)) command = runner.file;
+  else command = process.execPath;
+  return { command, mcpScript };
+}
+
+function installCentralMcpFiles({
+  runtime,
+  configRoot,
+  targetFiles = [],
+  setup,
+  includeType = false,
+  stateRoot = '',
+  nodeDir = path.dirname(process.execPath),
+  platform = process.platform,
+  runner = null,
+  createDir = false,
+  gapFillOnly = false,
+} = {}) {
+  if (!runtime || !configRoot || !Array.isArray(targetFiles) || !targetFiles.length) {
+    return { ok: false, reason: 'invalid_arguments', targets: [] };
+  }
+  const cred = writeCentralCredentialIfSafe({ configRoot, setup });
+  if (!cred.ok) {
+    return { ok: false, keptForeign: Boolean(cred.keptForeign), reason: cred.reason || 'credential_failed', targets: [] };
+  }
+  const launch = resolveCentralMcpLaunch({ configRoot, nodeDir, platform, runner });
+  const entry = {
+    ...(includeType ? { type: 'stdio' } : {}),
+    command: launch.command,
+    args: [launch.mcpScript, '--credential-file', cred.credentialPath, '--runtime', runtime],
+    env: {
+      NLC_CENTRAL_RUNTIME: runtime,
+      NLC_CENTRAL_CONFIG_ROOT: configRoot,
+      NLC_CENTRAL_CREDENTIAL_FILE: cred.credentialPath,
+      NLC_CENTRAL_RUNTIME_EXCHANGE_URL: setup.runtimeExchangeUrl,
+    },
+  };
+  const targets = [];
+  for (const filePath of targetFiles) {
+    targets.push(ensureCentralStdioMcp({
+      filePath,
+      serverName: 'nlc-central',
+      entry,
+      expectedUrl: setup.runtimeExchangeUrl,
+      stateRoot,
+      createDir,
+      gapFillOnly,
+    }));
+  }
+  const anyForeign = targets.some((t) => t.keptForeign === true);
+  const allOk = targets.every((t) => t.ok === true);
+  return {
+    ok: allOk,
+    keptForeign: anyForeign,
+    changed: cred.changed || targets.some((t) => t.changed === true),
+    credentialPath: cred.credentialPath,
+    targets,
+  };
+}
+
 module.exports = {
   BACKUP_FILENAME,
   upsertJsonMcpServer,
@@ -358,4 +600,10 @@ module.exports = {
   upsertTomlMcpServer,
   removeTomlMcpServer,
   renderTomlMcpSection,
+  isMaintainedRunnerMcpEntry,
+  isForeignCentralMcpEntry,
+  ensureCentralStdioMcp,
+  writeCentralCredentialIfSafe,
+  resolveCentralMcpLaunch,
+  installCentralMcpFiles,
 };

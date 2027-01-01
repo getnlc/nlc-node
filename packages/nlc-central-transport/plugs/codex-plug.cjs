@@ -483,6 +483,7 @@ const driver = createRuntimeDriver({
 
 // how NLC Node's Central connection finds this runtime's desktop agent on a computer (Node itself names no runtime).
 const desktop = Object.freeze({
+  label: 'Codex',
   driver,
   places({ homeDir, platform, env }) {
     const local = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');

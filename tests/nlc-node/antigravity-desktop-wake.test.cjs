@@ -32,9 +32,9 @@ test('the plug offers each switched-on worker to the Doorbell with the command t
   assert.equal(rows.length, 1); assert.equal(rows[0].agentId, A); assert.equal(rows[0].command, process.execPath);
   assert.ok(fs.existsSync(rows[0].args[0]) && rows[0].args[0].startsWith(stateRoot));
 });
-test('the plug declares no desktop place, config root or installer, so Node never tries to connect Central to an Antigravity app by itself', () => {
+test('the plug declares desktop places, config root, and Central MCP setup while leaving attach undefined', () => {
   assert.equal(typeof plug.desktop.agents, 'function');
-  for (const name of ['places', 'configRoot', 'installerArgs']) assert.equal(plug.desktop[name], undefined);
+  for (const name of ['places', 'configRoot', 'installerArgs', 'ensureCentralMcp']) assert.equal(typeof plug.desktop[name], 'function');
   assert.equal(plug.attach, undefined);
 });
 test('the Node puts the listed workers on its Doorbell under the antigravity plug and takes a disabled one off', t => {

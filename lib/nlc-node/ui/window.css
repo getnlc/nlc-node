@@ -24,9 +24,9 @@ ul { list-style: none; }
 
 .views { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .view { position: absolute; inset: 0; display: flex; flex-direction: column; transition: transform .22s ease, opacity .22s ease; }
-.view.activity { transform: translateX(100%); opacity: 0; visibility: hidden; pointer-events: none; background: var(--bg); }
-#app.show-activity .view.main { transform: translateX(-12%); opacity: 0; pointer-events: none; }
-#app.show-activity .view.activity { transform: none; opacity: 1; visibility: visible; pointer-events: auto; }
+.view.activity, .view.agents { transform: translateX(100%); opacity: 0; visibility: hidden; pointer-events: none; background: var(--bg); }
+#app.show-activity .view.main, #app.show-agents .view.main { transform: translateX(-12%); opacity: 0; pointer-events: none; }
+#app.show-activity .view.activity, #app.show-agents .view.agents { transform: none; opacity: 1; visibility: visible; pointer-events: auto; }
 
 .notice { flex: none; max-height: 55%; overflow-y: auto; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .folders-section { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -84,12 +84,30 @@ ul { list-style: none; }
 .clip-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 28px; } /* the same in every state, so the lines above never move */
 .sky-dot { width: 7px; height: 7px; margin: 0 4.5px 0 .5px; border-radius: 50%; background: var(--mute); flex: none; } /* as wide as the crossed microphone, so the name never moves */
 .sky-dot.on { background: var(--ok); }
+.sky-dot.warn { background: var(--warn); }
 .sky-mute { width: 16px; height: 16px; margin-left: -4px; flex: none; fill: none; stroke: var(--mute); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .clip-actions * + .sky-note { margin-left: 4px; }
 .sky-note { font-size: 11.5px; color: var(--mute); }
 .clip-actions .btn, .os-signin .btn { height: 26px; padding: 0 10px; font-size: 12.5px; }
 .notice.mic { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 6px; }
 .notice.mic .btn { margin: 0; flex: none; }
+.notice.wake-conflict { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding-block: 8px; background: var(--warn-bg); }
+.notice.wake-conflict b { color: var(--warn-fg); }
+.notice.wake-conflict p { color: var(--fg); }
+.notice.wake-conflict .btn { margin: 0; height: 26px; padding: 0 10px; font-size: 12px; }
+.agents-list { padding: 4px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+.agents-list .day { padding: 8px 4px 2px; }
+.ag-row { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bar); display: flex; flex-direction: column; gap: 6px; }
+.ag-row.conflicted { border-color: var(--warn); background: var(--warn-bg); }
+.ag-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ag-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+.ag-rt { flex: none; font-size: 11px; color: var(--mute); }
+.ag-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; min-width: 0; }
+.ag-meta { font-size: 11.5px; color: var(--mute); flex: 1 1 160px; min-width: 0; }
+.ag-bind { display: flex; align-items: center; gap: 6px; }
+.ag-select { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; font-size: 12px; outline: none; }
+.ag-select:focus { border-color: var(--accent); }
+.ag-btn { height: 26px; padding: 0 10px; font-size: 12px; flex: none; }
 /* OpenSky's settings: the NLC App's settings modal (ui/public/css/style.css, #settings-modal-inner and .se-*), in this window's colours. */
 .view.skydive { position: fixed; inset: 0; z-index: 8; align-items: center; justify-content: center; background: var(--scrim); opacity: 0; visibility: hidden; pointer-events: none; }
 #app.show-skydive .view.skydive { opacity: 1; visibility: visible; pointer-events: auto; }
@@ -128,7 +146,7 @@ ul { list-style: none; }
 /* In a window of its own (the launcher, or anything as small as the panel) the modal is the whole window. */
 @media (max-width: 520px) { .se-inner { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; padding: var(--space-4); } .se-columns, .se-left-col { gap: var(--space-2); } .se-left-col { min-width: 96px; padding-right: var(--space-2); } }
 .os-wizard { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.modal-page .hdr, .modal-page .view.main, .modal-page .view.activity { display: none; }
+.modal-page .hdr, .modal-page .view.main, .modal-page .view.activity, .modal-page .view.agents { display: none; }
 .modal-page .view.skydive { transition: none; }
 .modal-page .se-inner { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; }
 /* the window has no title bar of its own: it is moved by the modal's heading */
