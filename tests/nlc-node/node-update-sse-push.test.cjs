@@ -2,6 +2,7 @@
 // Event-driven self-update push over the live Central /runtime/agentmail/stream SSE connection.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -9,7 +10,7 @@ const path = require('node:path');
 const { createProvider } = require('../../lib/carrier-receiver-provider.cjs');
 const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 const { createCentralConnector } = require('../../lib/nlc-node/central.cjs');
-const { createSelfUpdater, BUILD_FILE, ATTEMPT_FILE, DOWNLOAD_RETRY_MS, INSTALL_RETRY_MS } = require('../../lib/nlc-node/self-update.cjs');
+const { createSelfUpdater, launchInstaller, canonicalPayloadFile, BUILD_FILE, ATTEMPT_FILE, DOWNLOAD_RETRY_MS, INSTALL_RETRY_MS } = require('../../lib/nlc-node/self-update.cjs');
 const { createNodeApp } = require('../../lib/nlc-node/app.cjs');
 
 const SHA_A = 'a'.repeat(64);
@@ -937,5 +938,311 @@ test('app.cjs serializes concurrent /node-ws onUpdateNotice and Central SSE onUp
     assert.equal(calls[1].via, 'sse');
   } finally {
     await app.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Central release-channel verification & download-base isolation (Ed25519)
+// ---------------------------------------------------------------------------
+
+function makeEd25519Pair() {
+  const pair = crypto.generateKeyPairSync('ed25519');
+  return {
+    privateKey: pair.privateKey,
+    publicKeyB64: pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+  };
+}
+
+function signChecksumLine(privateKey, sha256, fileName) {
+  const text = `${sha256}  ${fileName}\n`;
+  const sig = crypto.sign(null, Buffer.from(text, 'utf8'), privateKey).toString('base64');
+  return { text, sig };
+}
+
+test('app.cjs + self-update verifies against Central /downloads/nlc-node/current/ when paired server is stale, sets NLC_NODE_DOWNLOAD_BASE, and preserves origin.txt', async (t) => {
+  const { privateKey, publicKeyB64 } = makeEd25519Pair();
+  const OLD_SHA = '1'.repeat(64);
+  const NEW_SHA = '2'.repeat(64);
+  const oldRelease = signChecksumLine(privateKey, OLD_SHA, 'payload-win-x64.zip');
+  const newRelease = signChecksumLine(privateKey, NEW_SHA, 'payload-win-x64.zip');
+
+  const base = tmpDir(t, 'nlc-central-stale-paired-');
+  const stateRoot = path.join(base, 'state');
+  const nodeDir = path.join(base, 'node');
+  const plugs = path.join(base, 'plugs');
+  const cfg = path.join(base, 'cfg');
+  fs.mkdirSync(stateRoot, { recursive: true });
+  fs.mkdirSync(path.join(nodeDir, 'node-install'), { recursive: true });
+  fs.mkdirSync(plugs, { recursive: true });
+  fs.writeFileSync(path.join(stateRoot, 'origin.txt'), 'https://paired.example\n', 'utf8');
+  fs.writeFileSync(path.join(stateRoot, BUILD_FILE), `${OLD_SHA}\n`, 'utf8');
+  fs.writeFileSync(
+    path.join(nodeDir, 'node-install', 'install.ps1'),
+    "# NLC Node bundled installer\n$Origin = '__NLC_ORIGIN__'\n",
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(plugs, 'fake-plug.cjs'),
+    'module.exports={desktop:{places:()=>[],configRoot:()=>' + JSON.stringify(cfg) + ',installerArgs:()=>[],agents:()=>[{agentId:"agent-1",sessionId:"session-1",command:process.execPath}]}};',
+  );
+  const credDir = path.join(cfg, 'nlc-central-v2', 'credentials');
+  fs.mkdirSync(credDir, { recursive: true });
+  fs.writeFileSync(path.join(credDir, 'nlc-central-installation.json'), JSON.stringify(makeCred('https://central.example')));
+
+  const fetches = [];
+  const launches = [];
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    fetches.push(u);
+    if (u.startsWith('https://evil.example')) {
+      assert.fail(`untrusted eventData.origin must never be fetched: ${u}`);
+    }
+    if (u === 'https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256.sig') {
+      return okTextResponse(newRelease.sig);
+    }
+    if (u === 'https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256') {
+      return okTextResponse(newRelease.text);
+    }
+    if (u === 'https://paired.example/downloads/nlc-node/payload/win-x64.zip.sha256.sig') {
+      return okTextResponse(oldRelease.sig);
+    }
+    if (u === 'https://paired.example/downloads/nlc-node/payload/win-x64.zip.sha256') {
+      return okTextResponse(oldRelease.text);
+    }
+    return okTextResponse('', 404);
+  };
+
+  let capturedMailOpts = null;
+  const app = createNodeApp({
+    stateRoot,
+    homeDir: base,
+    nodeDir,
+    platform: 'win32',
+    reportedOs: 'win32',
+    env: {},
+    installRaeaImpl: null,
+    installSkydiveImpl: null,
+    registerOpenskyMcpImpl: null,
+    askRetryMs: 60000,
+    fetchImpl,
+    openskyIdlePollMs: 10,
+    skydiveOptions: { visiting: async () => false },
+    createSelfUpdaterImpl: (opts) => createSelfUpdater({
+      ...opts,
+      arch: 'x64',
+      updatePublicKey: publicKeyB64,
+      launch: async (details) => {
+        launches.push(details);
+        await launchInstaller({
+          ...details,
+          execFileImpl: (_file, _args, _opts, cb) => cb(null),
+        });
+      },
+    }),
+    centralOptions: {
+      disableWatchdog: true,
+      plugsDirs: [plugs],
+      plugNames: ['fake'],
+      createMail: (opts) => {
+        capturedMailOpts = opts;
+        return { async start() {}, async stop() {} };
+      },
+    },
+  });
+
+  await app.start();
+  try {
+    await new Promise((r) => setImmediate(r));
+    assert.ok(capturedMailOpts && typeof capturedMailOpts.onUpdateAvailable === 'function');
+
+    capturedMailOpts.onUpdateAvailable(
+      {
+        type: 'node_update_available',
+        origin: 'https://evil.example',
+        sha256: { 'payload-win-x64.zip': NEW_SHA },
+      },
+      { event: 'node_update_available', origin: 'https://central.example' },
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(launches.length, 1, 'update should verify against Central and launch cleanly');
+    assert.equal(launches[0].sha256, NEW_SHA);
+    assert.equal(launches[0].downloadBase, 'https://central.example/downloads/nlc-node/current');
+    assert.equal(fetches.some((u) => u.startsWith('https://evil.example')), false, 'must never fetch eventData.origin');
+    assert.equal(
+      fetches.includes('https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256.sig'),
+      true,
+      'must verify signature against Central canonical release path first',
+    );
+
+    const writtenScript = fs.readFileSync(launches[0].scriptPath, 'utf8');
+    assert.match(writtenScript, /\$Origin = 'https:\/\/paired\.example'/, 'bundled installer must retain paired origin for pairing');
+    assert.doesNotMatch(writtenScript, /https:\/\/central\.example/, 'bundled installer __NLC_ORIGIN__ must not be overwritten with Central origin');
+
+    const runnerScript = fs.readFileSync(launches[0].runnerPath, 'utf8');
+    assert.match(
+      runnerScript,
+      /\$env:NLC_NODE_DOWNLOAD_BASE = 'https:\/\/central\.example\/downloads\/nlc-node\/current'/,
+      'Windows runner must pass Central download base via NLC_NODE_DOWNLOAD_BASE',
+    );
+    assert.match(
+      runnerScript,
+      new RegExp(`\\$env:NLC_NODE_EXPECT_SHA = '${NEW_SHA}'`),
+      'Windows runner must enforce NLC_NODE_EXPECT_SHA',
+    );
+
+    assert.equal(fs.readFileSync(path.join(stateRoot, 'origin.txt'), 'utf8').trim(), 'https://paired.example', 'origin.txt must remain untouched');
+    const attempt = JSON.parse(fs.readFileSync(path.join(stateRoot, ATTEMPT_FILE), 'utf8'));
+    assert.equal(attempt.stage, 'launched');
+    assert.equal(attempt.error, undefined);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('self-update.checkNow verifies inline eventData.signatures, selects matching downloadBase, and fails closed immediately on forged inline signature', async (t) => {
+  const good = makeEd25519Pair();
+  const attacker = makeEd25519Pair();
+  const OLD_SHA = '3'.repeat(64);
+  const NEW_SHA = '4'.repeat(64);
+  const validCentral = signChecksumLine(good.privateKey, NEW_SHA, 'payload-win-x64.zip');
+  const stalePaired = signChecksumLine(good.privateKey, OLD_SHA, 'payload-win-x64.zip');
+  const forged = signChecksumLine(attacker.privateKey, NEW_SHA, 'payload-win-x64.zip');
+
+  const nodeDir = tmpDir(t, 'nlc-inline-sig-node-');
+  fs.mkdirSync(path.join(nodeDir, 'node-install'), { recursive: true });
+  fs.writeFileSync(path.join(nodeDir, 'node-install', 'install.ps1'), "# NLC Node\n$Origin = '__NLC_ORIGIN__'\n", 'utf8');
+
+  // 1) Forged inline signature -> immediate fail-closed invalid_signature with 0 network fetches.
+  {
+    const fetches = [];
+    const launches = [];
+    const stateRoot = tmpDir(t, 'nlc-inline-forged-');
+    const updater = createSelfUpdater({
+      stateRoot,
+      origin: 'https://paired.example',
+      platform: 'win32',
+      arch: 'x64',
+      nodeDir,
+      updatePublicKey: good.publicKeyB64,
+      fetchImpl: async (url) => { fetches.push(String(url)); return okTextResponse('', 404); },
+      launch: async (d) => { launches.push(d); },
+    });
+    const res = await updater.checkNow(
+      {
+        sha256: { 'payload-win-x64.zip': NEW_SHA },
+        signatures: { 'payload-win-x64.zip': forged.sig },
+      },
+      { centralOrigin: 'https://central.example' },
+    );
+    assert.deepEqual(res, { status: 'untrusted', reason: 'invalid_signature' });
+    assert.equal(fetches.length, 0, 'forged inline signature must fail closed before any network fetch');
+    assert.equal(launches.length, 0);
+    const attempt = JSON.parse(fs.readFileSync(path.join(stateRoot, ATTEMPT_FILE), 'utf8'));
+    assert.equal(attempt.failureKind, 'install');
+    assert.equal(attempt.error, 'invalid_signature');
+  }
+
+  // 2) Valid inline signature + Central serves NEW_SHA -> downloads from Central /current without needing .sha256.sig fetch.
+  {
+    const fetches = [];
+    const launches = [];
+    const stateRoot = tmpDir(t, 'nlc-inline-central-');
+    const updater = createSelfUpdater({
+      stateRoot,
+      origin: 'https://paired.example',
+      platform: 'win32',
+      arch: 'x64',
+      nodeDir,
+      updatePublicKey: good.publicKeyB64,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        fetches.push(u);
+        if (u === 'https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256') {
+          return okTextResponse(validCentral.text);
+        }
+        if (u === 'https://paired.example/downloads/nlc-node/payload/win-x64.zip.sha256') {
+          return okTextResponse(stalePaired.text);
+        }
+        return okTextResponse('', 404);
+      },
+      launch: async (d) => { launches.push(d); },
+    });
+    const res = await updater.checkNow(
+      {
+        sha256: { 'payload-win-x64.zip': NEW_SHA },
+        signatures: { 'payload-win-x64.zip': validCentral.sig },
+        origin: 'https://evil.example',
+      },
+      { centralOrigin: 'https://central.example' },
+    );
+    assert.deepEqual(res, { status: 'started', sha256: NEW_SHA });
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].downloadBase, 'https://central.example/downloads/nlc-node/current');
+    assert.deepEqual(fetches, ['https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256']);
+  }
+
+  // 3) Valid inline signature + Central 404s + paired serves NEW_SHA -> falls back to paired downloadBase ('').
+  {
+    const launches = [];
+    const stateRoot = tmpDir(t, 'nlc-inline-paired-');
+    const updater = createSelfUpdater({
+      stateRoot,
+      origin: 'https://paired.example',
+      platform: 'win32',
+      arch: 'x64',
+      nodeDir,
+      updatePublicKey: good.publicKeyB64,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u === 'https://paired.example/downloads/nlc-node/payload/win-x64.zip.sha256') {
+          return okTextResponse(validCentral.text);
+        }
+        return okTextResponse('', 404);
+      },
+      launch: async (d) => { launches.push(d); },
+    });
+    const res = await updater.checkNow(
+      {
+        sha256: { 'win-x64.zip': NEW_SHA },
+        signatures: { 'win-x64.zip': validCentral.sig },
+      },
+      { centralOrigin: 'https://central.example' },
+    );
+    assert.deepEqual(res, { status: 'started', sha256: NEW_SHA });
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].downloadBase || '', '');
+  }
+
+  // 4) Valid inline signature + neither Central nor paired serves NEW_SHA -> origin_stale_build (failureKind: download).
+  {
+    const launches = [];
+    const stateRoot = tmpDir(t, 'nlc-inline-stale-');
+    const updater = createSelfUpdater({
+      stateRoot,
+      origin: 'https://paired.example',
+      platform: 'win32',
+      arch: 'x64',
+      nodeDir,
+      updatePublicKey: good.publicKeyB64,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('.sha256')) return okTextResponse(stalePaired.text);
+        return okTextResponse('', 404);
+      },
+      launch: async (d) => { launches.push(d); },
+    });
+    const res = await updater.checkNow(
+      {
+        sha256: { 'payload-win-x64.zip': NEW_SHA },
+        signatures: { 'payload-win-x64.zip': validCentral.sig },
+      },
+      { centralOrigin: 'https://central.example' },
+    );
+    assert.equal(res.reason, 'origin_stale_build');
+    assert.equal(launches.length, 0);
+    const attempt = JSON.parse(fs.readFileSync(path.join(stateRoot, ATTEMPT_FILE), 'utf8'));
+    assert.equal(attempt.failureKind, 'download');
+    assert.equal(attempt.error, 'origin_stale_build');
   }
 });

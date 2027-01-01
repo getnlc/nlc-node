@@ -1,13 +1,17 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
+const ROOT = path.resolve(__dirname, '..', '..');
 const SELF_UPDATE_PATH = path.resolve(__dirname, '..', '..', 'lib', 'nlc-node', 'self-update.cjs');
 const selfUpdate = require(SELF_UPDATE_PATH);
-const { createSelfUpdater, BUILD_FILE, ATTEMPT_FILE, DOWNLOAD_RETRY_MS, INSTALL_RETRY_MS } = selfUpdate;
+const { createSelfUpdater, launchInstaller, BUILD_FILE, ATTEMPT_FILE, DOWNLOAD_RETRY_MS, INSTALL_RETRY_MS } = selfUpdate;
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -445,4 +449,295 @@ test('event-driven invariant: self-update.cjs contains no setInterval or setTime
   const src = fs.readFileSync(SELF_UPDATE_PATH, 'utf8');
   assert.equal(/\bsetInterval\s*\(/.test(src), false, 'self-update.cjs must not use setInterval');
   assert.equal(/\bsetTimeout\s*\(/.test(src), false, 'self-update.cjs must not use setTimeout');
+});
+
+function signPayloadLine(privateKey, sha256, fileName) {
+  const text = `${sha256}  ${fileName}\n`;
+  const sig = crypto.sign(null, Buffer.from(text, 'utf8'), privateKey).toString('base64');
+  return { text, sig };
+}
+
+test('Central 404 fallback to stale paired server (fetchedSha !== normSha) fails closed with origin_stale_build and 5m download cooldown (not invalid_signature)', async (t) => {
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const pubB64 = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const oldRel = signPayloadLine(pair.privateKey, SHA_A, 'payload-win-x64.zip');
+  const newRel = signPayloadLine(pair.privateKey, SHA_B, 'payload-win-x64.zip');
+
+  const stateRoot = tmpStateRoot(t);
+  const nodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-stale-node-'));
+  t.after(() => fs.rmSync(nodeDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(nodeDir, 'node-install'), { recursive: true });
+  fs.writeFileSync(path.join(nodeDir, 'node-install', 'install.ps1'), "# NLC Node\n$Origin = '__NLC_ORIGIN__'\n", 'utf8');
+
+  let clock = 1_700_000_000_000;
+  let centralPublished = false;
+  const launches = [];
+  const updater = createSelfUpdater({
+    stateRoot,
+    origin: 'https://paired.example',
+    platform: 'win32',
+    arch: 'x64',
+    nodeDir,
+    updatePublicKey: pubB64,
+    now: () => clock,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (centralPublished && u === 'https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256.sig') {
+        return { ok: true, status: 200, async text() { return newRel.sig; } };
+      }
+      if (centralPublished && u === 'https://central.example/downloads/nlc-node/current/payload-win-x64.zip.sha256') {
+        return { ok: true, status: 200, async text() { return newRel.text; } };
+      }
+      if (u === 'https://paired.example/downloads/nlc-node/payload/win-x64.zip.sha256.sig') {
+        return { ok: true, status: 200, async text() { return oldRel.sig; } };
+      }
+      if (u === 'https://paired.example/downloads/nlc-node/payload/win-x64.zip.sha256') {
+        return { ok: true, status: 200, async text() { return oldRel.text; } };
+      }
+      return { ok: false, status: 404, async text() { return ''; } };
+    },
+    launch: async (d) => { launches.push(d); },
+  });
+
+  const first = await updater.checkNow(
+    { sha256: { 'payload-win-x64.zip': SHA_B } },
+    { centralOrigin: 'https://central.example' },
+  );
+  assert.equal(first.reason, 'origin_stale_build');
+  assert.equal(launches.length, 0);
+  const attempt = readAttempt(stateRoot);
+  assert.equal(attempt.failureKind, 'download');
+  assert.equal(attempt.error, 'origin_stale_build');
+
+  // Waits at 4m59s, retries at 5m00s (NOT 1-hour invalid_signature lockout).
+  clock += FIVE_MIN_MS - 1000;
+  assert.equal((await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' })).status, 'waiting');
+
+  centralPublished = true;
+  clock += 1000;
+  const recovered = await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' });
+  assert.deepEqual(recovered, { status: 'started', sha256: SHA_B });
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].downloadBase, 'https://central.example/downloads/nlc-node/current');
+});
+
+test('tampered signature when fetchedSha === normSha fails closed with invalid_signature and 1-hour install lockout', async (t) => {
+  const realPair = crypto.generateKeyPairSync('ed25519');
+  const forgedPair = crypto.generateKeyPairSync('ed25519');
+  const pubB64 = realPair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const forged = signPayloadLine(forgedPair.privateKey, SHA_B, 'payload-win-x64.zip');
+
+  const stateRoot = tmpStateRoot(t);
+  const nodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-tamper-node-'));
+  t.after(() => fs.rmSync(nodeDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(nodeDir, 'node-install'), { recursive: true });
+  fs.writeFileSync(path.join(nodeDir, 'node-install', 'install.ps1'), "# NLC Node\n$Origin = '__NLC_ORIGIN__'\n", 'utf8');
+
+  let clock = 1_700_000_000_000;
+  let launches = 0;
+  const updater = createSelfUpdater({
+    stateRoot,
+    origin: 'https://paired.example',
+    platform: 'win32',
+    arch: 'x64',
+    nodeDir,
+    updatePublicKey: pubB64,
+    now: () => clock,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith('.sha256.sig')) return { ok: true, status: 200, async text() { return forged.sig; } };
+      if (u.endsWith('.sha256')) return { ok: true, status: 200, async text() { return forged.text; } };
+      return { ok: false, status: 404, async text() { return ''; } };
+    },
+    launch: async () => { launches += 1; },
+  });
+
+  const first = await updater.checkNow(
+    { sha256: { 'payload-win-x64.zip': SHA_B } },
+    { centralOrigin: 'https://central.example' },
+  );
+  assert.deepEqual(first, { status: 'untrusted', reason: 'invalid_signature' });
+  assert.equal(launches, 0);
+  const attempt = readAttempt(stateRoot);
+  assert.equal(attempt.failureKind, 'install');
+  assert.equal(attempt.error, 'invalid_signature');
+
+  // Enforces 1-hour install cooldown (still waiting at 5m and 59m59s).
+  clock += FIVE_MIN_MS;
+  assert.equal((await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' })).status, 'waiting');
+  clock += ONE_HOUR_MS - FIVE_MIN_MS - 1000;
+  assert.equal((await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' })).status, 'waiting');
+});
+
+test('launchInstaller writes NLC_NODE_DOWNLOAD_BASE into Windows, Linux, and macOS runners only when set', async (t) => {
+  const dir = tmpStateRoot(t);
+  const noopExec = (_file, _args, _opts, cb) => cb(null);
+
+  const winRunner = path.join(dir, 'run-win.ps1');
+  await launchInstaller({
+    platform: 'win32',
+    scriptPath: path.join(dir, 'install.ps1'),
+    runnerPath: winRunner,
+    sha256: SHA_A,
+    downloadBase: 'https://central.example/downloads/nlc-node/current',
+    execFileImpl: noopExec,
+  });
+  const winText = fs.readFileSync(winRunner, 'utf8');
+  assert.match(winText, /\$env:NLC_NODE_DOWNLOAD_BASE = 'https:\/\/central\.example\/downloads\/nlc-node\/current'/);
+
+  const linRunner = path.join(dir, 'run-linux.sh');
+  await launchInstaller({
+    platform: 'linux',
+    scriptPath: path.join(dir, 'install.sh'),
+    runnerPath: linRunner,
+    sha256: SHA_A,
+    downloadBase: 'https://central.example/downloads/nlc-node/current',
+    execFileImpl: noopExec,
+  });
+  const linText = fs.readFileSync(linRunner, 'utf8');
+  assert.match(linText, /NLC_NODE_DOWNLOAD_BASE='https:\/\/central\.example\/downloads\/nlc-node\/current'/);
+
+  const macRunner = path.join(dir, 'run-mac.sh');
+  await launchInstaller({
+    platform: 'darwin',
+    scriptPath: path.join(dir, 'install.sh'),
+    runnerPath: macRunner,
+    sha256: SHA_A,
+    downloadBase: 'https://central.example/downloads/nlc-node/current',
+    execFileImpl: noopExec,
+  });
+  const macText = fs.readFileSync(macRunner, 'utf8');
+  assert.match(macText, /NLC_NODE_DOWNLOAD_BASE='https:\/\/central\.example\/downloads\/nlc-node\/current'/);
+
+  const defaultRunner = path.join(dir, 'run-default.sh');
+  await launchInstaller({
+    platform: 'linux',
+    scriptPath: path.join(dir, 'install.sh'),
+    runnerPath: defaultRunner,
+    sha256: SHA_A,
+    execFileImpl: noopExec,
+  });
+  assert.doesNotMatch(fs.readFileSync(defaultRunner, 'utf8'), /NLC_NODE_DOWNLOAD_BASE/);
+});
+
+test('install.ps1 and install.sh validate NLC_NODE_DOWNLOAD_BASE strictly, use canonical filenames, and preserve $Origin', async (t) => {
+  const ps1Path = path.join(ROOT, 'ui', 'lib', 'node-install', 'install.ps1');
+  const ps1Copy = path.join(ROOT, 'installer', 'nlc-node', 'one-line', 'install.ps1');
+  const shPath = path.join(ROOT, 'ui', 'lib', 'node-install', 'install.sh');
+  const shCopy = path.join(ROOT, 'installer', 'nlc-node', 'one-line', 'install.sh');
+
+  const ps1Src = fs.readFileSync(ps1Path, 'utf8');
+  const shSrc = fs.readFileSync(shPath, 'utf8');
+  assert.equal(ps1Src, fs.readFileSync(ps1Copy, 'utf8'), 'install.ps1 copies must stay byte-identical');
+  assert.equal(shSrc, fs.readFileSync(shCopy, 'utf8'), 'install.sh copies must stay byte-identical');
+
+  assert.match(ps1Src, /NLC_NODE_DOWNLOAD_BASE/, 'install.ps1 must support NLC_NODE_DOWNLOAD_BASE');
+  assert.match(ps1Src, /payload-win-x64\.zip/, 'install.ps1 must fetch canonical payload-win-x64.zip when NLC_NODE_DOWNLOAD_BASE is set');
+  assert.match(shSrc, /NLC_NODE_DOWNLOAD_BASE/, 'install.sh must support NLC_NODE_DOWNLOAD_BASE');
+  assert.match(shSrc, /payload-macos-arm64\.tar\.gz/, 'install.sh must map mac-arm64 to canonical payload-macos-arm64.tar.gz');
+  assert.match(shSrc, /payload-macos-x64\.tar\.gz/, 'install.sh must map mac-x64 to canonical payload-macos-x64.tar.gz');
+  assert.match(shSrc, /payload-\$KIND\.tar\.gz/, 'install.sh must map linux arch to canonical payload-linux-*.tar.gz');
+
+  if (process.platform === 'win32') {
+    const work = tmpStateRoot(t);
+    const localAppData = path.join(work, 'local');
+    fs.mkdirSync(localAppData, { recursive: true });
+    const rendered = path.join(work, 'install-test.ps1');
+    fs.writeFileSync(
+      rendered,
+      ps1Src.split('__NLC_ORIGIN__').join('https://paired.example').split('__NLC_LINK__').join(''),
+      'utf8',
+    );
+
+    // Reject non-https, non-loopback, and lookalike loopback download bases fail-closed.
+    for (const badBase of [
+      'http://evil.example/downloads/nlc-node/current',
+      'http://localhost.evil.example/downloads/nlc-node/current',
+      'http://127.0.0.1.evil.example/downloads/nlc-node/current',
+      'file:///C:/Windows/Temp',
+      'https://user@evil.example/downloads',
+    ]) {
+      const res = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', rendered],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            LOCALAPPDATA: localAppData,
+            APPDATA: localAppData,
+            NLC_NODE_DOWNLOAD_BASE: badBase,
+            NLC_NODE_UNINSTALL: '',
+            NLC_NODE_EXPECT_SHA: '',
+          },
+          timeout: 15000,
+        },
+      );
+      assert.notEqual(res.status, 0, `install.ps1 must reject invalid NLC_NODE_DOWNLOAD_BASE=${badBase}`);
+      assert.match(
+        `${res.stdout}\n${res.stderr}`,
+        /download address is not allowed/i,
+        `expected explicit fail-closed rejection for ${badBase}`,
+      );
+    }
+
+    // Valid loopback NLC_NODE_DOWNLOAD_BASE fetches canonical payload-win-x64.zip + .sha256 from download base, not $Origin.
+    const hits = [];
+    const payloadBytes = Buffer.from('not-a-real-zip-for-sha-check');
+    const payloadSha = crypto.createHash('sha256').update(payloadBytes).digest('hex');
+    const server = http.createServer((req, res) => {
+      hits.push(req.url);
+      if (req.url === '/downloads/nlc-node/current/payload-win-x64.zip') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(payloadBytes);
+        return;
+      }
+      if (req.url === '/downloads/nlc-node/current/payload-win-x64.zip.sha256') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(`${payloadSha}  payload-win-x64.zip\n`);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const { port } = server.address();
+
+    // Expect SHA mismatch stops cleanly right after downloading and checking SHA, before touching install dir.
+    // Must use async spawn (not spawnSync) so this process's loopback HTTP server can serve requests.
+    const otherSha = 'f'.repeat(64);
+    const dlRes = await new Promise((resolve, reject) => {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', rendered],
+        {
+          env: {
+            ...process.env,
+            LOCALAPPDATA: localAppData,
+            APPDATA: localAppData,
+            NLC_NODE_DOWNLOAD_BASE: `http://127.0.0.1:${port}/downloads/nlc-node/current/`,
+            NLC_NODE_EXPECT_SHA: otherSha,
+            NLC_NODE_UNINSTALL: '',
+          },
+        },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+      child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+    assert.notEqual(dlRes.status, 0, 'mismatched NLC_NODE_EXPECT_SHA must still fail closed');
+    assert.match(`${dlRes.stdout}\n${dlRes.stderr}`, /not the one that was announced/i);
+    assert.deepEqual(
+      hits,
+      [
+        '/downloads/nlc-node/current/payload-win-x64.zip',
+        '/downloads/nlc-node/current/payload-win-x64.zip.sha256',
+      ],
+      'install.ps1 must fetch canonical payload and .sha256 from validated NLC_NODE_DOWNLOAD_BASE',
+    );
+  }
 });

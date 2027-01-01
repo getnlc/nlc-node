@@ -11,6 +11,36 @@ LABEL='com.nlc.node'
 say() { printf '%s\n' "$*"; }
 fail() { printf '\nNLC Node could not be installed: %s\n' "$*" >&2; exit 1; }
 
+validate_download_base() {
+  _raw="$1"
+  case "$_raw" in
+    ''|*[[:space:]]*|*\'*|*\"*|*\<*|*\>*|*@*) return 1 ;;
+  esac
+  case "$_raw" in
+    https://*)
+      _rest="${_raw#https://}"
+      _hostport="${_rest%%/*}"
+      _host="${_hostport%%:*}"
+      [ -n "$_host" ] || return 1
+      case "$_host" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+      if [ "$_hostport" != "$_host" ]; then
+        _port="${_hostport#*:}"
+        case "$_port" in ''|*[!0-9]*) return 1 ;; esac
+      fi ;;
+    http://127.0.0.1/*|http://127.0.0.1:*/*|http://localhost/*|http://localhost:*/*)
+      _rest="${_raw#http://}"
+      _hostport="${_rest%%/*}"
+      _host="${_hostport%%:*}"
+      if [ "$_hostport" != "$_host" ]; then
+        _port="${_hostport#*:}"
+        case "$_port" in ''|*[!0-9]*) return 1 ;; esac
+      fi ;;
+    *)
+      return 1 ;;
+  esac
+  return 0
+}
+
 main() {
   UNINSTALL=0
   for arg in "$@"; do
@@ -75,8 +105,22 @@ main() {
   else
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
     say "1/5  Downloading NLC Node..."
-    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$DL_TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
-    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$DL_TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
+    case "$KIND" in
+      mac-arm64) CANONICAL_FILE='payload-macos-arm64.tar.gz' ;;
+      mac-x64) CANONICAL_FILE='payload-macos-x64.tar.gz' ;;
+      *) CANONICAL_FILE="payload-$KIND.tar.gz" ;;
+    esac
+    PAYLOAD_URL="$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz"
+    SHA_URL="$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256"
+    if [ -n "${NLC_NODE_DOWNLOAD_BASE:-}" ]; then
+      validate_download_base "$NLC_NODE_DOWNLOAD_BASE" || fail "the download address is not allowed. Nothing was installed."
+      DL_BASE="$NLC_NODE_DOWNLOAD_BASE"
+      while :; do case "$DL_BASE" in */) DL_BASE="${DL_BASE%/}" ;; *) break ;; esac; done
+      PAYLOAD_URL="$DL_BASE/$CANONICAL_FILE"
+      SHA_URL="$DL_BASE/$CANONICAL_FILE.sha256"
+    fi
+    curl -fsSL "$PAYLOAD_URL" -o "$DL_TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
+    curl -fsSL "$SHA_URL" -o "$DL_TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
     WANT="$(awk '{print $1; exit}' "$DL_TMP/payload.sha256")"
     if command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$DL_TMP/payload.tar.gz" | awk '{print $1}')"; else GOT="$(sha256sum "$DL_TMP/payload.tar.gz" | awk '{print $1}')"; fi
     [ -n "$WANT" ] && [ "$WANT" = "$GOT" ] || fail "the download is damaged (its check did not match). Nothing was installed. Please try again."
@@ -164,7 +208,7 @@ function run(args) {
       codesign --force --sign - "$APP" >/dev/null 2>&1
     fi
   fi
-  printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
+  [ -f "$BASE/origin.txt" ] || printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
   # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.
   printf '%s\n' "$WANT" > "$BASE/installed-build.txt"
   # Installing is a deliberate start: an earlier Quit (or the Stop just above) must not keep the new copy off.
@@ -281,8 +325,18 @@ linux_main() {
   else
     DL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/nlc-node.XXXXXX")" || fail "could not make a temporary folder."
     say "1/5  Downloading NLC Node..."
-    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz" -o "$DL_TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
-    curl -fsSL "$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256" -o "$DL_TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
+    CANONICAL_FILE="payload-$KIND.tar.gz"
+    PAYLOAD_URL="$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz"
+    SHA_URL="$ORIGIN/downloads/nlc-node/payload/$KIND.tar.gz.sha256"
+    if [ -n "${NLC_NODE_DOWNLOAD_BASE:-}" ]; then
+      validate_download_base "$NLC_NODE_DOWNLOAD_BASE" || fail "the download address is not allowed. Nothing was installed."
+      DL_BASE="$NLC_NODE_DOWNLOAD_BASE"
+      while :; do case "$DL_BASE" in */) DL_BASE="${DL_BASE%/}" ;; *) break ;; esac; done
+      PAYLOAD_URL="$DL_BASE/$CANONICAL_FILE"
+      SHA_URL="$DL_BASE/$CANONICAL_FILE.sha256"
+    fi
+    curl -fsSL "$PAYLOAD_URL" -o "$DL_TMP/payload.tar.gz" || fail "the download did not work. NLC may still be preparing it; please try again in a few minutes."
+    curl -fsSL "$SHA_URL" -o "$DL_TMP/payload.sha256" || fail "the download check file did not arrive. Please try again."
     WANT="$(awk '{print $1; exit}' "$DL_TMP/payload.sha256")"
     if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$DL_TMP/payload.tar.gz" | awk '{print $1}')"
     elif command -v shasum >/dev/null 2>&1; then GOT="$(shasum -a 256 "$DL_TMP/payload.tar.gz" | awk '{print $1}')"
@@ -316,7 +370,7 @@ linux_main() {
   rm -rf "$APP"
   mv "$UNPACKED_LINUX" "$APP" || fail "could not place NLC Node."
   chmod +x "$HOST_BIN" "$APP/central-runtime/node" 2>/dev/null
-  printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
+  [ -f "$BASE/origin.txt" ] || printf '%s\n' "$ORIGIN" > "$BASE/origin.txt"
   # The build now in place (the payload's checksum): the Node reports it, and the server only announces a build that differs.
   printf '%s\n' "$WANT" > "$BASE/installed-build.txt"
   # Installing is a deliberate start: an earlier Quit (or the Stop just above) must not keep the new copy off.

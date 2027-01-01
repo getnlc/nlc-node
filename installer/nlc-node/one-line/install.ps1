@@ -183,8 +183,18 @@ function Install-NlcNode {
     } else {
       Say '1/5  Downloading NLC Node...'
       $zip = Join-Path $Work 'payload.zip'
+      $payloadUrl = "$Origin/downloads/nlc-node/payload/win-x64.zip"
+      $shaUrl = "$Origin/downloads/nlc-node/payload/win-x64.zip.sha256"
+      if ($env:NLC_NODE_DOWNLOAD_BASE) {
+        $dlBase = $env:NLC_NODE_DOWNLOAD_BASE.Trim()
+        if ($dlBase -notmatch '^https://[A-Za-z0-9._-]+(:\d+)?(/[^\s"''<>@]*)?$' -and $dlBase -notmatch '^http://(127\.0\.0\.1|localhost)(:\d+)?/[^\s"''<>@]*$') {
+          Fail 'the download address is not allowed. Nothing was installed.'
+        }
+        $dlBase = $dlBase.TrimEnd('/')
+        $payloadUrl = "$dlBase/payload-win-x64.zip"
+        $shaUrl = "$dlBase/payload-win-x64.zip.sha256"
+      }
       try {
-        $payloadUrl = "$Origin/downloads/nlc-node/payload/win-x64.zip"
         $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
         $got = $false
         if (Test-Path -LiteralPath $curl) {
@@ -193,7 +203,7 @@ function Install-NlcNode {
           try { & $curl -s -L --retry 200 --retry-all-errors --retry-delay 1 --speed-limit 204800 --speed-time 8 -C - -o $zip $payloadUrl 2>$null; $got = ($LASTEXITCODE -eq 0) } catch { $got = $false }
         }
         if (-not $got) { Invoke-WebRequest -UseBasicParsing -Uri $payloadUrl -OutFile $zip }
-        $shaText = (New-Object Net.WebClient).DownloadString("$Origin/downloads/nlc-node/payload/win-x64.zip.sha256")
+        $shaText = (New-Object Net.WebClient).DownloadString($shaUrl)
       } catch { Fail 'the download did not work. NLC may still be preparing it; please try again in a few minutes.' }
       $want = ($shaText.Trim() -split '\s+')[0].ToLowerInvariant()
       $sha = [Security.Cryptography.SHA256]::Create()
