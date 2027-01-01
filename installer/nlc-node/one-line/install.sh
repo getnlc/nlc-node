@@ -12,33 +12,58 @@ say() { printf '%s\n' "$*"; }
 fail() { printf '\nNLC Node could not be installed: %s\n' "$*" >&2; exit 1; }
 
 validate_download_base() {
-  _raw="$1"
-  case "$_raw" in
-    ''|*[[:space:]]*|*\'*|*\"*|*\<*|*\>*|*@*) return 1 ;;
-  esac
-  case "$_raw" in
-    https://*)
-      _rest="${_raw#https://}"
-      _hostport="${_rest%%/*}"
-      _host="${_hostport%%:*}"
-      [ -n "$_host" ] || return 1
-      case "$_host" in *[!A-Za-z0-9._-]*) return 1 ;; esac
-      if [ "$_hostport" != "$_host" ]; then
-        _port="${_hostport#*:}"
-        case "$_port" in ''|*[!0-9]*) return 1 ;; esac
-      fi ;;
-    http://127.0.0.1/*|http://127.0.0.1:*/*|http://localhost/*|http://localhost:*/*)
-      _rest="${_raw#http://}"
-      _hostport="${_rest%%/*}"
-      _host="${_hostport%%:*}"
-      if [ "$_hostport" != "$_host" ]; then
-        _port="${_hostport#*:}"
-        case "$_port" in ''|*[!0-9]*) return 1 ;; esac
-      fi ;;
-    *)
-      return 1 ;;
-  esac
-  return 0
+  (
+    LC_ALL=C
+    export LC_ALL
+    _raw="$1"
+    [ -n "$_raw" ] || exit 1
+    case "$_raw" in
+      *[!A-Za-z0-9:._~/-]*) exit 1 ;;
+    esac
+    case "$_raw" in
+      https://*)
+        _rest="${_raw#https://}"
+        case "$_rest" in
+          */*) _hostport="${_rest%%/*}"; _path="/${_rest#*/}" ;;
+          *) _hostport="$_rest"; _path="" ;;
+        esac
+        case "$_hostport" in
+          *:*)
+            _host="${_hostport%%:*}"
+            _port="${_hostport#*:}"
+            case "$_port" in ''|*[!0-9]*|??????*) exit 1 ;; esac ;;
+          *)
+            _host="$_hostport" ;;
+        esac
+        [ -n "$_host" ] || exit 1
+        case "$_host" in .*|*.|*..*|*[!A-Za-z0-9.-]*) exit 1 ;; esac
+        _rem="$_host"
+        while [ -n "$_rem" ]; do
+          case "$_rem" in
+            *.*) _lbl="${_rem%%.*}"; _rem="${_rem#*.}" ;;
+            *) _lbl="$_rem"; _rem="" ;;
+          esac
+          [ -n "$_lbl" ] || exit 1
+          [ "${#_lbl}" -le 63 ] || exit 1
+          case "$_lbl" in -*|*-|*[!A-Za-z0-9-]*) exit 1 ;; esac
+        done ;;
+      http://127.0.0.1/*|http://127.0.0.1:*/*|http://localhost/*|http://localhost:*/*)
+        _rest="${_raw#http://}"
+        _hostport="${_rest%%/*}"
+        _path="/${_rest#*/}"
+        case "$_hostport" in
+          *:*)
+            _port="${_hostport#*:}"
+            case "$_port" in ''|*[!0-9]*|??????*) exit 1 ;; esac ;;
+        esac ;;
+      *)
+        exit 1 ;;
+    esac
+    case "$_path" in
+      *:*|*/..|*/../*) exit 1 ;;
+    esac
+    exit 0
+  )
 }
 
 main() {

@@ -187,7 +187,11 @@ function Install-NlcNode {
       $shaUrl = "$Origin/downloads/nlc-node/payload/win-x64.zip.sha256"
       if ($env:NLC_NODE_DOWNLOAD_BASE) {
         $dlBase = $env:NLC_NODE_DOWNLOAD_BASE.Trim()
-        if ($dlBase -notmatch '^https://[A-Za-z0-9._-]+(:\d+)?(/[^\s"''<>@]*)?$' -and $dlBase -notmatch '^http://(127\.0\.0\.1|localhost)(:\d+)?/[^\s"''<>@]*$') {
+        $hostLabel = '[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+        $validHttps = $dlBase -cmatch "\Ahttps://$hostLabel(?:\.$hostLabel)*(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/-]*)?\z"
+        $validLoopback = $dlBase -cmatch '\Ahttp://(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?/[A-Za-z0-9._~/-]*\z'
+        $hasDotDot = $dlBase -match '(?:^|/)\.\.(?:/|$)'
+        if ((-not $validHttps -and -not $validLoopback) -or $hasDotDot) {
           Fail 'the download address is not allowed. Nothing was installed.'
         }
         $dlBase = $dlBase.TrimEnd('/')

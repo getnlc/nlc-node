@@ -11,7 +11,7 @@ const path = require('node:path');
 const ROOT = path.resolve(__dirname, '..', '..');
 const SELF_UPDATE_PATH = path.resolve(__dirname, '..', '..', 'lib', 'nlc-node', 'self-update.cjs');
 const selfUpdate = require(SELF_UPDATE_PATH);
-const { createSelfUpdater, launchInstaller, BUILD_FILE, ATTEMPT_FILE, DOWNLOAD_RETRY_MS, INSTALL_RETRY_MS } = selfUpdate;
+const { createSelfUpdater, launchInstaller, normalizeDownloadBase, psQuote, BUILD_FILE, ATTEMPT_FILE, DOWNLOAD_RETRY_MS, INSTALL_RETRY_MS } = selfUpdate;
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -569,7 +569,7 @@ test('tampered signature when fetchedSha === normSha fails closed with invalid_s
   assert.equal((await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' })).status, 'waiting');
 });
 
-test('launchInstaller writes NLC_NODE_DOWNLOAD_BASE into Windows, Linux, and macOS runners only when set', async (t) => {
+test('launchInstaller writes NLC_NODE_DOWNLOAD_BASE when set and explicitly clears it for paired-origin runners on Windows, Linux, and macOS', async (t) => {
   const dir = tmpStateRoot(t);
   const noopExec = (_file, _args, _opts, cb) => cb(null);
 
@@ -609,15 +609,193 @@ test('launchInstaller writes NLC_NODE_DOWNLOAD_BASE into Windows, Linux, and mac
   const macText = fs.readFileSync(macRunner, 'utf8');
   assert.match(macText, /NLC_NODE_DOWNLOAD_BASE='https:\/\/central\.example\/downloads\/nlc-node\/current'/);
 
-  const defaultRunner = path.join(dir, 'run-default.sh');
+  // Paired-origin updates (empty downloadBase) must explicitly clear any ambient NLC_NODE_DOWNLOAD_BASE.
+  const winDefaultRunner = path.join(dir, 'run-win-default.ps1');
   await launchInstaller({
-    platform: 'linux',
-    scriptPath: path.join(dir, 'install.sh'),
-    runnerPath: defaultRunner,
+    platform: 'win32',
+    scriptPath: path.join(dir, 'install.ps1'),
+    runnerPath: winDefaultRunner,
     sha256: SHA_A,
     execFileImpl: noopExec,
   });
-  assert.doesNotMatch(fs.readFileSync(defaultRunner, 'utf8'), /NLC_NODE_DOWNLOAD_BASE/);
+  assert.match(
+    fs.readFileSync(winDefaultRunner, 'utf8'),
+    /Remove-Item Env:NLC_NODE_DOWNLOAD_BASE -ErrorAction SilentlyContinue/,
+    'Windows paired-origin runner must explicitly clear ambient NLC_NODE_DOWNLOAD_BASE',
+  );
+
+  const linDefaultRunner = path.join(dir, 'run-linux-default.sh');
+  await launchInstaller({
+    platform: 'linux',
+    scriptPath: path.join(dir, 'install.sh'),
+    runnerPath: linDefaultRunner,
+    sha256: SHA_A,
+    execFileImpl: noopExec,
+  });
+  assert.match(
+    fs.readFileSync(linDefaultRunner, 'utf8'),
+    /\bNLC_NODE_DOWNLOAD_BASE=''\s/,
+    'Linux paired-origin runner must override ambient NLC_NODE_DOWNLOAD_BASE with empty string',
+  );
+
+  const macDefaultRunner = path.join(dir, 'run-mac-default.sh');
+  await launchInstaller({
+    platform: 'darwin',
+    scriptPath: path.join(dir, 'install.sh'),
+    runnerPath: macDefaultRunner,
+    sha256: SHA_A,
+    execFileImpl: noopExec,
+  });
+  assert.match(
+    fs.readFileSync(macDefaultRunner, 'utf8'),
+    /\bNLC_NODE_DOWNLOAD_BASE=''\s/,
+    'macOS paired-origin runner must override ambient NLC_NODE_DOWNLOAD_BASE with empty string',
+  );
+});
+
+test('psQuote doubles PowerShell 5.1 single quotes and normalizeDownloadBase/launchInstaller reject metacharacters, traversal, queries, fragments, control chars, and non-ASCII', async (t) => {
+  assert.equal(psQuote("a'b"), "'a''b'");
+  assert.equal(psQuote('a\u2018b\u2019c\u201ad\u201be'), "'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'");
+
+  assert.equal(
+    normalizeDownloadBase('https://central.example/downloads/nlc-node/current/'),
+    'https://central.example/downloads/nlc-node/current',
+  );
+  assert.equal(
+    normalizeDownloadBase('http://127.0.0.1:8080/downloads/nlc-node/current/'),
+    'http://127.0.0.1:8080/downloads/nlc-node/current',
+  );
+
+  const dir = tmpStateRoot(t);
+  const noopExec = (_file, _args, _opts, cb) => cb(null);
+  const invalidBases = [
+    'https://central.example/downloads?foo=bar',
+    'https://central.example/downloads#frag',
+    'https://central.example/downloads/../other',
+    'https://central.example/downloads/..',
+    'https://central.example/downloads\\other',
+    'https://central.example/downloads/{a,b}',
+    'https://central.example/downloads/[0-9]',
+    'https://central.example/downloads/%2e%2e',
+    'https://central.example/downloads\x07x',
+    'https://central.example/downloads\nfoo',
+    'https://central.example/downloads/\u2018x\u2019',
+    'https://..',
+    'https://.',
+    'https://-bad.example/downloads',
+    'https://a..b.example/downloads',
+    'http://evil.example/downloads',
+    'http://localhost.evil.example/downloads',
+    'https://user@central.example/downloads',
+  ];
+  for (const bad of invalidBases) {
+    assert.equal(normalizeDownloadBase(bad), '', `normalizeDownloadBase must reject ${JSON.stringify(bad)}`);
+    await assert.rejects(
+      () => launchInstaller({
+        platform: 'win32',
+        scriptPath: path.join(dir, 'install.ps1'),
+        runnerPath: path.join(dir, 'run-bad.ps1'),
+        sha256: SHA_A,
+        downloadBase: bad,
+        execFileImpl: noopExec,
+      }),
+      /invalid downloadBase/,
+      `launchInstaller must reject ${JSON.stringify(bad)}`,
+    );
+  }
+});
+
+test('transient Central 5xx/429/network outage with legacy paired 404 records signature_fetch_failed (5m download cooldown), not missing_signature (1h lockout)', async (t) => {
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const pubB64 = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const newRel = signPayloadLine(pair.privateKey, SHA_B, 'payload-win-x64.zip');
+
+  const nodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nlc-transient-node-'));
+  t.after(() => fs.rmSync(nodeDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(nodeDir, 'node-install'), { recursive: true });
+  fs.writeFileSync(path.join(nodeDir, 'node-install', 'install.ps1'), "# NLC Node\n$Origin = '__NLC_ORIGIN__'\n", 'utf8');
+
+  for (const [label, centralErr] of [
+    ['HTTP 503', async () => ({ ok: false, status: 503, async text() { return 'unavailable'; } })],
+    ['HTTP 429', async () => ({ ok: false, status: 429, async text() { return 'rate limited'; } })],
+    ['network error', async () => { throw new Error('ECONNRESET'); }],
+  ]) {
+    const stateRoot = tmpStateRoot(t);
+    let clock = 1_700_000_000_000;
+    let recovered = false;
+    const launches = [];
+    const updater = createSelfUpdater({
+      stateRoot,
+      origin: 'https://paired.example',
+      platform: 'win32',
+      arch: 'x64',
+      nodeDir,
+      updatePublicKey: pubB64,
+      now: () => clock,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://central.example/')) {
+          if (!recovered) return centralErr();
+          if (u.endsWith('.sha256.sig')) return { ok: true, status: 200, async text() { return newRel.sig; } };
+          if (u.endsWith('.sha256')) return { ok: true, status: 200, async text() { return newRel.text; } };
+        }
+        // Legacy paired server returns 404 for .sha256.sig.
+        return { ok: false, status: 404, async text() { return ''; } };
+      },
+      launch: async (d) => { launches.push(d); },
+    });
+
+    const first = await updater.checkNow(
+      { sha256: { 'payload-win-x64.zip': SHA_B } },
+      { centralOrigin: 'https://central.example' },
+    );
+    assert.deepEqual(first, { status: 'unavailable', reason: 'signature_fetch_failed' }, `${label} must classify as transient signature_fetch_failed`);
+    assert.equal(launches.length, 0);
+    const attempt = readAttempt(stateRoot);
+    assert.equal(attempt.failureKind, 'download', `${label} must use download retry cooldown`);
+    assert.equal(attempt.error, 'signature_fetch_failed');
+
+    // Waits at 4m59s, retries and succeeds at 5m00s (not 1-hour lockout).
+    clock += FIVE_MIN_MS - 1000;
+    assert.equal((await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' })).status, 'waiting');
+
+    recovered = true;
+    clock += 1000;
+    const retry = await updater.checkNow({ sha256: { 'payload-win-x64.zip': SHA_B } }, { centralOrigin: 'https://central.example' });
+    assert.deepEqual(retry, { status: 'started', sha256: SHA_B });
+    assert.equal(launches.length, 1);
+  }
+});
+
+test('unsigned ping checkNow falling back from Central 404 to paired .sha256 does not redundantly re-fetch Central .sha256', async (t) => {
+  const fetches = [];
+  const stateRoot = tmpStateRoot(t);
+  const updater = createSelfUpdater({
+    stateRoot,
+    origin: 'https://paired.example',
+    platform: 'linux',
+    arch: 'x64',
+    fetchImpl: async (url) => {
+      const u = String(url);
+      fetches.push(u);
+      if (u === 'https://central.example/downloads/nlc-node/current/payload-linux-x64.tar.gz.sha256') {
+        return { ok: false, status: 404, async text() { return ''; } };
+      }
+      if (u === 'https://paired.example/downloads/nlc-node/payload/linux-x64.tar.gz.sha256') {
+        return { ok: true, status: 200, async text() { return `${SHA_A}  linux-x64.tar.gz\n`; } };
+      }
+      return okScriptResponse();
+    },
+    launch: async () => {},
+  });
+
+  const res = await updater.checkNow({ build: 'ping-1' }, { centralOrigin: 'https://central.example' });
+  assert.deepEqual(res, { status: 'started', sha256: SHA_A });
+  assert.deepEqual(fetches, [
+    'https://central.example/downloads/nlc-node/current/payload-linux-x64.tar.gz.sha256',
+    'https://paired.example/downloads/nlc-node/payload/linux-x64.tar.gz.sha256',
+    'https://paired.example/downloads/nlc-node/install.sh',
+  ]);
 });
 
 test('install.ps1 and install.sh validate NLC_NODE_DOWNLOAD_BASE strictly, use canonical filenames, and preserve $Origin', async (t) => {
@@ -638,6 +816,55 @@ test('install.ps1 and install.sh validate NLC_NODE_DOWNLOAD_BASE strictly, use c
   assert.match(shSrc, /payload-macos-x64\.tar\.gz/, 'install.sh must map mac-x64 to canonical payload-macos-x64.tar.gz');
   assert.match(shSrc, /payload-\$KIND\.tar\.gz/, 'install.sh must map linux arch to canonical payload-linux-*.tar.gz');
 
+  const badBases = [
+    'http://evil.example/downloads/nlc-node/current',
+    'http://localhost.evil.example/downloads/nlc-node/current',
+    'http://127.0.0.1.evil.example/downloads/nlc-node/current',
+    'file:///C:/Windows/Temp',
+    'https://user@evil.example/downloads',
+    'https://central.example/downloads?foo=bar',
+    'https://central.example/downloads#frag',
+    'https://central.example/downloads/../other',
+    'https://central.example/downloads/..',
+    'https://central.example/downloads/{a,b}',
+    'https://central.example/downloads/[0-9]',
+    'https://central.example/downloads\\other',
+    'https://..',
+    'https://.',
+    'https://-bad.example/downloads',
+    'https://central.example/downloads/%2e%2e',
+    'https://central.example/downloads/\u2018x\u2019',
+    'https://central.example/downloads/\x07x',
+  ];
+
+  // Validate POSIX install.sh validate_download_base when sh is available.
+  const shBin = process.platform === 'win32'
+    ? (fs.existsSync('C:\\Program Files\\Git\\bin\\sh.exe') ? 'C:\\Program Files\\Git\\bin\\sh.exe' : '')
+    : '/bin/sh';
+  if (shBin) {
+    const fnMatch = /^validate_download_base\(\) \{[\s\S]*?^\}/m.exec(shSrc);
+    assert.ok(fnMatch, 'install.sh must define validate_download_base()');
+    const shHarness = [
+      fnMatch[0],
+      'if validate_download_base "$TEST_BASE"; then echo VALID; else echo INVALID; fi',
+    ].join('\n');
+    for (const okBase of [
+      'https://central.example/downloads/nlc-node/current',
+      'https://central.example:8443/downloads/nlc-node/current/',
+      'http://127.0.0.1:8080/downloads/nlc-node/current',
+      'http://localhost/downloads/nlc-node/current',
+    ]) {
+      const r = spawnSync(shBin, ['-c', shHarness], { encoding: 'utf8', env: { ...process.env, TEST_BASE: okBase }, timeout: 10000 });
+      assert.equal(r.status, 0);
+      assert.equal(r.stdout.trim(), 'VALID', `install.sh must accept valid NLC_NODE_DOWNLOAD_BASE=${okBase}`);
+    }
+    for (const badBase of badBases) {
+      const r = spawnSync(shBin, ['-c', shHarness], { encoding: 'utf8', env: { ...process.env, TEST_BASE: badBase }, timeout: 10000 });
+      assert.equal(r.status, 0);
+      assert.equal(r.stdout.trim(), 'INVALID', `install.sh must reject invalid NLC_NODE_DOWNLOAD_BASE=${JSON.stringify(badBase)}`);
+    }
+  }
+
   if (process.platform === 'win32') {
     const work = tmpStateRoot(t);
     const localAppData = path.join(work, 'local');
@@ -648,38 +875,47 @@ test('install.ps1 and install.sh validate NLC_NODE_DOWNLOAD_BASE strictly, use c
       ps1Src.split('__NLC_ORIGIN__').join('https://paired.example').split('__NLC_LINK__').join(''),
       'utf8',
     );
-
-    // Reject non-https, non-loopback, and lookalike loopback download bases fail-closed.
-    for (const badBase of [
-      'http://evil.example/downloads/nlc-node/current',
-      'http://localhost.evil.example/downloads/nlc-node/current',
-      'http://127.0.0.1.evil.example/downloads/nlc-node/current',
-      'file:///C:/Windows/Temp',
-      'https://user@evil.example/downloads',
-    ]) {
-      const res = spawnSync(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', rendered],
-        {
-          encoding: 'utf8',
-          env: {
-            ...process.env,
-            LOCALAPPDATA: localAppData,
-            APPDATA: localAppData,
-            NLC_NODE_DOWNLOAD_BASE: badBase,
-            NLC_NODE_UNINSTALL: '',
-            NLC_NODE_EXPECT_SHA: '',
-          },
-          timeout: 15000,
+    const badListPath = path.join(work, 'bad-bases.json');
+    fs.writeFileSync(badListPath, JSON.stringify(badBases), 'utf8');
+    const runnerPs1 = path.join(work, 'check-bad-bases.ps1');
+    fs.writeFileSync(
+      runnerPs1,
+      [
+        `$ErrorActionPreference = 'Stop'`,
+        `$cases = Get-Content -Raw -LiteralPath ${JSON.stringify(badListPath)} | ConvertFrom-Json`,
+        'foreach ($c in $cases) {',
+        '  $env:NLC_NODE_DOWNLOAD_BASE = [string]$c',
+        '  $threw = $false',
+        '  try {',
+        `    & ${JSON.stringify(rendered)}`,
+        '  } catch {',
+        '    $msg = $_.Exception.Message',
+        '    if ($msg -notmatch "download address is not allowed") { throw "Unexpected error for [$c]: $msg" }',
+        '    $threw = $true',
+        '  }',
+        '  if (-not $threw) { throw "Accepted invalid base: [$c]" }',
+        '}',
+        'Write-Output "ALL_BAD_REJECTED"',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const badRes = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runnerPs1],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          LOCALAPPDATA: localAppData,
+          APPDATA: localAppData,
+          NLC_NODE_UNINSTALL: '',
+          NLC_NODE_EXPECT_SHA: '',
         },
-      );
-      assert.notEqual(res.status, 0, `install.ps1 must reject invalid NLC_NODE_DOWNLOAD_BASE=${badBase}`);
-      assert.match(
-        `${res.stdout}\n${res.stderr}`,
-        /download address is not allowed/i,
-        `expected explicit fail-closed rejection for ${badBase}`,
-      );
-    }
+        timeout: 20000,
+      },
+    );
+    assert.equal(badRes.status, 0, `install.ps1 negative validation batch failed: ${badRes.stdout}\n${badRes.stderr}`);
+    assert.match(badRes.stdout, /ALL_BAD_REJECTED/);
 
     // Valid loopback NLC_NODE_DOWNLOAD_BASE fetches canonical payload-win-x64.zip + .sha256 from download base, not $Origin.
     const hits = [];

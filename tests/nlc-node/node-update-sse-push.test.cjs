@@ -735,11 +735,12 @@ test('app.cjs safely no-ops when unpaired and frame.origin is non-https or missi
   try {
     await new Promise((r) => setImmediate(r));
     assert.ok(capturedMailOpts && typeof capturedMailOpts.onUpdateAvailable === 'function');
-    // Insecure http: frame.origin and missing frame.origin must both no-op!
+    // Insecure http: frame.origin, credentialed https://user:pass@ frame.origin, and missing frame.origin must all no-op!
     capturedMailOpts.onUpdateAvailable({ origin: 'https://evil.example', build: 'x' }, { event: 'node_update_available', origin: 'http://insecure.example' });
+    capturedMailOpts.onUpdateAvailable({ origin: 'https://evil.example', build: 'x' }, { event: 'node_update_available', origin: 'https://user:pass@central.example' });
     capturedMailOpts.onUpdateAvailable({ origin: 'https://evil.example', build: 'x' }, { event: 'node_update_available', origin: null });
     await new Promise((r) => setTimeout(r, 40));
-    assert.equal(checkNowCalls.length, 0, 'non-https or missing frame.origin must safely no-op');
+    assert.equal(checkNowCalls.length, 0, 'non-https, credentialed, or missing frame.origin must safely no-op');
     assert.equal(capturedOnUpdate, null);
   } finally {
     await app2.stop();
