@@ -92,7 +92,7 @@ ul { list-style: none; }
 .notice.mic { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 6px; }
 .notice.mic .btn { margin: 0; flex: none; }
 .notice.wake-conflict { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding-block: 8px; background: var(--warn-bg); }
-.notice.wake-conflict b { color: var(--warn-fg); }
+.notice.wake-conflict b { color: var(--fg); }
 .notice.wake-conflict p { color: var(--fg); }
 .notice.wake-conflict .btn { margin: 0; height: 26px; padding: 0 10px; font-size: 12px; }
 .agents-list { padding: 4px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
