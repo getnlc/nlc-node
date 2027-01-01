@@ -88,6 +88,9 @@ jobs:
       - name: Verify the dmg
         run: ./installer/nlc-node/macos/verify.sh "${NLC_NODE_DMG}" ${{ matrix.verify-args }}
 
+      - name: Prove packaged macOS bundle & wake drivers under stripped LaunchAgent PATH
+        run: node tests/nlc-node/e2e/macos-launchagent-wake-proof.cjs --app "dist/nlc-node/${{ matrix.target }}/NLC Node.app" --target "${{ matrix.target }}" ${{ matrix.verify-args }} --transcript "${RUNNER_TEMP}/launchagent-wake.txt"
+
       - name: Upload seven-day macOS test dmg
         uses: actions/upload-artifact@v4
         with:

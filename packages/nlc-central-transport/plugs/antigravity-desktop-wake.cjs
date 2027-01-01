@@ -1374,6 +1374,7 @@ async function main() {
 module.exports = {
   listAgents,
   wake,
+  main,
   deliverNative,
   findLiveHub,
   resolveLanguageServerBinary,

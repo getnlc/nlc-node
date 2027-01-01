@@ -30,8 +30,9 @@ function callNodeCore(options, input) {
 function attachCodexHooks({
   homeDir = os.homedir(),
   stateRoot,
+  platform = process.platform,
   programDir = path.dirname(process.execPath),
-  coreExecutable = path.join(programDir, 'NLC Node Host.exe'),
+  coreExecutable = path.join(programDir, platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host'),
   corePrefixArguments = [],
 } = {}) {
   if (!stateRoot) throw Error('Use the existing Node state directory.');

@@ -39,10 +39,10 @@ function findWakeRunner({ env = process.env, platform = process.platform, progra
   return null;
 }
 
-function desktopAgents({ homeDir = os.homedir(), env = process.env, stateRoot } = {}) {
+function desktopAgents({ homeDir = os.homedir(), env = process.env, platform = process.platform, programDir = path.dirname(process.execPath), stateRoot } = {}) {
   const wake = require('./claude-desktop-wake.cjs');
   try { require('./claude-desktop-session.cjs').ensureCrossSessionInboundForActiveConfigs({ homeDir, env }); } catch { /* best-effort */ }
-  const runner = findWakeRunner({ env });
+  const runner = findWakeRunner({ env, platform, programDir });
   if (!runner || !stateRoot) return [];
   let agents = wake.listAgents({ homeDir, env, stateRoot });
   // While this computer's older mail lane still serves its agents, an agent on the Doorbell would be delivered to twice, so only the agents named in
@@ -92,8 +92,9 @@ function attachClaudeHooks({
   homeDir = os.homedir(),
   env = process.env,
   stateRoot,
+  platform = process.platform,
   programDir = path.dirname(process.execPath),
-  coreExecutable = path.join(programDir, 'NLC Node Host.exe'),
+  coreExecutable = path.join(programDir, platform === 'win32' ? 'NLC Node Host.exe' : 'NLC Node Host'),
   corePrefixArguments = [],
 } = {}) {
   if (!stateRoot) throw Error('Use the existing Node state directory.');
@@ -412,7 +413,7 @@ const desktop = Object.freeze({
   installerArgs(where) { return []; },
   // the Claude desktop agents this computer can wake, each with the command the Doorbell runs to wake it: a real node program
   // running claude-desktop-wake.cjs (written beside Node's own state, so it exists as a file wherever Node runs). With no node program, no agent is offered.
-  agents({ homeDir, env, stateRoot }) { return desktopAgents({ homeDir, env, stateRoot }); },
+  agents({ homeDir, env, platform, programDir, stateRoot }) { return desktopAgents({ homeDir, env, platform, programDir, stateRoot }); },
   applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./claude-desktop-session.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },
   unboundSessionIds({ homeDir, env, stateRoot }) { return require('./claude-desktop-session.cjs').unboundSessionIds({ homeDir, env, stateRoot }); },
   sessionWatchDirs({ homeDir, env }) { return require('./claude-desktop-session.cjs').sessionWatchDirs({ homeDir, env }); },

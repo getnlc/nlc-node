@@ -10,6 +10,7 @@ const path = require('node:path');
 
 const { createNodeMail } = require('../../lib/nlc-node/mail.cjs');
 const { createState } = require('../../lib/carrier-receiver-state.cjs');
+const { createProvider } = require('../../lib/carrier-receiver-provider.cjs');
 const { markerFor, identity } = require('../../lib/agent-mail-memo-delivery.cjs');
 const claudeSession = require('../../packages/nlc-central-transport/plugs/claude-desktop-session.cjs');
 
@@ -1249,4 +1250,226 @@ test('Boundary I: indeterminate inspect (null) on installed/linked plug re-arms 
   assert.equal(await waitFor(() => fx3.nacks.some((n) => n.filename === row3.filename), 2500), true, 'persistent null inspect past maxUnknownInspectMs must eventually NACK');
   assert.ok(inspectCalls3 >= 2, 'must re-arm at least once before maxUnknownInspectMs elapses');
   assert.equal(fx3.nacks[0].reason, 'agent_cannot_start_turn');
+});
+
+// Boundary J: permanent delivery-nack rejections (403 recipient_refused / mail_gone, 410, 404 mail_gone)
+// settle orphaned delivery.json rows as undeliverable per-item without disabling global NACKs,
+// while transient 5xx errors keep retrying and 404 route-unsupported still disables NACKs.
+test('Boundary J: permanent 403 recipient_refused / mail_gone / 410 / 404 mail_gone delivery-nacks settle orphaned rows undeliverable per-item without disabling global NACKs', async (t) => {
+  const AGENT_OLD_1 = '55555555-5555-4555-8555-555555555555';
+  const AGENT_OLD_2 = '66666666-6666-4666-8666-666666666666';
+  const AGENT_GONE_403 = '77777777-7777-4777-8777-777777777777';
+  const AGENT_GONE_410 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const AGENT_GONE_404 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const AGENT_TRANSIENT = '88888888-8888-4888-8888-888888888888';
+  const AGENT_VALID_UNADMITTED = '99999999-9999-4999-8999-999999999999';
+  const registeredAt = '2026-12-26T10:00:00.000Z';
+
+  // J1: Orphaned delivery.json staged rows with permanent rejections settle undeliverable and never retry across restarts,
+  // while valid recipients continue NACKing normally and mail_gone settles only the targeted row (not sibling rows).
+  const stateRoot = tmpDir(t, 'nlc-mail-perm-nack-j1-');
+  const deliveryFile = path.join(stateRoot, 'mail', 'delivery.json');
+  const rowOld1a = makeRow(901, { recipientId: AGENT_OLD_1, cursor: 'cur-901' });
+  const rowOld1b = makeRow(902, { recipientId: AGENT_OLD_1, cursor: 'cur-902' });
+  const rowOld2 = makeRow(903, { recipientId: AGENT_OLD_2, cursor: 'cur-903' });
+  const rowGone403 = makeRow(904, { recipientId: AGENT_GONE_403, cursor: 'cur-904' });
+  const rowGone403Sibling = makeRow(909, { recipientId: AGENT_GONE_403, cursor: 'cur-909' });
+  const rowGone410 = makeRow(905, { recipientId: AGENT_GONE_410, cursor: 'cur-905' });
+  const rowGone404 = makeRow(906, { recipientId: AGENT_GONE_404, cursor: 'cur-906' });
+  const rowValid1 = makeRow(907, { recipientId: AGENT_VALID_UNADMITTED, cursor: 'cur-907' });
+  const rowValid2 = makeRow(908, { recipientId: AGENT_VALID_UNADMITTED, cursor: 'cur-908' });
+
+  const st = createState(deliveryFile, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  const initial = st.load();
+  st.save({
+    ...initial,
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-909',
+    rows: {
+      [identity(rowOld1a)]: { row: rowOld1a, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowOld1b)]: { row: rowOld1b, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowOld2)]: { row: rowOld2, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowGone403)]: { row: rowGone403, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowGone403Sibling)]: { row: rowGone403Sibling, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowGone410)]: { row: rowGone410, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowGone404)]: { row: rowGone404, status: 'staged', owner: 'push', generation: 1 },
+      [identity(rowValid1)]: { row: rowValid1, status: 'staged', owner: 'push', generation: 1 },
+    },
+  });
+
+  const makeRejectingProvider = (extraCatchUp = []) => {
+    const nackAttempts = [];
+    const fx = makeFakeProvider({ catchUpPages: extraCatchUp, streamPages: [] });
+    fx.provider.deliveryNack = async (payload) => {
+      nackAttempts.push(payload);
+      if (payload.recipientId === AGENT_OLD_1 || payload.recipientId === AGENT_OLD_2) {
+        throw Object.assign(new Error('Mail recipient refused for this installation.'), { status: 403, reason: 'recipient_refused' });
+      }
+      if (payload.filename === rowGone403.filename) {
+        throw Object.assign(new Error('Mail is gone.'), { status: 403, reason: 'mail_gone' });
+      }
+      if (payload.filename === rowGone410.filename) {
+        throw Object.assign(new Error('Gone'), { status: 410 });
+      }
+      if (payload.filename === rowGone404.filename) {
+        throw Object.assign(new Error('Mail no longer exists.'), { status: 404, reason: 'mail_gone' });
+      }
+      fx.nacks.push(payload);
+      return { ok: true };
+    };
+    return { provider: fx.provider, nacks: fx.nacks, nackAttempts };
+  };
+
+  const run1 = makeRejectingProvider();
+  const mail1 = createNodeMail({
+    stateRoot,
+    credential: {},
+    provider: run1.provider,
+    doorbell: {
+      list: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      listCached: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+
+  mail1.start();
+  const settledAll = await waitFor(() => {
+    const rows = st.load().rows || {};
+    return [rowOld1a, rowOld1b, rowOld2, rowGone403, rowGone410, rowGone404].every((r) => rows[identity(r)]?.status === 'undeliverable')
+      && run1.nacks.some((n) => n.filename === rowValid1.filename);
+  }, 2500);
+  await mail1.stop();
+
+  assert.equal(settledAll, true, 'all permanently rejected rows must settle as undeliverable while valid recipient still NACKs');
+
+  const persisted = st.load().rows || {};
+  for (const r of [rowOld1a, rowOld1b, rowOld2, rowGone403, rowGone410, rowGone404]) {
+    const entry = persisted[identity(r)];
+    assert.equal(entry?.status, 'undeliverable', `${r.filename} must be durably settled as undeliverable`);
+    assert.ok(Number.isFinite(entry?.settledAt), `${r.filename} must record settledAt`);
+    assert.match(String(entry?.reason || ''), /^delivery_nack_/, `${r.filename} must record delivery_nack_* reason`);
+  }
+  assert.equal(persisted[identity(rowGone403Sibling)]?.status, 'staged', 'mail_gone must settle only the gone row, leaving sibling rows staged');
+  assert.equal(persisted[identity(rowValid1)]?.status, 'staged', 'accepted NACK row must not be settled as undeliverable');
+
+  // Restart a fresh mail receiver against the same stateRoot (simulating reconnect/restart cycles) with a new valid unadmitted mail.
+  const run2 = makeRejectingProvider([
+    { events: [rowValid2], cursor: 'cur-908', hasMore: false, mailReconcile: { hasMore: false, cursor: null } },
+  ]);
+  const mail2 = createNodeMail({
+    stateRoot,
+    credential: {},
+    provider: run2.provider,
+    doorbell: {
+      list: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      listCached: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mail2.stop().catch(() => {}));
+
+  mail2.start();
+  const gotValid2 = await waitFor(() => run2.nacks.some((n) => n.filename === rowValid2.filename) && run2.nacks.some((n) => n.filename === rowGone403Sibling.filename), 2500);
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(gotValid2, true, 'live valid recipient and surviving sibling row must still emit delivery-nack after restart');
+  const orphanedRetries = run2.nackAttempts.filter((a) => [rowOld1a.filename, rowOld1b.filename, rowOld2.filename, rowGone403.filename, rowGone410.filename, rowGone404.filename].includes(a.filename));
+  assert.deepEqual(orphanedRetries, [], 'permanently rejected orphaned rows must never be re-NACKed across restarts');
+
+  // J2: Transient 503 NACK error does NOT settle the row and DOES retry after restart.
+  const stateRoot2 = tmpDir(t, 'nlc-mail-transient-nack-j2-');
+  const deliveryFile2 = path.join(stateRoot2, 'mail', 'delivery.json');
+  const rowTransient = makeRow(920, { recipientId: AGENT_TRANSIENT, cursor: 'cur-920' });
+  const st2 = createState(deliveryFile2, { owner: 'push', generation: 1, rows: {}, memos: {} }, { journal: true, sharedSnapshots: true });
+  st2.save({
+    ...st2.load(),
+    owner: 'push',
+    generation: 1,
+    cursor: 'cur-920',
+    rows: { [identity(rowTransient)]: { row: rowTransient, status: 'staged', owner: 'push', generation: 1 } },
+  });
+
+  let transientCalls = 0;
+  const makeTransientProvider = () => {
+    const fx = makeFakeProvider({ catchUpPages: [], streamPages: [] });
+    fx.provider.deliveryNack = async (payload) => {
+      transientCalls++;
+      if (transientCalls === 1) throw Object.assign(new Error('Service Unavailable'), { status: 503 });
+      fx.nacks.push(payload);
+      return { ok: true };
+    };
+    return fx;
+  };
+
+  const t1 = makeTransientProvider();
+  const mailT1 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    provider: t1.provider,
+    doorbell: {
+      list: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      listCached: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  mailT1.start();
+  assert.equal(await waitFor(() => transientCalls >= 1, 2000), true);
+  await new Promise((r) => setTimeout(r, 40));
+  await mailT1.stop();
+  assert.equal(st2.load().rows[identity(rowTransient)]?.status, 'staged', 'transient 503 must leave row staged');
+
+  const t2 = makeTransientProvider();
+  const mailT2 = createNodeMail({
+    stateRoot: stateRoot2,
+    credential: {},
+    provider: t2.provider,
+    doorbell: {
+      list: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      listCached: () => [{ agentId: AGENT_LIVE, sessionId: SESSION_1, plug: 'fake', registeredAt }],
+      ring: async () => ({ ok: true }),
+    },
+    portBus: { subscribe: () => () => {} },
+  });
+  t.after(() => mailT2.stop().catch(() => {}));
+  mailT2.start();
+  assert.equal(await waitFor(() => t2.nacks.some((n) => n.filename === rowTransient.filename), 2000), true, 'transient 503 must retry and succeed on next cycle');
+
+  // J3: createProvider must not treat 404 reason=mail_gone as global nackUnsupported, while bare 404 still marks unsupported.
+  const urls = [];
+  let mode404 = 'mail_gone';
+  const realProv = createProvider({
+    credential: {
+      runtimeExchangeUrl: 'https://central.fixture/runtime/event',
+      runtimeInstallationToken: 'tok',
+      localPrincipalDigest: 'a'.repeat(64),
+    },
+    receiver: 'node',
+    admit: () => true,
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      if (mode404 === 'mail_gone') {
+        return new Response(JSON.stringify({ error: 'Mail no longer exists.', reason: 'mail_gone' }), { status: 404, headers: { 'content-type': 'application/json' } });
+      }
+      if (mode404 === 'ok') {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  await assert.rejects(
+    () => realProv.deliveryNack({ recipientId: AGENT_GONE_404, filename: rowGone404.filename, digest: rowGone404.digest, reason: 'no_live_session' }, { fallbackToBlocked: false }),
+    (err) => err && err.status === 404 && err.reason === 'mail_gone',
+  );
+  mode404 = 'ok';
+  const okAfterMailGone = await realProv.deliveryNack({ recipientId: AGENT_VALID_UNADMITTED, filename: rowValid1.filename, digest: rowValid1.digest, reason: 'no_live_session' }, { fallbackToBlocked: false });
+  assert.equal(okAfterMailGone.ok, true, '404 with reason=mail_gone must not trip provider nackUnsupported');
+  assert.equal(urls.filter((u) => u.endsWith('/runtime/agentmail/delivery-nack')).length, 2);
+
+  mode404 = 'route_404';
+  const unsupportedRes = await realProv.deliveryNack({ recipientId: AGENT_VALID_UNADMITTED, filename: rowValid2.filename, digest: rowValid2.digest, reason: 'no_live_session' }, { fallbackToBlocked: false });
+  assert.equal(unsupportedRes.unsupported, true, 'bare 404 without mail_gone must still trip provider nackUnsupported');
 });

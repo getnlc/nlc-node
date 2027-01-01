@@ -264,9 +264,9 @@ function findWakeRunner({ env = process.env, platform = process.platform, progra
 
 // The Antigravity workers this computer can wake, each with the command the Doorbell runs to wake it: a real node program (or NLC Node Host --run-wake-script)
 // running antigravity-desktop-wake.cjs (written beside Node's own state with its helper modules, so it exists as a file wherever Node runs).
-function desktopAgents({ homeDir = os.homedir(), env = process.env, platform = process.platform, stateRoot } = {}) {
+function desktopAgents({ homeDir = os.homedir(), env = process.env, platform = process.platform, programDir = path.dirname(process.execPath), stateRoot } = {}) {
   const wake = require('./antigravity-desktop-wake.cjs');
-  const runner = findWakeRunner({ env, platform });
+  const runner = findWakeRunner({ env, platform, programDir });
   if (!runner || !stateRoot) return [];
   const agents = wake.listAgents({ homeDir, env, stateRoot });
   if (!agents.length) return [];
@@ -358,7 +358,7 @@ const driver = createRuntimeDriver({
 
 const desktop = Object.freeze({
   driver,
-  agents({ homeDir, env, platform, stateRoot }) { return desktopAgents({ homeDir, env, platform, stateRoot }); },
+  agents({ homeDir, env, platform, programDir, stateRoot }) { return desktopAgents({ homeDir, env, platform, programDir, stateRoot }); },
   claimsWake(name) { return require('./antigravity-desktop-wake.cjs').isAntigravityFamilyRuntime(name); },
   applyBindingUpdates({ homeDir, env, stateRoot, updates, now }) { return require('./antigravity-desktop-wake.cjs').applyBindingUpdates(stateRoot, updates, { homeDir, env, now }); },
   unboundSessionIds({ homeDir, env, stateRoot }) { return require('./antigravity-desktop-wake.cjs').unboundSessionIds({ homeDir, env, stateRoot }); },

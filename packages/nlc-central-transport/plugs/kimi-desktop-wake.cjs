@@ -86,5 +86,5 @@ async function main() {
   }
 }
 
-module.exports = { listAgents, wake, bindingsDir, readerDirOf };
+module.exports = { listAgents, wake, main, bindingsDir, readerDirOf };
 if (require.main === module) main();
