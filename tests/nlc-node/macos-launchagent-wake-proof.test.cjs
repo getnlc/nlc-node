@@ -182,10 +182,14 @@ test('under stripped LaunchAgent PATH with no system node, Antigravity and Claud
 
 test('GitHub Actions macOS workflows run macos-launchagent-wake-proof.cjs before archive upload/release', () => {
   const unifiedYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'nlc-node-unified.yml'), 'utf8');
-  const proofIdx = unifiedYml.indexOf('tests/nlc-node/e2e/macos-launchagent-wake-proof.cjs');
+  const proofMatches = [...unifiedYml.matchAll(/tests\/nlc-node\/e2e\/macos-launchagent-wake-proof\.cjs/g)];
+  const proofIdx = proofMatches[0] ? proofMatches[0].index : -1;
   const uploadIdx = unifiedYml.indexOf('Upload built archives to staged GitHub Release');
+  const windowsJobIdx = unifiedYml.search(/\r?\n  windows:\r?\n/);
+  assert.equal(proofMatches.length, 1, 'nlc-node-unified.yml must invoke macos-launchagent-wake-proof.cjs only in the macOS job');
   assert.ok(proofIdx > 0, 'nlc-node-unified.yml must invoke tests/nlc-node/e2e/macos-launchagent-wake-proof.cjs');
   assert.ok(uploadIdx > proofIdx, 'nlc-node-unified.yml must run macOS LaunchAgent wake proof BEFORE uploading release archives');
+  assert.ok(windowsJobIdx > proofIdx, 'nlc-node-unified.yml must keep macOS LaunchAgent wake proof strictly inside the macOS job');
   assert.match(unifiedYml, /macos-launchagent-wake-proof\.test\.cjs/, 'nlc-node-unified.yml must run macos-launchagent-wake-proof.test.cjs');
 
   const macosYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'nlc-node-macos.yml'), 'utf8');
