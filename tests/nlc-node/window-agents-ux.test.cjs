@@ -301,3 +301,17 @@ test('createNodeMail refreshLeases prunes leases removed on Central and notifies
   assert.deepEqual(mail.getLeases(), []);
   assert.equal(reasons.includes('lease'), true);
 });
+
+test('app.js syncViewAria updates aria-hidden on paint, openSettings, navigation, and Escape', () => {
+  const appJs = fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'nlc-node', 'ui', 'app.js'), 'utf8');
+  const syncIdx = appJs.indexOf('function syncViewAria()');
+  const paintIdx = appJs.indexOf('function paint(html)');
+  const clickIdx = appJs.indexOf("app.addEventListener('click'");
+  assert.ok(syncIdx > 0 && syncIdx < paintIdx && paintIdx < clickIdx, 'syncViewAria must be in outer IIFE scope above paint()');
+  const paintSlice = appJs.slice(paintIdx, appJs.indexOf('function tellSoon()', paintIdx));
+  assert.match(paintSlice, /syncViewAria\(\);/, 'paint() must resync aria-hidden after re-rendering DOM');
+  const escSlice = appJs.slice(appJs.indexOf("if (event.key !== 'Escape')"));
+  assert.equal((escSlice.match(/syncViewAria\(\)/g) || []).length >= 2, true, 'Escape handler must resync aria-hidden for both agents and activity views');
+  const openSettingsSlice = appJs.slice(appJs.indexOf('function openSettings()'), appJs.indexOf('function showTab('));
+  assert.match(openSettingsSlice, /syncViewAria\(\);/, 'openSettings().here() must resync aria-hidden');
+});
